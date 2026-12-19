@@ -27,6 +27,38 @@ such.
 
 Nothing — the working tree is the last released version.
 
+## [1.2.1] — 2026-12-19
+
+A patch. dom0's services change how they count a hidden project for the hub, and an MCP
+tool's description changes; the in-qube services and the rulebook do not.
+
+### Fixed
+
+- The hub could read a hidden anonymous project's disk use: `qubes_get_pool_stats` gave it the
+  sum over all of AI space, and the projects it sees, with their use, are listed beside it; the
+  difference was the hidden projects'. A hidden lead could also signal to the hub by creating
+  and removing workers. The hub's figure now counts a hidden project's members at the project's
+  quota, whatever they hold, and the hub's creates are judged on that figure as well as on the
+  real sum. So the hub's room shrinks by every hidden project's whole quota, used or not.
+  While the project records cannot be read the hub's three figures are null, as its project list already was. Tests pin
+  the figure, the hub's gate, a lead's gate and the unreadable case.
+
+- `qubes_get_pool_stats` now tells a lead that its creates must also fit the pool cap over all
+  of AI space, which it is never shown: `project quota exceeded` is its quota, and `pool cap
+  exceeded` is the pool cap even when its own headroom is left. More quota does not help then.
+  A lead that read its quota's headroom beside `pool cap exceeded` asked for more quota three
+  times. A test pins the wording.
+- `LICENSE` and `pyproject.toml` carry the author's name only: the email address they gave is
+  retired.
+- `CLAUDE.md`'s install lines fetched the 1.1.0 tarball; they fetch this release's, and its
+  roadmap names 1.2.0 and 1.2.1.
+
+### Updating
+
+Install over 1.2.0 as the README's "Updating" says, then update the hub's and each lead's copy
+of `qubes_mcp/` and restart their agents' MCP clients. No template reads as behind. To roll
+back, install 1.2.0 over it.
+
 ## [1.2.0] — 2026-10-25
 
 A minor, and **a widening of what AI space and the hub may do**: each may make project proxies

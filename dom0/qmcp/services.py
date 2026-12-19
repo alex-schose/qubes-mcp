@@ -388,17 +388,30 @@ def svc_pool_stats(app, call, req):
         cap = budget.read_cap()
         if cap is None:
             raise refuse(budget.ERR_CAP_MISSING)
-        badge = None
+        try:
+            hidden = _hidden_quotas()
+        except projects.ProjectsUnreadable:
+            hidden = None
+        if hidden is None:
+            # A hidden project counts at its quota: without the records that
+            # cannot be told, and the real sum would show its size. The
+            # figures are null, as the projects are; the rest still answers.
+            used = None
+        else:
+            try:
+                used = budget.hub_sum(app, hidden)
+            except Exception:
+                raise refuse(budget.ERR_STATS_UNAVAILABLE) from None
     else:
-        cap, badge = who.project.quota, projects.member_badge(who.slot)
-    try:
-        used = budget.persistent_sum(app, badge)
-    except Exception:
-        raise refuse(budget.ERR_STATS_UNAVAILABLE) from None
+        cap = who.project.quota
+        try:
+            used = budget.persistent_sum(app, projects.member_badge(who.slot))
+        except Exception:
+            raise refuse(budget.ERR_STATS_UNAVAILABLE) from None
     out = {"ok": True,
            "ai_managed_bytes_used": used,
-           "ai_managed_bytes_cap": cap,
-           "ai_managed_bytes_headroom": max(0, cap - used),
+           "ai_managed_bytes_cap": None if used is None else cap,
+           "ai_managed_bytes_headroom": None if used is None else max(0, cap - used),
            "name_prefix": hub_space(prefix)}
     if who.is_hub():
         # The bare prefix a project's names build on: `name_prefix` is the
@@ -419,6 +432,12 @@ def svc_pool_stats(app, call, req):
                     "model_port": projects.MODEL_PORT if p.model_qube else None,
                     "anonymous": p.anonymous, "hub_sees": not p.hidden})
     return out
+
+
+def _hidden_quotas() -> dict:
+    """Member badge -> quota of every hidden project. Raises ProjectsUnreadable."""
+    return {projects.member_badge(slot): p.quota
+            for slot, p in projects.load().items() if p.hidden}
 
 
 def _gateway_rows():
@@ -954,7 +973,15 @@ def _check_budget(app, call, estimate: int, project=None) -> None:
         project = who.project
     if project is not None:
         budget.check_quota(app, projects.member_badge(project.slot), project.quota, estimate)
-    budget.check_cap(app, estimate)
+    hidden = None
+    if who.is_hub():
+        try:
+            hidden = _hidden_quotas()
+        except projects.ProjectsUnreadable:
+            # The hub's creates do not need the records; without them only the
+            # real sum gates, as the hub's figure is refused meanwhile.
+            hidden = None
+    budget.check_cap(app, estimate, hidden=hidden)
 
 
 def _private_size(req):

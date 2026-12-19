@@ -19,6 +19,12 @@ fit both. The lead itself is not a member, so only the fleet cap counts it.
 predicts its quota; the fleet cap applies to a lead's create on top. Refusals
 never echo numbers.
 
+The hub's figure counts a hidden project's members at the project's quota,
+whatever they hold (`hub_sum`), and the hub's creates are judged on that figure
+too: otherwise the hub, subtracting the projects it sees, would read a hidden
+project's size, and a hidden lead could signal to it by creating. The real sum
+still gates every create, the hub's included.
+
 Creates are serialised by an exclusive lock held from the cap check through
 the create, so two concurrent creates cannot both pass the same `used`.
 The wait is bounded; a create that cannot get the lock in time is
@@ -82,9 +88,10 @@ def persistent_bytes(vm) -> int:
     return total
 
 
-def persistent_sum(app, badge: str | None = None) -> int:
+def persistent_sum(app, badge: str | None = None, skip: frozenset = frozenset()) -> int:
     """Σ persistent_bytes over AI space, or over the qubes in AI space that
-    wear `badge` (a project's member badge). Raises if anything it must count,
+    wear `badge` (a project's member badge), leaving out any qube that wears a
+    badge in `skip`. Raises if anything it must count,
     or any qube's tags, cannot be read: an under-count would let a create
     through the cap, and a qube whose tags cannot be read may be in AI space.
     A qube qubesd says is gone (removed since the list was read) is skipped:
@@ -104,9 +111,19 @@ def persistent_sum(app, badge: str | None = None) -> int:
             tags = tags_of(vm)
         except Gone:
             continue
-        if UMBRELLA in tags and (badge is None or badge in tags):
+        if UMBRELLA in tags and (badge is None or badge in tags) and not skip & tags:
             total += persistent_bytes(vm)
     return total
+
+
+def hub_sum(app, hidden: dict) -> int:
+    """What the hub is told AI space holds: the real sum without the members of
+    the hidden projects, plus each hidden project's quota. `hidden` maps a
+    hidden project's member badge to its quota. A member is told by its slot's
+    member badge, not by `qmcp-hubblind`, which a qube can lose. A hidden
+    project over its quota (only the operator can put it there) makes this an
+    under-count; the real sum still gates the create."""
+    return persistent_sum(app, skip=frozenset(hidden)) + sum(hidden.values())
 
 
 def check_private_size(requested: int | None, path: str | None = None) -> None:
@@ -126,10 +143,20 @@ def estimate_new_private(requested: int | None) -> int:
     return max(int(requested), DEFAULT_PRIVATE_BYTES)
 
 
-def check_cap(app, estimate: int, path: str | None = None) -> None:
+def check_cap(app, estimate: int, path: str | None = None, hidden: dict | None = None) -> None:
+    """The fleet cap. `hidden` (the hub's creates): judge the hub's figure
+    (`hub_sum`) first, so a refusal tells the hub nothing its figure does not."""
     cap = read_cap(path)
     if cap is None:
         raise refuse(ERR_CAP_MISSING)
+    if hidden is not None:
+        try:
+            seen = hub_sum(app, hidden)
+        except Exception as e:
+            raise Refusal({"ok": False, "error": ERR_STATS_UNAVAILABLE},
+                          error_class=type(e).__name__) from None
+        if seen + estimate > cap:
+            raise refuse(ERR_CAP_EXCEEDED)
     try:
         used = persistent_sum(app)
     except Exception as e:

@@ -8,7 +8,7 @@ qubes they touch; running a command, copying a file out and reading or writing
 a firewall go straight to the qube or the Admin API, decided by the qrexec
 policy in dom0.
 
-**This file describes the code at this version (1.2.0). Read it first in any
+**This file describes the code at this version (1.2.1). Read it first in any
 session opened in this directory.** The release history is in `CHANGELOG.md`.
 
 ## Trust model
@@ -1133,7 +1133,7 @@ networks where they are read or referenced.
 | `qmcp.CloneAIManagedQube` | Clone a managed qube, templates and standalones included; the clone lands where its source is (see Projects). A guarded source is refused: a clone is a managed, editable copy of everything in it. The template a clone is built on is checked (not stopped by the gate, not held or waiting for review, for a lead on its approved list), and the source, that template and the project it lands in are read again under the create lock and the source's own lock. The hub's clone of a qube whose template is hidden answers as a source that does not exist. |
 | `qmcp.SpawnDisposableAIManaged` | A disposable from a managed or guarded disposable template, born managed. Uses Qubes 4.3's preloaded disposables when the template has `preload-dispvm-max` (measured: a `qubes_run_disposable` cycle took 1.5 s with `preload-dispvm-max=1`, about 8 s without). |
 | `qmcp.AIManagedEvents` | The hub only. A window of admin events (1–120 s) whose subject is in AI space and not of a hidden anonymous project; at most 16 filters of at most 64 characters. Tag events surface only for the two visible badges, and feature events only for the keys the hub may set itself (`service.*`, `vm-config.*`, `menu-items`, `default-menu-items`): dom0's own labels and records stay out. The caller is checked again when the window ends: one that is no longer the hub (stopped by the gate, or held, while it listened) gets the refusal, not the events. |
-| `qmcp.GetPoolStats` | `ai_managed_bytes_used`, `_cap` and `_headroom`, and `name_prefix`, the prefix the caller's spawns are named with (the hub's `ai-hub-`, a lead's `ai-<label>-`): for the hub, AI space against the operator's cap, `reserved_prefix` (the bare prefix a project's names build on), and every project's record but a hidden anonymous one's (slot, label, lead, templates, worker networks, quota, disk used, whether it is anonymous, and whether it has a dump sink, never the sink's name, which is outside AI space; a recorded name that has left AI space reads `<out-of-scope>`, unless it is an enrolled gateway; null when the records cannot be read), each project's model (`model`, an endpoint, or `model_qube`), and the gateway registry (`gateways`: name, anonymising, label; null when it cannot be read); for a lead, its workers against its quota, with its project's label, approved templates, worker networks, dump sink, model (`model`, or `model_qube` with `model_port`, 11434), and whether it is anonymous and whether the hub sees it (`anonymous`, `hub_sees`). A lead never sees the fleet's figures. |
+| `qmcp.GetPoolStats` | `ai_managed_bytes_used`, `_cap` and `_headroom`, and `name_prefix`, the prefix the caller's spawns are named with (the hub's `ai-hub-`, a lead's `ai-<label>-`): for the hub, AI space against the operator's cap, a hidden project's members counted at its quota (the three figures null while the project records cannot be read), `reserved_prefix` (the bare prefix a project's names build on), and every project's record but a hidden anonymous one's (slot, label, lead, templates, worker networks, quota, disk used, whether it is anonymous, and whether it has a dump sink, never the sink's name, which is outside AI space; a recorded name that has left AI space reads `<out-of-scope>`, unless it is an enrolled gateway; null when the records cannot be read), each project's model (`model`, an endpoint, or `model_qube`), and the gateway registry (`gateways`: name, anonymising, label; null when it cannot be read); for a lead, its workers against its quota, with its project's label, approved templates, worker networks, dump sink, model (`model`, or `model_qube` with `model_port`, 11434), and whether it is anonymous and whether the hub sees it (`anonymous`, `hub_sees`). A lead never sees the fleet's figures. |
 | `qmcp.SubmitProposal` | The hub only. Stores a proposal for the operator after checking its shape (see Proposals); touches no qube. |
 | `qmcp.ProposalStatus` | The hub only. Its proposals' states, newest first; with `id`, one of them with its stored copy. |
 
@@ -1191,7 +1191,12 @@ its quota, on top. All are re-read on every call. A named DispVM is
 counted at its disposable template's `private` size, or at the size it asks
 for when that is larger, since qubesd gives it at least the template's. A volume that cannot be read refuses the create rather than being
 counted as empty. Without a pool cap every create is refused; without a
-private cap, any create that asks for a `private` size.
+private cap, any create that asks for a `private` size. The hub is told, and
+its creates are judged on, a sum that counts a hidden project's members at that
+project's quota, whatever they hold, so neither its figure nor a refusal shows
+the hidden project's size; the real sum still gates every create. While the
+project records cannot be read the hub's figures are null, and its creates
+are judged on the real sum alone.
 
 ### In AI qubes
 
@@ -1632,7 +1637,7 @@ disposable template with curl and network; Qubes' stock `default-dvm` has both):
 ```sh
 # in dom0
 qvm-run --dispvm=default-dvm --pass-io \
-  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v1.1.0.tar.gz' \
+  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v1.2.1.tar.gz' \
   > /tmp/qmcp.tgz
 rm -rf /tmp/qubes-mcp && mkdir /tmp/qubes-mcp
 tar -xzf /tmp/qmcp.tgz -C /tmp/qubes-mcp --strip-components=1
@@ -2062,7 +2067,12 @@ real dom0's policy set.
   create lock every create waits on, the hub's included.
 - **A lead refused by the pool cap inside its own quota** learns that the rest
   of AI space is full. `qmcp check` warns when the projects' quotas add up to
-  more than the cap.
+  more than the cap. Since the hub's room is the cap minus every hidden
+  project's whole quota, hidden quotas near the cap starve the hub's creates
+  before a lead's, which are judged on the real sum.
+- **A hidden project over its quota** (only the operator can put it there)
+  makes the hub's figure an under-count, and a hub create the real sum refuses
+  then tells the hub that something it cannot see is over.
 - **A lead's call still running 60 s after its removal starts waiting for it
   can finish after the removal**: the removal waits that long for the lead's
   calls already past their check, then goes on and says so. Such a call was checked while the lead had its
@@ -2417,9 +2427,10 @@ before 1.0, and 1.0.0: 0.9.39's code, tagged once it was green on the
 machine the reinstall pass rebuilt, updated to it by the README's steps. 1.0.1
 ends v0.9.16's consent daemon, whose unit every install left enabled; 1.0.2
 clears the debt 1.0.1 left open; 1.0.3 keeps root from following
-what the services may put in the directories they share with it; 1.1.0, this
-one, lets AI space and the hub put desktop notifications in front of the
-operator.
+what the services may put in the directories they share with it; 1.1.0 lets
+AI space and the hub put desktop notifications in front of the operator; 1.2.0
+adds project proxies; 1.2.1, this one, tells a lead which disk limit refused
+its create and stops the hub reading a hidden project's size from its disk figure.
 
 ## Anti-goals (immutable)
 

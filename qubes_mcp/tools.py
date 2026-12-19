@@ -1144,8 +1144,9 @@ def _qubes_events(args: dict) -> dict:
     Returns {"ok": true, "ai_managed_bytes_used": <int>,
     "ai_managed_bytes_cap": <int>, "ai_managed_bytes_headroom": <int>,
     "name_prefix": "<prefix your spawns carry; a clone's: see qubes_clone>"}.
-    For the hub the figures are all of AI space against the operator's pool
-    cap, and the reply adds
+    For the hub the figures are all of AI space, a project hidden from it
+    counted at its quota, against the operator's pool cap (all three null
+    while the project records cannot be read), and the reply adds
     "reserved_prefix", the prefix reserved for the names AI creates, which
     a project's names build on (<reserved_prefix><label>-...), and
     "projects": one entry per slot in use, {slot, label, lead, templates,
@@ -1178,6 +1179,11 @@ def _qubes_events(args: dict) -> dict:
     running `qvm-connect-tcp 11434:<model_qube>:11434` in the lead, after
     which the model answers on the lead's own localhost:11434. No other qube
     in AI space reaches a model qube while it is guarded.
+    A lead's create must also fit the operator's pool cap over all of AI
+    space, which a lead is never shown: "project quota exceeded" is the
+    quota, and "pool cap exceeded" is the pool cap, even with headroom
+    left here. That means the rest of AI space is full; more quota does not
+    help, so tell the operator it is the pool cap.
     "used" is provisioned size, not bytes written. Check the headroom before a
     create (qubes_spawn, qubes_clone, a disposable) and stop creating when it
     falls below the next allocation. The cap and the quota are the operator's

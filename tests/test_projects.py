@@ -468,6 +468,69 @@ class HubWithProjects(ProjectBase):
 
 # ======================================================================= the operator's commands
 
+class HiddenProjectDisk(ProjectBase):
+    """The hub's disk figure and its creates count a hidden project at its quota,
+    so neither tells the hub what the hidden project holds."""
+
+    def setUp(self):
+        super().setUp()
+        rec = json.loads(json.dumps(RECORDS))
+        rec["slots"]["p03"] = {"label": "x7k2m9qa", "lead": None, "templates": ["ai-debian-13"],
+                               "networks": [None], "quota": 10 * GiB, "dump": None,
+                               "anonymous": True, "hidden": True}
+        self.write_records(rec)
+        self.real = budget.persistent_sum(self.app)          # no hidden member yet
+
+    def hidden_member(self, name, hubblind=True):
+        tags = {"ai-managed", "qmcp-proj-p03", "qmcp-anon"} | ({"qmcp-hubblind"} if hubblind else set())
+        self.app.vm(name, template=self.app.domains["ai-debian-13"], netvm=None, tags=tags)
+
+    def hub_used(self):
+        r = self.call("qmcp.GetPoolStats")
+        self.assertTrue(r["ok"], r)
+        return r["ai_managed_bytes_used"]
+
+    def hub_spawn(self, name="ai-hub-new"):
+        self.egress("ai-net-router")
+        return self.call("qmcp.SpawnAIManagedQube", {"name": name, "template": "ai-debian-13"})
+
+    def test_the_hub_s_figure_does_not_move_with_the_hidden_project(self):
+        self.assertEqual(self.hub_used(), self.real + 10 * GiB)
+        self.hidden_member("ai-x7k2m9qa-w1")
+        self.hidden_member("ai-x7k2m9qa-w2", hubblind=False)     # lost its badge: still the slot's
+        self.assertEqual(budget.persistent_sum(self.app), self.real + 4 * GiB)
+        self.assertEqual(self.hub_used(), self.real + 10 * GiB)
+
+    def test_the_hub_s_creates_are_judged_on_the_same_figure(self):
+        (self.tmp / "pool-cap").write_text(str(self.real + 5 * GiB))
+        r = self.hub_spawn()                     # the real sum has room; the hub's figure has not
+        self.assertEqual(r["error"], budget.ERR_CAP_EXCEEDED)
+        self.assertNotIn("ai-hub-new", self.app.domains)
+        (self.tmp / "pool-cap").write_text(str(self.real + 12 * GiB))
+        self.assertEqual(self.hub_spawn(), {"ok": True, "name": "ai-hub-new"})
+
+    def test_a_lead_is_judged_on_the_real_sum(self):
+        (self.tmp / "pool-cap").write_text(str(self.real + 5 * GiB))
+        r = self.lcall("qmcp.SpawnAIManagedQube", {"name": "ai-osint-w3", "template": "ai-debian-13"})
+        self.assertEqual(r, {"ok": True, "name": "ai-osint-w3"})
+
+    def test_the_real_sum_still_gates_the_hub(self):
+        # Over its quota (only the operator can do that): the hub's figure
+        # under-counts, the real sum still refuses.
+        for i in range(6):
+            self.hidden_member(f"ai-x7k2m9qa-w{i}")
+        (self.tmp / "pool-cap").write_text(str(self.real + 13 * GiB))
+        self.assertEqual(self.hub_spawn()["error"], budget.ERR_CAP_EXCEEDED)
+
+    def test_without_the_records_the_hub_gets_no_figure(self):
+        pathlib.Path(projects.PROJECTS_PATH).write_text("{not json")
+        r = self.call("qmcp.GetPoolStats")
+        self.assertTrue(r["ok"], r)
+        for k in ("ai_managed_bytes_used", "ai_managed_bytes_cap", "ai_managed_bytes_headroom", "projects"):
+            self.assertIsNone(r[k], k)
+        self.assertEqual(self.hub_spawn(), {"ok": True, "name": "ai-hub-new"})
+
+
 class Operator(ProjectBase):
     def test_create_from_a_template(self):
         report = fleet.create_project(self.app, "res", "template", "ai-debian-13",

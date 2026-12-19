@@ -464,6 +464,11 @@ class RegistryTests(unittest.TestCase):
             self.assertIn(phrase, flat("qubes_proposals"))
         for phrase in ('"projects"', "has_dump", '"projects" is null when'):
             self.assertIn(phrase, flat("qubes_get_pool_stats"))
+        # A lead read "pool cap exceeded" beside its own quota's headroom and
+        # asked for more quota three times: the refusal it gets is dom0's own.
+        for phrase in ('"project quota exceeded" is the quota',
+                       '"pool cap exceeded" is the pool cap', "more quota does not help"):
+            self.assertIn(phrase, flat("qubes_get_pool_stats"))
 
     def test_descriptions_speak_the_two_state_model(self):
         for tool in tools.TOOLS.values():
