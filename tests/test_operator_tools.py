@@ -2350,6 +2350,35 @@ class Install(unittest.TestCase):
 
 
 
+class GateUserName(unittest.TestCase):
+    """The installer's check on the gate's user name, run as written: names
+    Fedora gives a dom0 user, upper case included, within systemd's strict
+    User= rule, and nothing that could break the sed into the two units."""
+
+    TEXT = (HERE.parent / "deploy" / "install.sh").read_text()
+
+    def judge(self, name, locale="C.UTF-8"):
+        line = next(ln for ln in self.TEXT.splitlines() if '[[ "$GATE_USER" =~' in ln)
+        script = 'die(){ echo "DIE: $*"; exit 9; }\nGATE_USER="$1"\n' + line + "\necho OK\n"
+        env = dict(os.environ, LC_ALL=locale)
+        r = subprocess.run(["bash", "-c", script, "bash", name], capture_output=True, text=True, env=env)
+        return r.stdout.strip()
+
+    def test_names_a_dom0_user_may_have_pass(self):
+        for name in ("user", "X", "Alex", "_svc", "a-b_c", "u2", "A" + "b" * 30):
+            self.assertEqual(self.judge(name), "OK", name)
+
+    def test_other_shapes_are_refused(self):
+        for name in ("", "2user", "-user", "a.b", "a b", "a/b", "a&b", "a$b", "a\\b", "a\nb",
+                     "\u00e9", "\u00c9mile", "A" + "b" * 31):
+            self.assertTrue(self.judge(name).startswith("DIE:"), repr(name))
+
+    def test_a_letter_outside_ascii_is_refused_in_a_utf8_locale(self):
+        # The check pins the C locale itself, whatever the operator's is.
+        for locale in ("C.UTF-8", "en_US.UTF-8"):
+            self.assertTrue(self.judge("\u00e9mile", locale).startswith("DIE:"), locale)
+            self.assertEqual(self.judge("Emile", locale), "OK", locale)
+
 # ======================================================================= packages (0.9.28)
 
 class Packages(ToolsBase):

@@ -8,7 +8,7 @@ qubes they touch; running a command, copying a file out and reading or writing
 a firewall go straight to the qube or the Admin API, decided by the qrexec
 policy in dom0.
 
-**This file describes the code at this version (1.2.2). Read it first in any
+**This file describes the code at this version (1.2.3). Read it first in any
 session opened in this directory.** The release history is in `CHANGELOG.md`.
 
 ## Trust model
@@ -1637,7 +1637,7 @@ disposable template with curl and network; Qubes' stock `default-dvm` has both):
 ```sh
 # in dom0
 qvm-run --dispvm=default-dvm --pass-io \
-  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v1.2.2.tar.gz' \
+  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v1.2.3.tar.gz' \
   > /tmp/qmcp.tgz
 rm -rf /tmp/qubes-mcp && mkdir /tmp/qubes-mcp
 tar -xzf /tmp/qmcp.tgz -C /tmp/qubes-mcp --strip-components=1
@@ -2439,8 +2439,9 @@ clears the debt 1.0.1 left open; 1.0.3 keeps root from following
 what the services may put in the directories they share with it; 1.1.0 lets
 AI space and the hub put desktop notifications in front of the operator; 1.2.0
 adds project proxies; 1.2.1 tells a lead which disk limit refused its create
-and stops the hub reading a hidden project's size from its disk figure; 1.2.2,
-this one, names a way the hub can still measure that size.
+and stops the hub reading a hidden project's size from its disk figure; 1.2.2
+names a way the hub can still measure that size; 1.2.3, this one, installs for a
+dom0 user whose name has a capital letter.
 
 ## Anti-goals (immutable)
 

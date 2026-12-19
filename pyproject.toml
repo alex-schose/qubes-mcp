@@ -1,6 +1,6 @@
 [project]
 name = "qubes-mcp"
-version = "1.2.2"
+version = "1.2.3"
 description = "Tag-scoped Qubes Admin API sandbox for AI assistants"
 authors = [{name = "Alex Schose"}]
 license = {text = "MIT"}

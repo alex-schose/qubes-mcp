@@ -278,7 +278,11 @@ if [ -z "$GATE_USER" ]; then
         || die "say which dom0 user the anonymity gate runs as: --gate-user NAME (a member of qubes)"
     GATE_USER="$MEMBERS"
 fi
-[[ "$GATE_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "'$GATE_USER' is not a user name"
+# Fedora's shadow-utils accepts upper-case names (Anaconda makes them), so the
+# check is systemd's strict User= rule: a letter or _, then letters, digits, _
+# and -, at most 31 in all. It is also what keeps the name safe in the sed that
+# writes it into the two units. C locale: a range must not take in other letters.
+(LC_ALL=C; [[ "$GATE_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]{0,30}$ ]]) || die "'$GATE_USER' is not a user name"
 [ "$(id -u "$GATE_USER" 2>/dev/null || echo 0)" -ne 0 ] || die "the gate's user '$GATE_USER' does not exist, or is root"
 id -nG "$GATE_USER" | tr ' ' '\n' | grep -qx qubes || die "the gate's user '$GATE_USER' is not in the qubes group"
 

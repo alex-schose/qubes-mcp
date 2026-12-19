@@ -27,6 +27,27 @@ such.
 
 Nothing — the working tree is the last released version.
 
+## [1.2.3] — 2026-12-19
+
+A patch. Only the installer changes; dom0's services, the MCP server, the in-qube services and
+the rulebook do not.
+
+### Fixed
+
+- `deploy/install.sh` refused a dom0 user whose name has a capital letter (`'X' is not a user
+  name`), and `--gate-user` went through the same check, so qmcp could not be installed for such
+  a user at all. Fedora's tools and the Qubes installer create such names. The check now takes
+  systemd's strict rule for `User=`: a letter or `_`, then letters, digits, `_` and `-`, at most
+  31 characters. It runs in the C locale, so a letter outside ASCII is still refused, and the
+  name stays safe in the line that writes it into the gate's and the refresh's units. Tests run
+  the check as written on accepted and refused names, in two locales.
+- `CLAUDE.md` and the README fetch this release's tarball.
+
+### Updating
+
+Install over 1.2.2 as the README's "Updating" says. Nothing else to update: no template reads as
+behind. To roll back, install 1.2.2 over it, where your user's name allows that.
+
 ## [1.2.2] — 2026-12-19
 
 A patch, documentation only: no code, rulebook or in-qube service changes.
