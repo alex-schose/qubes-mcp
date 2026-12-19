@@ -18,7 +18,7 @@ running a command, copying a file out and the firewall go to the qube or the
 Admin API under dom0's qrexec policy. The hub, and each lead, can do what dom0
 allows it, and nothing more.
 
-**Status: 1.2.1 — a project may have proxies of its own, which its AI builds and runs.**
+**Status: 1.2.2 — a project may have proxies of its own, which its AI builds and runs.**
 Besides the hub, up to 15
 projects, each with its own lead agent that creates and runs its own workers
 inside the project's names, templates, networks and disk quota, and sees
@@ -255,7 +255,7 @@ network will do; Qubes' stock `default-dvm` does.
 
 ```sh
 qvm-run --dispvm=default-dvm --pass-io \
-  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v1.2.1.tar.gz' \
+  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v1.2.2.tar.gz' \
   > /tmp/qmcp.tgz
 rm -rf /tmp/qubes-mcp && mkdir /tmp/qubes-mcp
 tar -xzf /tmp/qmcp.tgz -C /tmp/qubes-mcp --strip-components=1
@@ -312,6 +312,11 @@ the timers and the boot unit run. Each form shows the command it will run (`sudo
 window runs nothing but the `qmcp` command.
 Text that AI chose, such as a name in the audit log, is shown escaped:
 `\u202e`, never a reversed line.
+
+Coming from 1.2.1? Only documentation changes: `CLAUDE.md` names a way the hub can still
+measure a hidden project's disk use, through a lead's creates. Installing over 1.2.1 is
+optional: it changes only the version qmcp reports and, as every install does, takes every open
+window off. No template reads as behind.
 
 Coming from 1.2.0? Install over it, as "Updating" says (it seals every open window, as every
 install does), then update the hub's and each lead's copy of `qubes_mcp/` and restart their

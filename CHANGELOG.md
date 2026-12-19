@@ -27,6 +27,26 @@ such.
 
 Nothing — the working tree is the last released version.
 
+## [1.2.2] — 2026-12-19
+
+A patch, documentation only: no code, rulebook or in-qube service changes.
+
+### Fixed
+
+- 1.2.1 stopped the hub reading a hidden project's disk use from its own disk figure, but the
+  hub can still measure it through a lead. It runs commands as root in every lead it sees, and
+  a lead's creates are judged on the real sum over AI space, so where a lead's create starts to
+  be refused with `pool cap exceeded` moves with what the hidden project holds. `CLAUDE.md`
+  lists this among the residual risks, with when the probe works and what it leaves in the
+  audit log; a hidden project's lead can signal to a visible lead the same way.
+- `CLAUDE.md` and the README fetch this release's tarball.
+
+### Updating
+
+Nothing to do. Installing over 1.2.1 is optional: it changes only the version qmcp reports and,
+as every install does, takes every open window off. No template reads as behind. To roll back,
+install 1.2.1 over it.
+
 ## [1.2.1] — 2026-12-19
 
 A patch. dom0's services change how they count a hidden project for the hub, and an MCP

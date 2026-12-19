@@ -8,7 +8,7 @@ qubes they touch; running a command, copying a file out and reading or writing
 a firewall go straight to the qube or the Admin API, decided by the qrexec
 policy in dom0.
 
-**This file describes the code at this version (1.2.1). Read it first in any
+**This file describes the code at this version (1.2.2). Read it first in any
 session opened in this directory.** The release history is in `CHANGELOG.md`.
 
 ## Trust model
@@ -1637,7 +1637,7 @@ disposable template with curl and network; Qubes' stock `default-dvm` has both):
 ```sh
 # in dom0
 qvm-run --dispvm=default-dvm --pass-io \
-  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v1.2.1.tar.gz' \
+  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v1.2.2.tar.gz' \
   > /tmp/qmcp.tgz
 rm -rf /tmp/qubes-mcp && mkdir /tmp/qubes-mcp
 tar -xzf /tmp/qmcp.tgz -C /tmp/qubes-mcp --strip-components=1
@@ -2073,6 +2073,15 @@ real dom0's policy set.
 - **A hidden project over its quota** (only the operator can put it there)
   makes the hub's figure an under-count, and a hub create the real sum refuses
   then tells the hub that something it cannot see is over.
+- **The hub can still measure a hidden project's disk use through a lead.** It
+  runs commands as root in every lead it sees, and a lead's creates are judged
+  on the real sum, so the size at which a lead's create is refused with `pool
+  cap exceeded` moves with what the hidden project holds. The probe tells the
+  hub something only while the room left under the pool cap is smaller than
+  that lead's own quota headroom; each try is a real create, and its refusals
+  are logged as the lead's calls (past 60 in an hour, counted instead). A hidden
+  project's lead can signal to a visible lead the same way, by creating and
+  removing qubes.
 - **A lead's call still running 60 s after its removal starts waiting for it
   can finish after the removal**: the removal waits that long for the lead's
   calls already past their check, then goes on and says so. Such a call was checked while the lead had its
@@ -2429,8 +2438,9 @@ ends v0.9.16's consent daemon, whose unit every install left enabled; 1.0.2
 clears the debt 1.0.1 left open; 1.0.3 keeps root from following
 what the services may put in the directories they share with it; 1.1.0 lets
 AI space and the hub put desktop notifications in front of the operator; 1.2.0
-adds project proxies; 1.2.1, this one, tells a lead which disk limit refused
-its create and stops the hub reading a hidden project's size from its disk figure.
+adds project proxies; 1.2.1 tells a lead which disk limit refused its create
+and stops the hub reading a hidden project's size from its disk figure; 1.2.2,
+this one, names a way the hub can still measure that size.
 
 ## Anti-goals (immutable)
 
