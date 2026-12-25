@@ -1578,7 +1578,7 @@ class PolicyV2(unittest.TestCase):
     def test_the_hub_reaches_mgmt_only_through_the_services(self):
         # Every qmcp.* line into qmcp-mgmt routes a service qmcp-mgmt serves:
         # a service the library dropped leaves no allow behind.
-        sys.path.insert(0, str(HERE.parent / "dom0"))
+        sys.path.insert(0, str(HERE.parent / "mgmt"))
         # The library learns its instance from its own qube's name, which dom0
         # cannot read (`qubesdb-read /name`): this run asks for the default.
         with mock.patch.dict(os.environ, {"QMCP_INSTANCE": os.environ.get("QMCP_INSTANCE", "")}):

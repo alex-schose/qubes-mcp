@@ -14,7 +14,7 @@ import sys
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE.parent / "policy"))
 sys.path.insert(0, str(HERE))
 
@@ -52,7 +52,7 @@ def table(instance: str | None) -> dict:
     env = {k: v for k, v in os.environ.items() if k != names.ENV}
     if instance is not None:
         env[names.ENV] = instance
-    out = subprocess.run([sys.executable, "-I", "-B", "-c", _DUMP, str(HERE.parent / "dom0"),
+    out = subprocess.run([sys.executable, "-I", "-B", "-c", _DUMP, str(HERE.parent / "mgmt"),
                           *CONSTANTS], capture_output=True, text=True, env=env, check=True)
     return json.loads(out.stdout)
 
@@ -151,7 +151,7 @@ class AnotherInstancesBadges(unittest.TestCase):
                 "lab-managed", "lab-lead-p03", "mcp-ai", "qmcp-open")
         env = dict(os.environ, **{names.ENV: "lab"})
         got = json.loads(subprocess.run([sys.executable, "-I", "-B", "-c", code,
-                                         str(HERE.parent / "dom0"), *tags], env=env,
+                                         str(HERE.parent / "mgmt"), *tags], env=env,
                                         capture_output=True, text=True, check=True).stdout)
         self.assertEqual({t for t, f in got.items() if f},
                          {"ai-managed", "ai-dump", "qmcp-lead-p03", "qmcp-blocked", "qmcp-use"})
@@ -289,7 +289,7 @@ class AuditNames(unittest.TestCase):
         env = dict(os.environ, **{names.ENV: instance})
         out = subprocess.run([sys.executable, "-I", "-B", "-c",
                               "import sys, json; sys.path.insert(0, sys.argv[1]);" + code,
-                              str(HERE.parent / "dom0")], env=env, capture_output=True,
+                              str(HERE.parent / "mgmt")], env=env, capture_output=True,
                              text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)

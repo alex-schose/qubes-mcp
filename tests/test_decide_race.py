@@ -21,7 +21,7 @@ import types
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from qmcp import proposals  # noqa: E402

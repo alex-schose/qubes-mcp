@@ -15,12 +15,12 @@ import sys
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from qmcp import birth, core  # noqa: E402
 from policy_gate import PolicyGate, PolicyRefused  # noqa: E402
-from test_dom0 import Base  # noqa: E402
+from test_library import Base  # noqa: E402
 
 from qmcp import names  # noqa: E402
 
@@ -244,7 +244,7 @@ class CopyWritesOnlyIntoABirth(Base):
     def test_birth_holds_the_only_volume_copy(self):
         # A call that copies: qubesadmin's clone methods, or the raw Admin API
         # call. policyread names the services only as questions for qrexec.
-        lib = HERE.parent / "dom0" / "qmcp"
+        lib = HERE.parent / "mgmt" / "qmcp"
         call = r"\.clone\(|clone_vm\(|qubesd_call\([^)]*volume\.Clone"
         hits = sorted(f.name for f in lib.glob("*.py") if re.search(call, f.read_text()))
         self.assertEqual(hits, ["birth.py"])

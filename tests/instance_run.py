@@ -94,7 +94,7 @@ def main(argv) -> int:
                         ignore=shutil.ignore_patterns("__pycache__"))
         default = (ROOT / "policy" / "30-qmcp.policy").read_text()
         (tmp / "policy" / f"30-qmcp-{n}.policy").write_text(instance.render(default, n))
-        for d in ("dom0", "qubes_mcp", "deploy"):
+        for d in ("mgmt", "qubes_mcp", "deploy"):
             if (ROOT / d).exists():
                 os.symlink(ROOT / d, tmp / d)
         for f in ("pyproject.toml",):

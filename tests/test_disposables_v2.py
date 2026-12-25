@@ -14,13 +14,13 @@ import sys
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from policy_gate import PolicyGate  # noqa: E402
-from test_dom0 import Base  # noqa: E402
+from test_library import Base  # noqa: E402
 
-DOM0 = HERE.parent / "dom0" / "qmcp"
+LIB = HERE.parent / "mgmt" / "qmcp"
 
 
 class DisposablesV2(Base):
@@ -81,7 +81,7 @@ class DisposablesV2(Base):
         self.assertIn("keep failed (rolled back)", r["error"])
 
     def test_no_pci_read_is_left(self):
-        found = [f"{p.name}:{n}" for p in sorted(DOM0.glob("*.py"))
+        found = [f"{p.name}:{n}" for p in sorted(LIB.glob("*.py"))
                  for n, line in enumerate(p.read_text().splitlines(), 1)
                  if "device.pci" in line.split("#", 1)[0] or "pci_devices(" in line.split("#", 1)[0]]
         self.assertEqual(found, [])

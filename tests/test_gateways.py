@@ -16,12 +16,12 @@ import sys
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 import policyview  # noqa: E402
 from qmcp import core, firewall, fleet, gateways, projects, proposals, scope  # noqa: E402
-from test_dom0 import HUB  # noqa: E402
+from test_library import HUB  # noqa: E402
 from test_projects import LEAD, ProjectBase  # noqa: E402
 
 ENDPOINT = ["action=accept dsthost=api.anthropic.com proto=tcp dstports=443-443",

@@ -12,7 +12,7 @@ import unittest
 
 PUBLIC_DIR = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PUBLIC_DIR))
-sys.path.insert(0, str(PUBLIC_DIR / "dom0"))
+sys.path.insert(0, str(PUBLIC_DIR / "mgmt"))
 
 from qubes_mcp import tools  # noqa: E402
 from qmcp import cli, policyread, proposals, services  # noqa: E402

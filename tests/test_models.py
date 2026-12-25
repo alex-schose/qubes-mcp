@@ -26,11 +26,11 @@ import sys
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from qmcp import core, firewall, fleet, projects, proposals, scope  # noqa: E402
-from test_dom0 import HUB  # noqa: E402
+from test_library import HUB  # noqa: E402
 from test_projects import LEAD, OTHER_LEAD, ProjectBase  # noqa: E402
 
 MODEL = "ai-hub-model"

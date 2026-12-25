@@ -14,13 +14,13 @@ import sys
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 import policyview  # noqa: E402
 from qmcp import core, fleet, gateways, projects  # noqa: E402
 from fakequbes import Injected  # noqa: E402
-from test_dom0 import state  # noqa: E402
+from test_library import state  # noqa: E402
 from test_projects import LEAD, OTHER_LEAD, ProjectBase  # noqa: E402
 
 PX = "ai-osint-px"

@@ -13,7 +13,7 @@ unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
 SRC="$(cd "$(dirname "$0")/../.." && pwd)"
 cd /    # no python3 below imports from where the operator stood
 [ "$(id -u)" = 0 ] || { echo "install-in-template.sh: run as root in qmcp-mgmt-tpl" >&2; exit 1; }
-[ -f "$SRC/dom0/qmcp/services.py" ] || { echo "install-in-template.sh: not a qubes-mcp release: $SRC" >&2; exit 1; }
+[ -f "$SRC/mgmt/qmcp/services.py" ] || { echo "install-in-template.sh: not a qubes-mcp release: $SRC" >&2; exit 1; }
 # No passwordless root (a minimal template's default): qmcp-mgmt runs
 # everything as one user, and that user must not become root. Judged by what
 # the user can do, so any template qualifies that does not let it.
@@ -41,7 +41,7 @@ install -d -m 0755 "$LIB" "$LIB/qmcp.new"
 # nothing reads them now.
 rm -rf "$LIB/template-rpc"
 rm -f "$LIB/pyproject.toml"
-install -m 0644 "$SRC"/dom0/qmcp/*.py "$LIB/qmcp.new/"
+install -m 0644 "$SRC"/mgmt/qmcp/*.py "$LIB/qmcp.new/"
 # Two renames, so the library is whole at every moment but between them.
 rm -rf "$LIB/qmcp.old"
 [ ! -d "$LIB/qmcp" ] || mv "$LIB/qmcp" "$LIB/qmcp.old"
@@ -49,9 +49,9 @@ mv "$LIB/qmcp.new" "$LIB/qmcp"
 rm -rf "$LIB/qmcp.old"
 sed -n 's/^version = "\(.*\)"/\1/p' "$SRC/pyproject.toml" > "$LIB/VERSION"
 chmod 0644 "$LIB/VERSION"    # whatever root's umask: the one user reads it (qmcp settings)
-install -m 0755 "$SRC/dom0/bin/qmcp" /usr/bin/qmcp
-install -m 0755 "$SRC/dom0/bin/qmcp-gui" /usr/bin/qmcp-gui
-install -m 0755 "$SRC/dom0/bin/qmcp-events" /usr/bin/qmcp-events
+install -m 0755 "$SRC/mgmt/bin/qmcp" /usr/bin/qmcp
+install -m 0755 "$SRC/mgmt/bin/qmcp-gui" /usr/bin/qmcp-gui
+install -m 0755 "$SRC/mgmt/bin/qmcp-events" /usr/bin/qmcp-events
 install -d -m 0755 "$LIB/share"
 install -m 0644 "$SRC/policy/30-qmcp.policy" "$SRC/policy/instance.py" "$LIB/share/"
 
@@ -64,7 +64,7 @@ for f in /etc/qubes-rpc/qmcp.*; do
     case " $SVCS " in *" ${f##*/} "*) ;; *) rm -f "$f" ;; esac
 done
 for svc in $SVCS; do
-    install -m 0755 "$SRC/dom0/rpc/qmcp-service" "/etc/qubes-rpc/$svc"
+    install -m 0755 "$SRC/mgmt/rpc/qmcp-service" "/etc/qubes-rpc/$svc"
 done
 
 # qmcp's state, which bind-dirs keeps on qmcp-mgmt's /rw: made here too, so

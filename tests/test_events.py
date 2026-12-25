@@ -4,7 +4,7 @@ import pathlib
 import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dom0"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "mgmt"))
 from qmcp import events  # noqa: E402
 
 

@@ -11,11 +11,11 @@ import sys
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from qmcp import fleet, names  # noqa: E402
-from test_dom0 import Base  # noqa: E402
+from test_library import Base  # noqa: E402
 
 
 class Persistence(Base):

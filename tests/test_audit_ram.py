@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from qmcp import audit  # noqa: E402
@@ -91,7 +91,7 @@ class DroppedSurvives(ModeBase):
     qmcp-mgmt does not erase it, and on /run only when that cannot be written."""
 
     def test_the_marker_is_kept_off_run(self):
-        src = (HERE.parent / "dom0" / "qmcp" / "audit.py").read_text()
+        src = (HERE.parent / "mgmt" / "qmcp" / "audit.py").read_text()
         self.assertIn('DROPPED_PATH = "/var/lib/qmcp/audit-dropped"', src)
 
     def test_a_restart_clearing_run_keeps_the_count(self):

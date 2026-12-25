@@ -14,7 +14,7 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 DEPLOY = ROOT / "deploy" / "mgmt"
-LIB = ROOT / "dom0" / "qmcp"
+LIB = ROOT / "mgmt" / "qmcp"
 INSTALLER = DEPLOY / "install-in-template.sh"
 
 

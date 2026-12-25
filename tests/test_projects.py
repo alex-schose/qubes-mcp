@@ -1,6 +1,6 @@
 """Offline suite for projects: leads, slots and the operator's project commands.
 
-It runs the library (dom0/qmcp) against tests/fakequbes.py, as test_dom0.py does. A
+It runs the library (mgmt/qmcp) against tests/fakequbes.py, as test_library.py does. A
 lead is a second principal, so every property the hub has is checked again
 from a lead's seat, scoped to its project, and every way a lead could reach
 past its project is tried. Where the library closes a gap the platform leaves
@@ -20,13 +20,13 @@ import unittest
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 import policyview  # noqa: E402
 from qmcp import audit, budget, core, fleet, names, projects, services  # noqa: E402
 from fakequbes import GiB  # noqa: E402
-from test_dom0 import Base  # noqa: E402
+from test_library import Base  # noqa: E402
 from qmcp import gateways  # noqa: E402
 
 LEAD = "ai-osint-lead"
@@ -1532,7 +1532,7 @@ class EditAndCli(ProjectBase):
     def test_a_command_whose_reader_went_away_exits_with_its_own_status(self):
         # Not 120 from the interpreter's exit flush into the dead pipe.
         import subprocess
-        code = ("import sys; sys.path.insert(0, 'dom0'); from qmcp import cli; "
+        code = ("import sys; sys.path.insert(0, 'mgmt'); from qmcp import cli; "
                 "sys.exit(cli.main(['version']))")
         p = subprocess.Popen([sys.executable, "-c", code], cwd=str(HERE.parent),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1819,7 +1819,7 @@ class HardwareFindings(ProjectBase):
     def test_every_lock_lives_in_the_runtime_dirs_tmpfiles_makes(self):
         # Each lock and counter is in a directory qmcp-mgmt's tmpfiles makes
         # at boot, so a reboot never leaves one with nowhere to go.
-        src = {m: (HERE.parent / "dom0" / "qmcp" / f"{m}.py").read_text()
+        src = {m: (HERE.parent / "mgmt" / "qmcp" / f"{m}.py").read_text()
                for m in ("budget", "core", "proposals", "audit", "projects")}
         for m, const in (("budget", 'LOCK_PATH = "/run/qmcp/state/create.lock"'),
                          ("proposals", 'LOCK_PATH = "/run/qmcp/state/proposals.lock"')):

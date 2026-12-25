@@ -1,6 +1,6 @@
 """The services, the funnel and the hub server: regression tests. Every
 test here failed on the tree before its fix, and runs against tests/fakequbes.py
-and the policy gate, as test_projects.py and test_dom0.py do.
+and the policy gate, as test_projects.py and test_library.py do.
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from qmcp import budget, core, fleet, gateways, projects, services  # noqa: E402

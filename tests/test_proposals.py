@@ -1,6 +1,6 @@
 """Offline suite for proposals: the hub asks, the operator accepts.
 
-It runs the library (dom0/qmcp) against tests/fakequbes.py, as test_projects.py does,
+It runs the library (mgmt/qmcp) against tests/fakequbes.py, as test_projects.py does,
 with the store in a temporary directory. The guarantees, each with a test that
 fails when it breaks:
 
@@ -39,13 +39,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 import policyview  # noqa: E402
 from qmcp import audit, budget, cli, core, fleet, projects, proposals, services  # noqa: E402
 from fakequbes import GiB  # noqa: E402
-from test_dom0 import HUB  # noqa: E402
+from test_library import HUB  # noqa: E402
 from test_projects import LEAD, ProjectBase  # noqa: E402
 
 DAY = 24 * 3600

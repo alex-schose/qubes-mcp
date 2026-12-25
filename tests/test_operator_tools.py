@@ -19,13 +19,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from qmcp import (budget, cli, core, fleet, names, opfiles, projects,  # noqa: E402
                   restored)
 from fakequbes import GiB  # noqa: E402
-from test_dom0 import HUB  # noqa: E402
+from test_library import HUB  # noqa: E402
 from test_projects import LEAD, ProjectBase  # noqa: E402
 
 class ToolsBase(ProjectBase):

@@ -41,12 +41,12 @@ import threading
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 import scratch  # noqa: E402
 import test_projects  # noqa: E402
-from test_dom0 import HUB  # noqa: E402
+from test_library import HUB  # noqa: E402
 from qmcp import budget, cli as qcli, core, fleet, projects, proposals, restored, services  # noqa: E402
 
 LEAD, OTHER_LEAD = test_projects.LEAD, test_projects.OTHER_LEAD

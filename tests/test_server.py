@@ -1022,7 +1022,7 @@ class QrexecTests(InProcessFakeCase):
                 self.assertEqual(self.fake.calls()[-1][0], "qmcp-mgmt-x", own)
 
     def test_the_instance_rule_is_qmcp_mgmts(self):
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dom0"))
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mgmt"))
         from qmcp import names
         self.assertEqual(qrexec._INSTANCE_RE.pattern, names.NAME_RE.pattern)
         self.assertEqual(qrexec._INSTANCE_RESERVED, names.RESERVED)
@@ -2217,7 +2217,7 @@ class ProposalContractTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        dom0 = str(PUBLIC_DIR / "dom0")
+        dom0 = str(PUBLIC_DIR / "mgmt")
         if dom0 not in sys.path:
             sys.path.insert(0, dom0)
         from qmcp import fleet, proposals

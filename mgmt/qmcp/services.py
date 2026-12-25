@@ -1,7 +1,7 @@
 """qmcp.services — the eleven qmcp.* qrexec services.
 
 Each one is installed in qmcp-mgmt's template under its service name, as a
-shim that runs `dom0/rpc/qmcp-service`, which calls `main(<name>)`. Every call runs the same funnel: the caller holds
+shim that runs `mgmt/rpc/qmcp-service`, which calls `main(<name>)`. Every call runs the same funnel: the caller holds
 one of its concurrency slots, sends at most 64 KiB, must then be a principal
 (the hub, or a lead whose badges and record agree), and gets exactly one JSON
 reply. State-changing services leave one audit line.

@@ -13,14 +13,14 @@ import unittest
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 import policyview  # noqa: E402
 from qmcp import core, fleet  # noqa: E402
-from test_dom0 import Base  # noqa: E402
+from test_library import Base  # noqa: E402
 
-DOM0 = HERE.parent / "dom0" / "qmcp"
+LIB = HERE.parent / "mgmt" / "qmcp"
 GLOBALS = ("default_netvm", "default_dispvm", "default_template", "management_dispvm",
            "updatevm", "clockvm", "default_guivm", "default_audiovm", "default_kernel",
            "default_pool", "default_qrexec_timeout", "default_shutdown_timeout")
@@ -31,7 +31,7 @@ class NoGlobalReads(Base):
     def test_the_library_names_no_global_setting_on_app(self):
         found = []
         pat = re.compile(r"\bapp\.(" + "|".join(GLOBALS) + r")\b")
-        for path in sorted(DOM0.glob("*.py")):
+        for path in sorted(LIB.glob("*.py")):
             for n, line in enumerate(path.read_text().splitlines(), 1):
                 code = line.split("#", 1)[0]
                 if pat.search(code):

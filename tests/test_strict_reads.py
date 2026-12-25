@@ -11,7 +11,7 @@ or it does what was asked, and it never reports done what it left undone.
 
 `fakequbes` fails tag reads as qubesadmin's do (`tag.List` and `tag.Get`, each
 optionally `:<qube>`) and property reads with its AttributeError. The last
-class walks the library's (dom0/qmcp) source for the pattern itself.
+class walks the library's (mgmt/qmcp) source for the pattern itself.
 """
 from __future__ import annotations
 
@@ -23,13 +23,13 @@ import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 import policyview  # noqa: E402
 from qmcp import birth, budget, core, fleet, gateways, names, projects, proposals, scope  # noqa: E402
 from fakequbes import GiB  # noqa: E402
-from test_dom0 import HUB  # noqa: E402
+from test_library import HUB  # noqa: E402
 from test_projects import LEAD, ProjectBase  # noqa: E402
 
 #: More reads than any one call makes of one qube under one key.
@@ -935,13 +935,13 @@ def unallowed_trys(scanned) -> list:
 
 class NoLenientReads(unittest.TestCase):
     """A qube property read with a default answers a failed read with that
-    default. In the library (dom0/qmcp), `getattr` with a default, `hasattr` and
+    default. In the library (mgmt/qmcp), `getattr` with a default, `hasattr` and
     `_safe` around a qube property are refused here, and so is a `try` that
     reads one and swallows the failure, unless ALLOWED_TRY names its function
     with the reason its answer is the restrictive one, or is reported."""
 
     def scanned(self):
-        for path in sorted((HERE.parent / "dom0" / "qmcp").glob("*.py")):
+        for path in sorted((HERE.parent / "mgmt" / "qmcp").glob("*.py")):
             yield path.name, lenient_reads(ast.parse(path.read_text(), filename=str(path)))
 
     def test_no_qube_property_is_read_with_a_default(self):
@@ -1039,7 +1039,7 @@ class NoUndecodedReads(unittest.TestCase):
 
     def test_every_text_read_handles_a_bad_byte(self):
         found = []
-        for path in sorted((HERE.parent / "dom0" / "qmcp").glob("*.py")):
+        for path in sorted((HERE.parent / "mgmt" / "qmcp").glob("*.py")):
             for fn, line in undecoded_reads(ast.parse(path.read_text(), filename=str(path))):
                 found.append(f"{path.name}:{line} {fn}")
         self.assertEqual(found, [], "catch UnicodeDecodeError where the OSError is caught")

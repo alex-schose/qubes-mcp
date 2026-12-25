@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "dom0"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "mgmt"))
 from qmcp import names, policyread  # noqa: E402
 from tests import test_policy_v2 as pv2  # noqa: E402
 

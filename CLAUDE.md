@@ -1,6 +1,6 @@
 # qubes-mcp — design reference
 
-**This file describes the code at version 2.1.0**: why the design is safe, and what it accepts.
+**This file describes the code at version 2.1.1**: why the design is safe, and what it accepts.
 How to install, operate, migrate and remove it is in `README.md`; the release history is in
 `CHANGELOG.md`. Read this file first in any session opened in this directory.
 
@@ -228,7 +228,7 @@ instance; there is no hidden project. The README's *A second instance* has the s
   The environment variable `QMCP_INSTANCE` overrides that name, for the tests only (`""` is the
   default instance); no unit or shell of a real `qmcp-mgmt` sets it, and a wrong value fails
   closed, since the policy names each instance's tags exactly.
-  `dom0/qmcp/names.py` holds every name that follows the instance.
+  `mgmt/qmcp/names.py` holds every name that follows the instance.
 - **The hub's server finds its `qmcp-mgmt` the same way** (`mcp-control-N` calls `qmcp-mgmt-N`); a
   lead of instance N is started with `QUBES_MCP_MGMT=qmcp-mgmt-N`. A value that is no qube name gets
   the one opaque refusal, and every instance's policy refuses another instance's hub and leads.
@@ -543,7 +543,7 @@ sequenceDiagram
 ## Concurrency: authority is checked when the work is done
 
 The locks live under `/run/qmcp/` and are gone at every restart of `qmcp-mgmt`. The code is in
-`dom0/qmcp/core.py`, `budget.py`, `fleet.py` and `restored.py`.
+`mgmt/qmcp/core.py`, `budget.py`, `fleet.py` and `restored.py`.
 
 | Lock | What it serialises |
 |---|---|
@@ -574,8 +574,8 @@ The locks live under `/run/qmcp/` and are gone at every restart of `qmcp-mgmt`. 
 
 ### In `qmcp-mgmt`
 
-Each is the same shim (`dom0/rpc/qmcp-service`), installed under its name and dispatching to
-`dom0/qmcp/services.py`. Every call runs one funnel (`core.py`): the caller holds one of its
+Each is the same shim (`mgmt/rpc/qmcp-service`), installed under its name and dispatching to
+`mgmt/qmcp/services.py`. Every call runs one funnel (`core.py`): the caller holds one of its
 concurrency slots (the hub 8; a lead 4, and all leads together 16, from a pool separate from the
 hub's, so no lead can lock the hub out), sends at most 64 KiB within 15 s (refused before it is
 parsed, and before the caller is known to be a principal, so it is not logged), must then be a
@@ -827,7 +827,7 @@ it names this instance's.
 - **Lead firewall forms** show the rules now and after; taking a lead's network for a model qube,
   or sharing a model qube, is said in red before OK.
 - **The window cannot go stale.** Every operator-visible command and option is offered by a form or
-  pane, or exempted with a reason in `dom0/qmcp/guimodel.py`; `tests/test_gui.py` fails otherwise.
+  pane, or exempted with a reason in `mgmt/qmcp/guimodel.py`; `tests/test_gui.py` fails otherwise.
   Exempt: `audit --path` and `--auto`, `restored accept --all` (Accept
   all names the qubes it showed, so a qube held since is never accepted unseen).
 
@@ -1109,15 +1109,15 @@ space, so a compromise of it, or a bug in it, is bounded by the policy, not by i
 README.md, CHANGELOG.md, CLAUDE.md, OPEN_QUESTIONS.md, LICENSE, pyproject.toml
 qubes_mcp/          the hub and the leads: server.py (MCP over stdio), tools.py (the 22
                     tools), qrexec.py (transport, finds qmcp-mgmt), cli.py, __main__.py
-dom0/qmcp/          the library, which runs in qmcp-mgmt (the directory keeps its 1.x name):
+mgmt/qmcp/          the library, which runs in qmcp-mgmt:
                     names (the instance's names), core (the shared checks), services,
                     projects, proposals, gateways, firewall (a lead's), birth, budget, scope,
                     audit, fleet (check, roles, projects), restored (the restore
                     check), events (the event daemon),
                     policyread (the policy checks), opfiles (setup, settings), cli, and the
                     window: gui (GTK) over guimodel (what it decides, no GTK)
-dom0/rpc/           qmcp-service, the one shim installed under every service name
-dom0/bin/           qmcp, qmcp-gui, qmcp-events
+mgmt/rpc/           qmcp-service, the one shim installed under every service name
+mgmt/bin/           qmcp, qmcp-gui, qmcp-events
 policy/             30-qmcp.policy, and instance.py (renders instance N's file)
 deploy/mgmt/        install-in-template.sh, the units and timers, tmpfiles, bind-dirs, the
                     desktop entry

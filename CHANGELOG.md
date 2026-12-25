@@ -23,6 +23,20 @@ From 1.0.0 the version says what an update asks of you; 1.0.0's entry says how, 
 entry amends it: from 1.1.0 a widening of what AI space or the hub may do is a minor, named as
 such.
 
+## [2.1.1] — 2026-12-25
+
+A patch: source files move. Nothing `qmcp-mgmt`, the hub or a lead runs changes, and the policy
+file is the same. Updating is the README's *Updating*, nothing more.
+
+### Fixed
+
+- The source directory of the library, the `qmcp` commands and the service shim was still called
+  `dom0/`, its 1.x name, though since 2.0 none of it runs in dom0: a reader of the repository saw a
+  `dom0/` full of code that dom0 never gets. It is `mgmt/` now, after the qube that runs it,
+  `qmcp-mgmt`. The installer copies from there to the same installed paths as before. Entries below
+  keep the old paths.
+- `tests/test_dom0.py`, the library's suite, is `tests/test_library.py` for the same reason.
+
 ## [2.1.0] — 2026-12-25
 
 A minor: `qmcp check` gains an item. Updating needs one dom0 command before the restart (README,

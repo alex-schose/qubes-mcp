@@ -1,4 +1,4 @@
-"""A fake qubesadmin for the library's (dom0/qmcp) offline suite.
+"""A fake qubesadmin for the library's (mgmt/qmcp) offline suite.
 
 It models the platform behaviour the library's security depends on, not just
 return values: in 0.9.x a mock whose clone returned a clean qube kept a

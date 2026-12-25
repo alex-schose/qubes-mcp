@@ -1,4 +1,4 @@
-"""Offline suite for the library (dom0/qmcp, run in qmcp-mgmt) against
+"""Offline suite for the library (mgmt/qmcp, run in qmcp-mgmt) against
 tests/fakequbes.py.
 
 Every security property the design claims for the services and the operator
@@ -21,7 +21,7 @@ import unittest
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 import policyview  # noqa: E402

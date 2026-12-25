@@ -52,7 +52,7 @@ from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "dom0"))
+sys.path.insert(0, str(HERE.parent / "mgmt"))
 sys.path.insert(0, str(HERE))
 
 from qmcp import audit, budget, cli, core, firewall, fleet, gateways, projects, proposals  # noqa: E402
@@ -60,11 +60,11 @@ from qmcp import names, restored  # noqa: E402
 from qmcp import guimodel as gm  # noqa: E402
 from fakequbes import GiB, _qubesd_rule  # noqa: E402
 from policyview import Qrexec  # noqa: E402
-from test_dom0 import HUB  # noqa: E402
+from test_library import HUB  # noqa: E402
 from test_projects import LEAD, OTHER_LEAD, ProjectBase  # noqa: E402
 
-GUI_SRC = HERE.parent / "dom0" / "qmcp" / "gui.py"
-MODEL_SRC = HERE.parent / "dom0" / "qmcp" / "guimodel.py"
+GUI_SRC = HERE.parent / "mgmt" / "qmcp" / "gui.py"
+MODEL_SRC = HERE.parent / "mgmt" / "qmcp" / "guimodel.py"
 #: Rules a lead-firewall proposal sets, as the hub sends them.
 RULES = ["action=accept proto=tcp dsthost=example.com dstports=443",
          "action=accept specialtarget=dns", "action=drop"]
@@ -2965,7 +2965,7 @@ class Structure(unittest.TestCase):
                 "    sys.modules[m] = None\nimport qmcp.guimodel, qmcp.cli\n")
         if Gtk is not None:
             code += "import qmcp.gui\n"
-        env = dict(os.environ, PYTHONPATH=str(HERE.parent / "dom0"), PYTHONDONTWRITEBYTECODE="1")
+        env = dict(os.environ, PYTHONPATH=str(HERE.parent / "mgmt"), PYTHONDONTWRITEBYTECODE="1")
         r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
                            timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -3006,12 +3006,12 @@ class Structure(unittest.TestCase):
         self.assertIn('install -m 0644 "$M/qubes-mcp.desktop" /usr/share/applications/qubes-mcp.desktop',
                       install)
         command = [shlex.split(l)[-1] for l in install
-                   if l.startswith('install -m 0755 "$SRC/dom0/bin/qmcp" ')]
+                   if l.startswith('install -m 0755 "$SRC/mgmt/bin/qmcp" ')]
         self.assertEqual(command, [gm.QMCP])
-        self.assertIn('install -m 0755 "$SRC/dom0/bin/qmcp-gui" /usr/bin/qmcp-gui', install)
-        launcher = (HERE.parent / "dom0" / "bin" / "qmcp-gui").read_text()
+        self.assertIn('install -m 0755 "$SRC/mgmt/bin/qmcp-gui" /usr/bin/qmcp-gui', install)
+        launcher = (HERE.parent / "mgmt" / "bin" / "qmcp-gui").read_text()
         self.assertIn('sys.path.insert(0, "/usr/lib/qmcp")', launcher)
-        self.assertTrue(os.access(HERE.parent / "dom0" / "bin" / "qmcp-gui", os.X_OK))
+        self.assertTrue(os.access(HERE.parent / "mgmt" / "bin" / "qmcp-gui", os.X_OK))
 
 
 # ======================================================================= the GTK window
