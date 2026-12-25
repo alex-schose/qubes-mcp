@@ -108,7 +108,7 @@ NEVER_TAGS = ["backup-restore-mgmt", "backup-restore-in-progress", "backup-resto
 CREATES = ["admin.vm.Create.AppVM", "admin.vm.Create.StandaloneVM",
            "admin.vm.Create.TemplateVM", "admin.vm.CreateInPool.AppVM",
            "admin.vm.CreateInPool.StandaloneVM", "admin.vm.CreateInPool.TemplateVM"]
-MGMT_BOOT = ["qubes.GetDate", "qubes.WaitForSession", "qubes.SyncAppMenus",
+MGMT_BOOT = ["qubes.GetDate", "qubes.SyncAppMenus",
              "qubes.NotifyTools", "qubes.NotifyUpdates", "qubes.FeaturesRequest",
              "qubes.GetRandomizedTime"]
 #: The services stock Qubes answers with a dialog between two qubes; qmcp
@@ -669,6 +669,18 @@ def _cases():
     for s in MGMT_BOOT:
         add("mgmt boot service", s, MGMT, "@adminvm", "allow")
     add("mgmt notifies through @default", "qubes.Notifications", MGMT, "@default", allow_d0)
+    add("mgmt: no dom0 session wait", "qubes.WaitForSession", MGMT, "@adminvm", "deny")
+    # custom-persist is set from dom0 on qmcp-mgmt; qmcp-mgmt cannot clear it,
+    # nor tag itself into its own scope to reach its features.
+    # The custom-persist.<x> features name the paths it keeps (QubesDB /persist/).
+    for m in ("admin.vm.feature.Set+service.custom-persist",
+              "admin.vm.feature.Remove+service.custom-persist",
+              "admin.vm.feature.Set+custom-persist.home",
+              "admin.vm.feature.Remove+custom-persist.home",
+              "admin.vm.tag.Set+ai-managed", "admin.vm.tag.Set+qmcp-birth",
+              "admin.vm.tag.Set+qmcp-adopt"):
+        for tgt in (MGMT, MGMT + "-tpl"):
+            add("mgmt cannot reach its own persistence", m, MGMT, tgt, "deny")
     add("mgmt clock through @default", "qubes.GetDate", MGMT, "@default", allow_d0)
     add("mgmt icon updater", "qubes.WindowIconUpdater", MGMT, "@adminvm", "deny notify=no")
     # --- qmcp-mgmt runs nothing in any qube: no qubes.VMShell, whatever the target
@@ -908,8 +920,11 @@ def _cases():
         add("E: the hub writes AI firewalls", m, HUB, "ai-work", "allow target=@adminvm")
     for svc in ("qubes.GetDate", "qubes.Notifications"):
         add("G: the hub's clock and notices", svc, HUB, "@default", "allow target=dom0")
-    for svc in ("qubes.GetDate", "qubes.GetImageRGBA", "qubes.WaitForSession"):
-        add("G: the hub's own dom0 services", svc, HUB, "@adminvm", "allow")
+    add("G: the hub's own dom0 clock", "qubes.GetDate", HUB, "@adminvm", "allow")
+    # No stock rule grants these to dom0, and nothing calls them there (a week of
+    # a box's policy journal and restarts under 2.1.0; dom0 has no GetImageRGBA handler).
+    for svc in ("qubes.GetImageRGBA", "qubes.WaitForSession"):
+        add("G: no dom0 image or session wait for the hub", svc, HUB, "@adminvm", "deny")
     add("G: the hub's window icon, no notice", "qubes.WindowIconUpdater", HUB, "@adminvm",
         "deny notify=no")
     for svc in ("qubes.Filecopy", "qubes.OpenInVM", "qubes.OpenURL", "qubes.ClipboardCopy",
@@ -929,8 +944,7 @@ WRAPPERS_TO_DOM0 = WRAPPERS
 EXEC_FAMILY = ["qubes.VMShell", "qubes.VMRootShell", "qubes.VMExec", "qubes.VMExecGUI"]
 BOOT_SERVICES = ["qubes.FeaturesRequest", "qubes.NotifyTools", "qubes.NotifyUpdates",
                  "qubes.SyncAppMenus", "qubes.GetRandomizedTime"]
-HUB_SYSTEM = ["qubes.GetDate", "qubes.GetImageRGBA", "qubes.WaitForSession",
-              "qubes.SyncAppMenus", "qubes.NotifyTools", "qubes.NotifyUpdates",
+HUB_SYSTEM = ["qubes.GetDate", "qubes.SyncAppMenus", "qubes.NotifyTools", "qubes.NotifyUpdates",
               "qubes.FeaturesRequest", "qubes.GetRandomizedTime"]
 POLICY_API = ["policy.List", "policy.include.List", "policy.Get", "policy.include.Get",
               "policy.GetFiles", "policy.Replace", "policy.include.Replace", "policy.Remove",

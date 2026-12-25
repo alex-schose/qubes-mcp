@@ -1167,7 +1167,8 @@ class QrexecTests(InProcessFakeCase):
             ({"raw": "", "rc": 126}, REFUSED),
             # qubesd's empty answer to an exception it did not catch, exit 0.
             ({"raw": ""}, REFUSED),
-            ({"raw": "action=drop\n"}, {"ok": True, "stdout": "action=drop\n"}),  # unframed
+            ({"raw": "action=drop\n"}, REFUSED),       # unframed: qubesd always frames
+            ({"raw": "0"}, REFUSED),                    # a status byte with no NUL
         ]
         for response, expected in cases:
             with self.subTest(response=response):

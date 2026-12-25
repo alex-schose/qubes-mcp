@@ -1,6 +1,6 @@
 # qubes-mcp — design reference
 
-**This file describes the code at version 2.0.1**: why the design is safe, and what it accepts.
+**This file describes the code at version 2.1.0**: why the design is safe, and what it accepts.
 How to install, operate, migrate and remove it is in `README.md`; the release history is in
 `CHANGELOG.md`. Read this file first in any session opened in this directory.
 
@@ -766,9 +766,9 @@ order:
   refused call of `qmcp-mgmt`'s keeps the notice.
 - **F. Copies from AI space:** the operator's dialog, unless A, D2 or N refused them or B allowed
   them. qrexec turns a target that does not exist into `@default`, so the dialog reveals no names.
-- **G. The hub's own operator UX:** its boot services, clock, desktop notifications,
-  `qubes.GetImageRGBA` to dom0, the copy, open, clipboard, start-app and image dialogs to any
-  qube, and USB attach through dialogs (`qubes.USB` to `sys-usb` included).
+- **G. The hub's own operator UX:** its boot services (those stock Qubes allows every qube), clock,
+  desktop notifications, the copy, open, clipboard, start-app and image dialogs to any qube, and
+  USB attach through dialogs (`qubes.USB` to `sys-usb` included).
 - **H. The hub's catch-alls:** everything else is refused.
 
 So, outside a project slot, every service stock Qubes 4.3 answers with a dialog (a copy, a
@@ -888,6 +888,8 @@ README. Three facts hold through all of them:
   without `python3-qubesadmin`.
 - **A new qube enters the scope by `tag-created-vm-with`** = `qmcp-birth mcp-ai` on `qmcp-mgmt`
   (instance N: `N-birth mcp-ai`); `mcp-mgmt` goes on `qmcp-mgmt` and its template.
+- **`custom-persist` on `qmcp-mgmt`** (dom0's `qvm-service`), so only the template's three bind
+  directories survive a restart (residual risk 15).
 - **The file and the qubes it names.** Every qube the file names (`qmcp-mgmt`, its template, the
   hub, `sys-usb`) exists before the file goes in, and the file goes before any of them is removed
   (residual risk 11); `qmcp check` fails until dom0's file is the release's.
@@ -998,6 +1000,13 @@ space, so a compromise of it, or a bug in it, is bounded by the policy, not by i
     while that instance's AI may edit what the router's firewall runs on. The operator checks it in
     dom0 (`qvm-ls --raw-data --fields NAME,TEMPLATE,TAGS`: no enrolled router's template wears
     another instance's `N-managed`).
+15. **Persistence through data.** dom0 turns Qubes' `custom-persist` on for `qmcp-mgmt`, so a start
+    runs nothing from `/rw/config` and keeps neither `/home` nor `/usr/local` (measured on 4.3, with
+    a plant in each and the service off as the control); `qmcp-mgmt` cannot clear it, and
+    `qmcp check` fails while it is off or while `/rw/config` holds code. What must persist cannot be
+    reset this way: `/etc/qmcp`, `/var/lib/qmcp` (projects, caps, proposals) and `/var/log/qmcp`
+    are `qmcp-mgmt`'s user's to write, so a compromise can leave records the next start acts on.
+    That is the authority the items above already grant it, held over a restart.
 
 **What the design leaves open whatever `qmcp-mgmt` does.**
 
@@ -1080,12 +1089,12 @@ space, so a compromise of it, or a bug in it, is bounded by the policy, not by i
 - **No Admin API for AI space, and no tag writes by the hub.** The one exception in AI space is a
   project's lead, which may read and write the firewall of its own project's members and nothing
   else. The hub's direct Admin API calls are the firewall methods on AI-space qubes (writes only on
-  managed ones that are not leads) and, behind the operator's dialog, USB attach, detach and
-  listing for itself.
+  managed ones that are not leads) and, behind the operator's dialog, USB attach and detach for
+  itself and dom0's own USB list.
 - **Never scope policy, ownership or any gate on `created-by-*` or `disp-created-by-*`.** qubesd
   stamps `created-by-` with the calling domain, so it cannot tell an AI-created qube from an
-  operator-created one, and `created-by-qmcp-mgmt` could never be removed, so a revoked qube would
-  stay in reach. Scope is tags.
+  operator-created one, and only dom0 can remove `created-by-qmcp-mgmt` (qubesd protects the tag
+  from every other qube), so `qmcp-mgmt` itself could never let go of a revoked qube. Scope is tags.
 - **No approval path outside qmcp's proposals.** The operator accepts in `qmcp-mgmt`'s window or
   terminal; Qubes' own `ask` dialogs are Qubes' confirmation, not a second path.
 - **No AI root in templates by membership.** Templates, disposable templates, enrolled gateways and

@@ -654,9 +654,20 @@ def _create_failed(app, call, name, what, exc) -> core.Refusal:
     exists = _exists(app, name)
     if exists is not False:
         call.landed = True          # it may be this call's: its line is never withheld
-    if exists:
+    if exists and _visible_by_name(app, name, call.principal):
         return refuse(f"{what} failed; a qube named '{name}' exists and was left alone")
+    # One the caller may not see answers as a name qubesd refused (`_claim_name`);
+    # the audit line still carries the call, landed.
     return refuse(f"{what} failed")
+
+
+def _visible_by_name(app, name, principal) -> bool:
+    """Whether `principal` may see the qube named `name`; False when it cannot
+    be read (or is gone), so nothing is named that the caller may not see."""
+    try:
+        return bool(core.visible(app.domains[name], principal))
+    except Exception:
+        return False
 
 
 def _claim_name(app, call, name, what: str, final: bool = False) -> None:

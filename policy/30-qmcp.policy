@@ -801,7 +801,6 @@ policy.EvalSimple                     *                     qmcp-mgmt   @adminvm
 qubes.GetDate                         *                     qmcp-mgmt   @default                allow  target=dom0
 qubes.Notifications                   *                     qmcp-mgmt   @default                allow  target=dom0
 qubes.GetDate                         *                     qmcp-mgmt   @adminvm                allow
-qubes.WaitForSession                  *                     qmcp-mgmt   @adminvm                allow
 qubes.SyncAppMenus                    *                     qmcp-mgmt   @adminvm                allow
 qubes.NotifyTools                     *                     qmcp-mgmt   @adminvm                allow
 qubes.NotifyUpdates                   *                     qmcp-mgmt   @adminvm                allow
@@ -1515,14 +1514,14 @@ qubes.Filecopy             *  @tag:ai-managed  @anyvm                   ask
 # =========================================================================
 
 # Background services the hub qube needs, and the dialogs the operator uses
-# from a terminal in it. An agent cannot reach these through any qmcp tool.
-# The hub's desktop notifications go to dom0 as AI space's do (D2). USB
-# attach, detach and listing for itself go through dialogs, sys-usb included.
+# from a terminal in it. An agent with a shell in the hub can call every one
+# of them: each is a service stock Qubes allows any qube, or a dialog. The
+# hub's desktop notifications go to dom0 as AI space's do (D2). USB attach and
+# detach of the hub itself, dom0's own USB list, and sys-usb's devices
+# (qubes.USB) go through dialogs.
 qubes.GetDate                  *  mcp-control  @default     allow  target=dom0
 qubes.Notifications            *  mcp-control  @default     allow  target=dom0
 qubes.GetDate                  *  mcp-control  @adminvm     allow
-qubes.GetImageRGBA             *  mcp-control  @adminvm     allow
-qubes.WaitForSession           *  mcp-control  @adminvm     allow
 qubes.SyncAppMenus             *  mcp-control  @adminvm     allow
 qubes.NotifyTools              *  mcp-control  @adminvm     allow
 qubes.NotifyUpdates            *  mcp-control  @adminvm     allow

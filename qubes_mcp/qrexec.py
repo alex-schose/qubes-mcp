@@ -512,7 +512,8 @@ def call_admin(method: str, vm_name: str, payload: bytes = b"", timeout: float =
     `in_band` when the caller names one: qubesd sends either only for a call
     the policy allowed, into a qube that exists, so naming it is no oracle;
     its exception text is never forwarded.
-    A reply without the header is passed through as it is.
+    A reply without the header is refused: every allowed admin.* call is
+    answered by qubesd (`target=@adminvm`), which always frames its replies.
     """
     if not _valid_target(vm_name):
         return refused()
@@ -528,8 +529,8 @@ def call_admin(method: str, vm_name: str, payload: bytes = b"", timeout: float =
         # exception its handler did not catch (a ruleset it cannot parse, as
         # measured on Qubes 4.3), which the policy allowed. Never a success.
         return refused() if in_band is None else dict(in_band)
-    if len(raw) >= 2 and raw[1:2] == b"\x00":
-        if raw[0:1] != b"0":
-            return refused() if in_band is None else dict(in_band)
-        raw = raw[2:]
-    return {"ok": True, "stdout": raw.decode("utf-8", errors="replace")}
+    if len(raw) < 2 or raw[1:2] != b"\x00":
+        return refused()
+    if raw[0:1] != b"0":
+        return refused() if in_band is None else dict(in_band)
+    return {"ok": True, "stdout": raw[2:].decode("utf-8", errors="replace")}

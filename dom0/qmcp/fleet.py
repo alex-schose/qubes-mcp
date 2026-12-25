@@ -14,6 +14,7 @@ project records, under their lock.
 from __future__ import annotations
 
 import os
+import stat
 import time
 
 from qmcp import (audit, birth, budget, core, firewall, gateways, names, policyread,
@@ -21,6 +22,12 @@ from qmcp import (audit, birth, budget, core, firewall, gateways, names, policyr
 
 LIB_DIR = "/usr/lib/qmcp"
 RPC_DIR = "/etc/qubes-rpc"
+# Qubes' own custom-persist service, which dom0 turns on for qmcp-mgmt: with it,
+# a start runs nothing from /rw/config and keeps only the binds the template
+# names, so neither /home nor /usr/local persists. The flag file is how the qube
+# sees the service; /rw/config is where code left for the next start would sit.
+PERSIST_FLAG = "/run/qubes-service/custom-persist"
+RW_CONFIG = "/rw/config"
 
 
 class Finding:
@@ -476,6 +483,7 @@ def check(app, lib_dir: str | None = None, rpc_dir: str | None = None,
                                   f"(qmcp-audit.timer), or by hand: qmcp audit rotate")
     _audit_retention(add, audit_records, audit_mode)
     _leftovers(add)
+    _persistence(add)
     _passes(add)
     # 13. qubes back from a backup or a copy, held for the operator's review
     restored.findings(app, add)
@@ -2401,6 +2409,93 @@ def leftover_paths() -> list:
     paths = [os.path.join(lib, n) for n in ("removed", "replaced-labels", "audit-clock")]
     paths.append(audit.LOG_PATH + audit.PAD_LEFTOVER_SUFFIX)
     return [p for p in paths if os.path.lexists(p)]
+
+
+def planted_paths(rw_config: str | None = None) -> list:
+    """Code in /rw/config that a start of qmcp-mgmt would run, or binds it would
+    make, if custom-persist were off: an rc.local with a command in it (the
+    stock one is comments only), anything in rc.local.d, and any bind-dirs
+    file. qmcp-mgmt's user cannot write there, so one is root's doing."""
+    rw = RW_CONFIG if rw_config is None else rw_config
+    found = []
+    rc = os.path.join(rw, "rc.local")
+    if os.path.lexists(rc) and not _comments_only(rc):
+        found.append(rc)
+    for sub in ("rc.local.d", "qubes-bind-dirs.d"):
+        d = os.path.join(rw, sub)
+        if os.path.isdir(d) and not os.path.islink(d):
+            found += [os.path.join(d, n) for n in sorted(os.listdir(d))]
+        elif os.path.lexists(d):
+            found.append(d)
+    return found
+
+
+def _comments_only(path: str, limit: int = 1 << 20) -> bool:
+    """Whether `path` is a regular file of comments and blank lines alone. A
+    link, a FIFO or another non-file, one too big or unreadable is not: the
+    caller names it. Opened without following a link and without blocking."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return False
+        data = os.read(fd, limit + 1)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    lines = data.splitlines()
+    # A start runs the file itself, so the kernel honours its first line: a
+    # "#!" line is a command, accepted only as the stock shells.
+    if lines and lines[0].startswith(b"#!") and lines[0].rstrip() not in SHELLS:
+        return False
+    return all(not l.strip() or l.lstrip().startswith(b"#") for l in lines)
+
+
+#: The interpreter lines a comment-only rc.local may carry (Qubes' own is #!/bin/sh).
+SHELLS = (b"#!/bin/sh", b"#!/bin/bash")
+
+
+def _escaped(text: str) -> str:
+    """`text` with every character outside printable ASCII, and the quote and
+    backslash, written as an escape: a name that cannot move the cursor, end
+    a line or close a quote where it is shown."""
+    return "".join(c if " " <= c <= "~" and c not in "'\\" else
+                   ("\\x%02x" % ord(c) if ord(c) < 256 else "\\u%04x" % ord(c) if ord(c) < 65536
+                    else "\\U%08x" % ord(c)) for c in text)
+
+
+def _persistence(add) -> None:
+    """Whether a compromise of qmcp-mgmt can outlive a restart as code."""
+    try:
+        planted = planted_paths()
+    except OSError as e:
+        add("error", "persistence", f"cannot read {RW_CONFIG} ({type(e).__name__})")
+        return
+    on = os.path.exists(PERSIST_FLAG)
+    if planted:
+        # The names are root's choice in qmcp-mgmt, so they are shown escaped
+        # and never put in the command: it removes the fixed paths they sit under.
+        shown = ", ".join(_escaped(p) for p in planted)
+        fixed = sorted({os.path.join(RW_CONFIG, os.path.relpath(p, RW_CONFIG).split(os.sep)[0])
+                        for p in planted})
+        add("fail", "persistence",
+            f"{shown}: code left to run at a start of {names.MGMT}, which only root there can "
+            f"write: treat it as a sign of compromise. "
+            + ("custom-persist keeps it from running. " if on else "It runs at every start. ")
+            + f"Look at it, then remove it from dom0: qvm-run -u root {names.MGMT} 'rm -rf "
+              f"{' '.join(fixed)}'")
+    if not on:
+        add("fail", "persistence",
+            f"custom-persist is off: code a compromise leaves in {RW_CONFIG}, /home or /usr/local "
+            f"runs again at every start of {names.MGMT}. In dom0: qvm-service {names.MGMT} "
+            f"custom-persist on, then restart {names.MGMT}")
+    elif not planted:
+        add("pass", "persistence", f"custom-persist is on; {RW_CONFIG} holds no command in "
+                                   f"rc.local and nothing in rc.local.d or qubes-bind-dirs.d")
 
 
 def _leftovers(add) -> None:

@@ -23,6 +23,56 @@ From 1.0.0 the version says what an update asks of you; 1.0.0's entry says how, 
 entry amends it: from 1.1.0 a widening of what AI space or the hub may do is a minor, named as
 such.
 
+## [2.1.0] — 2026-12-25
+
+A minor: `qmcp check` gains an item. Updating needs one dom0 command before the restart (README,
+*Coming from 2.0?*), and the policy file changes. Nothing AI space or the hub may do widens; two
+hub services to dom0 go.
+
+### Added
+
+- `qmcp check` has a *persistence* item. It fails while Qubes' `custom-persist` service is off for
+  `qmcp-mgmt`, and names what in `/rw/config` a start would run or bind if the service were off:
+  an `rc.local` with a command in it or an interpreter line other than `#!/bin/sh` or `#!/bin/bash`
+  (the stock one is comments only), anything in `rc.local.d` or `qubes-bind-dirs.d`, or a link or
+  other non-file in their place. It does not look at `/rw/home` or `/rw/usrlocal`; *Coming from
+  2.0?* says how to clear them once. Only root in `qmcp-mgmt` can
+  write there, so a hit is treated as a sign of compromise, with the dom0 command to remove it.
+
+### Fixed
+
+- A compromise of `qmcp-mgmt` could outlive a restart as code. `qmcp-mgmt` is an AppVM, so its
+  root came fresh from the template, but every start still ran `/rw/config/rc.local` and
+  `rc.local.d`, read bind-dirs files from `/rw/config`, and kept `/home` (shell and session
+  startup files, user units) and `/usr/local`, where Python finds modules before the system's
+  `qubesadmin` even under `-I`. Install step 4 now turns `custom-persist` on (`qvm-service
+  qmcp-mgmt custom-persist on`): a start runs none of these and keeps only the template's three
+  bind directories. Measured on Qubes 4.3 with a plant in each place: with the service off all of
+  them ran or took effect, with it on none did. `qmcp-mgmt` cannot turn the service off; the
+  policy tests pin that it cannot set its own features or tag itself into scope. Records
+  `qmcp-mgmt` must keep (projects, caps, proposals, the audit log) still persist and are its to
+  write: residual risk 15 in `CLAUDE.md`.
+- The policy file let the hub call `qubes.GetImageRGBA` and `qubes.WaitForSession` in dom0 with no
+  dialog, and `qmcp-mgmt` `qubes.WaitForSession`. Stock Qubes allows neither; dom0 has no
+  `qubes.GetImageRGBA` handler, and no qube called either there: not in a week of a test box's
+  policy log covering every 2.0 install run, nor when `qmcp-mgmt` and the hub restarted under
+  this release. All three lines are gone, so these calls are refused.
+- The policy file's comment on the hub's block said an agent could not reach those services
+  through any qmcp tool (an agent with a shell in the hub calls qrexec directly), and that the
+  hub's USB listing covered itself and `sys-usb` (it covers dom0's own list). Both comments now say
+  what the lines do; `CLAUDE.md` likewise.
+- A create that raised while a qube of the same name appeared answered "a qube named ... exists
+  and was left alone" even when the caller may not see that qube. It now answers as qubesd's
+  refusal of a taken name does, as the name check under the lock already did.
+- The hub's transport passed an Admin API reply without its status header through as a success.
+  qubesd frames every reply, and every allowed `admin.*` call goes to it, so this was not
+  reachable; such a reply is now refused.
+- `CLAUDE.md` said `created-by-qmcp-mgmt` could never be removed. dom0 can remove it; no other
+  qube can, so `qmcp-mgmt` itself could never let go of a revoked qube, which is the reason the
+  anti-goal gives.
+- A docstring said every birth network but "none" is an enrolled gateway; a project proxy of the
+  new qube's slot is one too.
+
 ## [2.0.1] — 2026-12-25
 
 A patch. Only the README and the version change; the code, the policy file and the MCP server do

@@ -48,7 +48,8 @@ entries and a disposable template's `preload-dispvm*`.
 **Birth network** (the hub's creates; a lead's follow its project's list).
 A hub request for no network is always granted (`services._birth_netvm`).
 Otherwise first match wins; every answer but "no network" is an enrolled
-gateway (`qmcp.gateways`), and a network, or whether it is enrolled, that
+gateway (`qmcp.gateways`) or a proxy of the slot the new qube joins
+(`services._proxy_netvm`), and a network, or whether it is enrolled, that
 cannot be read refuses the create:
   1. the creation source's netvm, when the source answers for itself — a
      clone source or a disposable template, including "no network"; a

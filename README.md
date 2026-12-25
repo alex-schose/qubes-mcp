@@ -8,7 +8,7 @@ dom0 plus one management qube with no network.
 > **Threat-model-driven implementation: human-designed boundaries, AI-assisted code. Review from
 > Qubes engineers welcome and needed.**
 
-**Status: 2.0.1. No qmcp code runs in dom0.** dom0 holds one policy file, `30-qmcp.policy`, and
+**Status: 2.1.0. No qmcp code runs in dom0.** dom0 holds one policy file, `30-qmcp.policy`, and
 nothing else of qubes-mcp. Install, update and uninstall are stock dom0 commands. Everything else
 runs in `qmcp-mgmt`, an AppVM with no network. Coming from 1.2? Read *Coming from 1.2?* before you
 update: this release needs you to act.
@@ -147,7 +147,7 @@ the release, which step 2 copies in.
 ```sh
 # in dom0
 qvm-run --dispvm=default-dvm --pass-io \
-  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v2.0.1.tar.gz' \
+  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v2.1.0.tar.gz' \
   > /tmp/qmcp.tgz
 qvm-run --pass-io mcp-control \
   'rm -rf ~/qubes-mcp && mkdir ~/qubes-mcp && tar -xzf - -C ~/qubes-mcp --strip-components=1' \
@@ -156,7 +156,7 @@ qvm-run --pass-io mcp-control \
 
 dom0 only passes this file on: into the hub, into `qmcp-mgmt`'s template, and later into a lead.
 With `git` in the hub's template (Qubes' default Fedora template has none), `git clone --branch
-v2.0.1 https://github.com/alex-schose/qubes-mcp.git ~/qubes-mcp` in the hub does the same as the
+v2.1.0 https://github.com/alex-schose/qubes-mcp.git ~/qubes-mcp` in the hub does the same as the
 last command.
 
 **3. `qmcp-mgmt`'s template.** A clone of `debian-13-minimal` with `python3-qubesadmin`, GTK for the
@@ -192,6 +192,7 @@ grant to whoever creates that name.
 qvm-check mcp-control && qvm-check sys-usb
 qvm-create --class AppVM --template qmcp-mgmt-tpl --label black --prop netvm='' qmcp-mgmt
 qvm-prefs qmcp-mgmt autostart True
+qvm-service qmcp-mgmt custom-persist on
 qvm-tags qmcp-mgmt add mcp-mgmt
 qvm-tags qmcp-mgmt-tpl add mcp-mgmt
 qvm-features qmcp-mgmt tag-created-vm-with 'qmcp-birth mcp-ai'
@@ -199,6 +200,12 @@ qubes-policy-lint /tmp/30-qmcp.policy
 sudo install -m 0644 -o root -g root /tmp/30-qmcp.policy /etc/qubes/policy.d/30-qmcp.policy
 qvm-start qmcp-mgmt
 ```
+
+`custom-persist` is Qubes' own service: with it, a start of `qmcp-mgmt` runs nothing from
+`/rw/config` (`rc.local`, `rc.local.d`, bind-dirs files) and keeps neither `/home` nor `/usr/local`;
+only the three directories the template names (`/etc/qmcp`, `/var/lib/qmcp`, `/var/log/qmcp`)
+survive a restart. So code a compromise leaves behind does not run again. Set from dom0, it is out
+of `qmcp-mgmt`'s reach; `qmcp check`'s *persistence* item fails while it is off.
 
 `tag-created-vm-with` makes qubesd put `qmcp-birth` and `mcp-ai` on every qube `qmcp-mgmt` creates,
 inside the create call: that is how a new qube enters its scope. `mcp-mgmt` keeps every instance's
@@ -550,6 +557,24 @@ is a finding. For instance N, put its tags (`N-managed`, `N-birth`,
 `N-proxy`, `N-dump`, `N-proj`...) in the pattern. dom0's whole footprint is `/etc/qubes/policy.d/30-qmcp.policy`, one file per
 further instance.
 
+## Coming from 2.0?
+
+2.1 is a minor release: *Updating*, plus one dom0 command before the restart, which turns on Qubes'
+`custom-persist` for `qmcp-mgmt` (step 4 says why; `qmcp-mgmt-N` for a second instance):
+
+```sh
+# in dom0
+qvm-service qmcp-mgmt custom-persist on
+```
+
+From then on `qmcp-mgmt`'s `/home` comes fresh from its template at every start; anything you kept there is still on
+its private volume, under `/rw/home` (and `/usr/local`'s under `/rw/usrlocal`), and stays there
+unused while the service is on. If this `qmcp-mgmt` may ever have been compromised, clear both once,
+since they run again whenever the service is off:
+`qvm-run -u root qmcp-mgmt 'rm -rf /rw/home/user /rw/usrlocal/*'`. The policy file changes, so install it
+as step 4 does. Then run `qmcp check`: its new *persistence* item names anything left in
+`/rw/config` that would run at a start, and says how to remove it.
+
 ## Coming from 1.2?
 
 2.0 is a major release: you act beyond *Updating*. There is no import: the qubes keep their tags,
@@ -704,6 +729,7 @@ qvm-shutdown --wait qmcp-mgmt-tpl
 qvm-clone qmcp-mgmt-tpl qmcp-mgmt-tpl-lab        # carries mcp-mgmt: qvm-tags qmcp-mgmt-tpl-lab list
 qvm-create --class AppVM --template qmcp-mgmt-tpl-lab --label black --prop netvm='' qmcp-mgmt-lab
 qvm-prefs qmcp-mgmt-lab autostart True
+qvm-service qmcp-mgmt-lab custom-persist on
 qvm-tags qmcp-mgmt-lab add mcp-mgmt
 qvm-features qmcp-mgmt-lab tag-created-vm-with 'lab-birth mcp-ai'
 qvm-create --class AppVM --template "$(qubes-prefs default_template)" --label gray mcp-control-lab

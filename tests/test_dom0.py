@@ -73,6 +73,8 @@ class Base(unittest.TestCase):
             (proposals, "PROPOSALS_DIR", self.tmp / "proposals"),
             (proposals, "LOCK_PATH", self.tmp / "run" / "state" / "proposals.lock"),
             (proposals, "BUS_DIR", self.tmp / "no-session"),
+            (fleet, "PERSIST_FLAG", self.tmp / "run" / "custom-persist"),
+            (fleet, "RW_CONFIG", self.tmp / "rw-config"),
         ]:
             self._saved.append((mod, attr, getattr(mod, attr)))
             setattr(mod, attr, value if isinstance(value, float) else str(value))
@@ -90,6 +92,11 @@ class Base(unittest.TestCase):
         (self.tmp / "run" / "audit").mkdir()
         for d in ("run", "run/calls", "run/qubes", "run/state", "run/audit"):  # as tmpfiles does
             os.chmod(self.tmp / d, 0o700)
+        # An installed qmcp-mgmt: dom0 turned custom-persist on, and /rw/config
+        # holds the stock comment-only rc.local and nothing else.
+        (self.tmp / "run" / "custom-persist").touch()
+        (self.tmp / "rw-config").mkdir()
+        (self.tmp / "rw-config" / "rc.local").write_text("#!/bin/sh\n\n# stock: comments only\n")
         (self.tmp / "lib").mkdir()                  # /var/lib/qmcp, as tmpfiles makes it
         (self.tmp / "proposals").mkdir(mode=0o700)
         (self.tmp / "audit.log").touch(mode=0o600)  # as the installer leaves it
@@ -595,6 +602,12 @@ class Reads(Base):
         self.assertEqual(r["value"], "<out-of-scope>")
         r = self.call("qmcp.GetPropertyAIManaged", {"name": "ai-work", "property": "default_dispvm"})
         self.assertEqual(r["value"], "<out-of-scope>")
+        # every VM-valued property takes the same path, the gui and audio qubes too.
+        work = self.app.domains["ai-work"]
+        for prop in ("guivm", "audiovm", "management_dispvm"):
+            work._props[prop] = self.app.domains["personal"]
+            r = self.call("qmcp.GetPropertyAIManaged", {"name": "ai-work", "property": prop})
+            self.assertEqual(r["value"], "<out-of-scope>", prop)
 
     def test_tags_read_shows_only_badges(self):
         r = self.call("qmcp.GetPropertyAIManaged", {"name": "ai-work", "property": "tags"})
@@ -1043,6 +1056,16 @@ class Creates(Base):
         self.app.fail.add("set.netvm")
         self.assertEqual(self.spawn(name="ai-hub-n")["error"], "netvm assignment failed (rolled back)")
 
+    def test_a_failed_disposable_template_flag_rolls_back(self):
+        # the flag comes after the stamp; its failure removes the qube.
+        self.egress("ai-net-router")
+        self.app.fail.add("set.template_for_dispvms")
+        r = self.spawn(name="ai-hub-d", klass="DispVMTemplate")
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["error"].startswith("disposable template") and
+                        r["error"].endswith("failed (rolled back)"), r["error"])
+        self.assertNotIn("ai-hub-d", self.app.domains)
+
     def test_no_exception_text_reaches_the_caller(self):
         # Inject a failure carrying SECRET into every step there is.
         self.egress("ai-net-router")
@@ -1467,16 +1490,25 @@ class AuditFindings(Base):
             self.assertIn("operator-made", self.tags(name))
 
     def test_a_failed_create_never_removes_someone_elses_qube(self):
-        # a create call that raised is never "rolled back" by name.
+        # a create call that raised is never "rolled back" by name. The answer
+        # names the qube only when the caller may see it; one it may not see
+        # answers as qubesd's refusal of a taken name (`_claim_name`).
         self.egress("ai-net-router")
-
-        def racing_add(klass, name, label, template=None):
-            self.app.vm(name, tags={"operator-made"})
-            raise fakequbes.Injected(f"exists {SECRET}")
-        self.app.add_new_vm = racing_add
-        r = self.spawn()
-        self.assertEqual(r["error"], "create failed; a qube named 'ai-hub-new' exists and was left alone")
-        self.assertIn("operator-made", self.tags("ai-hub-new"))
+        real_add = self.app.add_new_vm
+        for name, tags, error in (
+                ("ai-hub-new", {"operator-made"}, "create failed"),
+                ("ai-hub-new2", {"operator-made", "ai-managed"},
+                 "create failed; a qube named 'ai-hub-new2' exists and was left alone")):
+            def racing_add(klass, name, label, template=None, tags=tags):
+                self.app.vm(name, tags=set(tags))
+                raise fakequbes.Injected(f"exists {SECRET}")
+            self.app.add_new_vm = racing_add
+            try:
+                r = self.spawn(name=name)
+            finally:
+                self.app.add_new_vm = real_add
+            self.assertEqual(r["error"], error)
+            self.assertIn("operator-made", self.tags(name))
 
     def test_a_template_netvm_never_decides(self):
         # a TemplateVM base does not answer for a child's network.
