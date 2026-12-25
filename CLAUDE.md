@@ -1,6 +1,6 @@
 # qubes-mcp — design reference
 
-**This file describes the code at version 2.0.0**: why the design is safe, and what it accepts.
+**This file describes the code at version 2.0.1**: why the design is safe, and what it accepts.
 How to install, operate, migrate and remove it is in `README.md`; the release history is in
 `CHANGELOG.md`. Read this file first in any session opened in this directory.
 

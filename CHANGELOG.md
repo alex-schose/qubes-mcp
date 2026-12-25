@@ -23,6 +23,27 @@ From 1.0.0 the version says what an update asks of you; 1.0.0's entry says how, 
 entry amends it: from 1.1.0 a widening of what AI space or the hub may do is a minor, named as
 such.
 
+## [2.0.1] — 2026-12-25
+
+A patch. Only the README and the version change; the code, the policy file and the MCP server do
+not.
+
+### Fixed
+
+- The README's install cloned the hub's code with `git`, which Qubes' default Fedora template does
+  not have, so the first command failed on a stock install. Step 2 now copies the release into the
+  hub from dom0, the same tarball `qmcp-mgmt`'s template gets; `git clone` is the option for a
+  template that has it. *Updating* puts the tarball first too.
+- Uninstalling 1.2 left the features `supported-rpc.qmcp.RunInAIManaged` and
+  `supported-rpc.qmcp.CopyToAIManaged` on the templates 1.x prepared, which Qubes recorded from
+  the services 1.x wrote into them. The README now names both and how to take them out. Nothing
+  reads them.
+
+### Updating
+
+Nothing to install: 2.0.0 and 2.0.1 run the same code. Read the README's new install steps if you
+install again.
+
 ## [2.0.0] — 2026-12-25
 
 A major. **No qmcp code runs in dom0.** dom0 keeps one policy file, `30-qmcp.policy`; every

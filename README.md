@@ -8,7 +8,7 @@ dom0 plus one management qube with no network.
 > **Threat-model-driven implementation: human-designed boundaries, AI-assisted code. Review from
 > Qubes engineers welcome and needed.**
 
-**Status: 2.0.0. No qmcp code runs in dom0.** dom0 holds one policy file, `30-qmcp.policy`, and
+**Status: 2.0.1. No qmcp code runs in dom0.** dom0 holds one policy file, `30-qmcp.policy`, and
 nothing else of qubes-mcp. Install, update and uninstall are stock dom0 commands. Everything else
 runs in `qmcp-mgmt`, an AppVM with no network. Coming from 1.2? Read *Coming from 1.2?* before you
 update: this release needs you to act.
@@ -137,23 +137,27 @@ it). It must not wear `ai-managed`.
 ```sh
 # in dom0
 qvm-create --class AppVM --template "$(qubes-prefs default_template)" --label gray mcp-control
-# in mcp-control
-git clone --branch v2.0.0 https://github.com/alex-schose/qubes-mcp.git ~/qubes-mcp
 ```
 
-Nothing to install: the server uses only the standard library and `qrexec-client-vm`. Without
-`git` in the template, copy the release in from dom0 after step 2, as *Updating* shows.
+Nothing to install: the server uses only the standard library and `qrexec-client-vm`. Its code is
+the release, which step 2 copies in.
 
 **2. Fetch the release into dom0**, through a fresh disposable, not the hub:
 
 ```sh
 # in dom0
 qvm-run --dispvm=default-dvm --pass-io \
-  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v2.0.0.tar.gz' \
+  'curl -fsSL https://github.com/alex-schose/qubes-mcp/archive/refs/tags/v2.0.1.tar.gz' \
   > /tmp/qmcp.tgz
+qvm-run --pass-io mcp-control \
+  'rm -rf ~/qubes-mcp && mkdir ~/qubes-mcp && tar -xzf - -C ~/qubes-mcp --strip-components=1' \
+  < /tmp/qmcp.tgz
 ```
 
-dom0 only passes this file on, into `qmcp-mgmt`'s template and later into a lead.
+dom0 only passes this file on: into the hub, into `qmcp-mgmt`'s template, and later into a lead.
+With `git` in the hub's template (Qubes' default Fedora template has none), `git clone --branch
+v2.0.1 https://github.com/alex-schose/qubes-mcp.git ~/qubes-mcp` in the hub does the same as the
+last command.
 
 **3. `qmcp-mgmt`'s template.** A clone of `debian-13-minimal` with `python3-qubesadmin`, GTK for the
 window, and `libnotify-bin` with `qubes-notification-agent` so `qmcp-mgmt` can tell you a proposal
@@ -414,9 +418,8 @@ When `cmp` reports a difference, lint the new file and install it as step 4 does
 commands with `qmcp-mgmt-tpl-N` in place of `qmcp-mgmt-tpl`, its file rendered again as *A second
 instance* shows and compared with `30-qmcp-N.policy`, and a restart of `qmcp-mgmt-N`. Then:
 
-- **Update the hub's and each lead's `~/qubes-mcp`.** With git, in the hub: `git -C ~/qubes-mcp fetch --tags`,
-  then `git -C ~/qubes-mcp checkout vX.Y.Z` for the release `qmcp-mgmt` now runs. Without, from step 2's tarball in dom0 (name the lead in place of `mcp-control`; nothing in
-  `~/qubes-mcp` is kept):
+- **Update the hub's and each lead's `~/qubes-mcp`** from step 2's tarball in dom0 (name the lead
+  in place of `mcp-control`; nothing in `~/qubes-mcp` is kept):
 
   ```sh
   # in dom0
@@ -425,7 +428,9 @@ instance* shows and compared with `30-qmcp-N.policy`, and a restart of `qmcp-mgm
     < /tmp/qmcp.tgz
   ```
 
-  Then restart the agent's MCP client.
+  A hub that cloned with git runs `git -C ~/qubes-mcp fetch --tags` and then
+  `git -C ~/qubes-mcp checkout vX.Y.Z`, the release `qmcp-mgmt` now runs. Then restart the agent's
+  MCP client.
 
 Each version's `CHANGELOG.md` entry says what else its update needs. A patch is a fix, a minor
 adds (a widening of what AI may do is named in its notes), a major needs you to act beyond these
@@ -651,7 +656,10 @@ What else changes:
   `qubes.VMShell` as root, from a qube's first start. 1.x's in-qube services and `qmcp template
   prepare` and `refresh` are gone; the services 1.x wrote into a template's root are never called
   again, and its `qmcp-services` feature means nothing (`qvm-features --unset QUBE
-  qmcp-services`).
+  qmcp-services`). To take the services out of a template 1.x prepared, remove
+  `/etc/qubes-rpc/qmcp.RunInAIManaged` and `qmcp.CopyToAIManaged` from it (in a standalone, also
+  `/usr/local/etc/qubes-rpc/`), then `qvm-features --unset T supported-rpc.qmcp.RunInAIManaged` and
+  `supported-rpc.qmcp.CopyToAIManaged`, which Qubes recorded from them.
 - **Template install is gone**: `qmcp template install`, its form and the hub's package proposal.
   `qmcp-mgmt` runs nothing in a qube. A guarded template's packages are installed in dom0, or by the
   hub after `qmcp manage` (*The window and the command*).
@@ -739,7 +747,9 @@ for q in $(qvm-ls --raw-list); do for t in $(qvm-tags "$q" list | grep -E '^(ai-
 
 `mcp-ai` and `mcp-held` are shared by every instance: leave them while another runs. The features
 (`qmcp-id`, `qmcp-leaving`, and on a qube 1.x made `qmcp-owner`, `qmcp-services` and
-`qmcp-owner-kept`) come off with `qvm-features --unset QUBE NAME`.
+`qmcp-owner-kept`) come off with `qvm-features --unset QUBE NAME`. A template 1.x prepared also
+carries `supported-rpc.qmcp.RunInAIManaged` and `supported-rpc.qmcp.CopyToAIManaged`, recorded from
+the services 1.x wrote into it: *Coming from 1.2?* says how to take both out.
 
 ## Troubleshooting
 

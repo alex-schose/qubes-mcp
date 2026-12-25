@@ -1,6 +1,6 @@
 [project]
 name = "qubes-mcp"
-version = "2.0.0"
+version = "2.0.1"
 description = "MCP server that lets AI agents operate a tag-scoped part of a Qubes OS 4.3 machine"
 authors = [{name = "Alex Schose"}]
 license = {text = "MIT"}
