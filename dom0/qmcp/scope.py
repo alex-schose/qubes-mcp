@@ -4,7 +4,7 @@ A read returns a referenced qube's name (a `netvm`, a `template`, a
 `default_dispvm`) only when the caller may see that qube itself: anything in
 AI space for the hub; for a lead, its members, its approved templates and its
 worker networks. An enrolled gateway is named too, wherever it sits: the hub
-reads the whole registry, and a lead its own worker networks. Anything else
+reads every one, and a lead its own worker networks. Anything else
 collapses to the opaque `<out-of-scope>`, which carries no information about
 whether the qube exists. The one named object that is not a qube, a label
 (whose `.name` is a colour), is answered by `GetPropertyAIManaged` itself and
@@ -13,7 +13,7 @@ read is out of scope, unless it is an enrolled gateway the caller reads by
 name.
 
 The `tags` read is filtered to the two badges the hub may see. Operator tags
-and `qmcp-owner_*` provenance stay invisible.
+stay invisible.
 """
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ def scoped_name(app, value, who=None):
     try:
         if visible(value, who):
             return name
-        if name in gateways.enrolled_names() and (
-                who is None or who.is_hub() or name in who.project.named_networks()):
+        if (who is None or who.is_hub() or name in who.project.named_networks()) \
+                and gateways.is_enrolled(app, name):
             return name
         return OUT_OF_SCOPE
     except Exception:

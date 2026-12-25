@@ -19,12 +19,6 @@ fit both. The lead itself is not a member, so only the fleet cap counts it.
 predicts its quota; the fleet cap applies to a lead's create on top. Refusals
 never echo numbers.
 
-The hub's figure counts a hidden project's members at the project's quota,
-whatever they hold (`hub_sum`), and the hub's creates are judged on that figure
-too: otherwise the hub, subtracting the projects it sees, would read a hidden
-project's size, and a hidden lead could signal to it by creating. The real sum
-still gates every create, the hub's included.
-
 Creates are serialised by an exclusive lock held from the cap check through
 the create, so two concurrent creates cannot both pass the same `used`.
 The wait is bounded; a create that cannot get the lock in time is
@@ -32,9 +26,7 @@ refused, and a lock that cannot be opened at all refuses too.
 """
 from __future__ import annotations
 
-import os
-
-from qmcp.core import UMBRELLA, Gone, Refusal, refuse, tags_of, take_queued_lock
+from qmcp.core import UMBRELLA, Gone, Refusal, fresh, refuse, tags_of, take_queued_lock
 
 CAP_PATH = "/etc/qmcp/pool-cap"
 PRIVATE_CAP_PATH = "/etc/qmcp/private-cap"
@@ -88,10 +80,9 @@ def persistent_bytes(vm) -> int:
     return total
 
 
-def persistent_sum(app, badge: str | None = None, skip: frozenset = frozenset()) -> int:
+def persistent_sum(app, badge: str | None = None) -> int:
     """Σ persistent_bytes over AI space, or over the qubes in AI space that
-    wear `badge` (a project's member badge), leaving out any qube that wears a
-    badge in `skip`. Raises if anything it must count,
+    wear `badge` (a project's member badge). Raises if anything it must count,
     or any qube's tags, cannot be read: an under-count would let a create
     through the cap, and a qube whose tags cannot be read may be in AI space.
     A qube qubesd says is gone (removed since the list was read) is skipped:
@@ -102,28 +93,15 @@ def persistent_sum(app, badge: str | None = None, skip: frozenset = frozenset())
     in which the creates ahead of it landed. A list from before the wait
     would leave them out, and every one of several parallel creates would
     find the same room."""
-    clear = getattr(app.domains, "clear_cache", None)
-    if clear is not None:
-        clear()
     total = 0
-    for vm in app.domains:
+    for vm in fresh(app.domains):
         try:
             tags = tags_of(vm)
         except Gone:
             continue
-        if UMBRELLA in tags and (badge is None or badge in tags) and not skip & tags:
+        if UMBRELLA in tags and (badge is None or badge in tags):
             total += persistent_bytes(vm)
     return total
-
-
-def hub_sum(app, hidden: dict) -> int:
-    """What the hub is told AI space holds: the real sum without the members of
-    the hidden projects, plus each hidden project's quota. `hidden` maps a
-    hidden project's member badge to its quota. A member is told by its slot's
-    member badge, not by `qmcp-hubblind`, which a qube can lose. A hidden
-    project over its quota (only the operator can put it there) makes this an
-    under-count; the real sum still gates the create."""
-    return persistent_sum(app, skip=frozenset(hidden)) + sum(hidden.values())
 
 
 def check_private_size(requested: int | None, path: str | None = None) -> None:
@@ -143,20 +121,11 @@ def estimate_new_private(requested: int | None) -> int:
     return max(int(requested), DEFAULT_PRIVATE_BYTES)
 
 
-def check_cap(app, estimate: int, path: str | None = None, hidden: dict | None = None) -> None:
-    """The fleet cap. `hidden` (the hub's creates): judge the hub's figure
-    (`hub_sum`) first, so a refusal tells the hub nothing its figure does not."""
+def check_cap(app, estimate: int, path: str | None = None) -> None:
+    """The fleet cap."""
     cap = read_cap(path)
     if cap is None:
         raise refuse(ERR_CAP_MISSING)
-    if hidden is not None:
-        try:
-            seen = hub_sum(app, hidden)
-        except Exception as e:
-            raise Refusal({"ok": False, "error": ERR_STATS_UNAVAILABLE},
-                          error_class=type(e).__name__) from None
-        if seen + estimate > cap:
-            raise refuse(ERR_CAP_EXCEEDED)
     try:
         used = persistent_sum(app)
     except Exception as e:
@@ -184,11 +153,10 @@ def acquire_create_lock(path: str | None = None, timeout: float | None = None,
     lock's turnstile (`core.take_queued_lock`), so creates arriving after it
     wait behind it rather than taking the lock first each time it is freed.
 
-    The services (a non-root dom0 user in `qubes`) and the operator's project
-    commands (root) share this file, so whoever creates it must leave it
-    group-writable: created by root under sudo it came out 0600 (measured on
-    Qubes 4.3.1) and locked every service out of it. tmpfiles also declares
-    it, and its turnstile, 0660."""
+    One user in qmcp-mgmt runs the services, the operator's commands and the
+    timers, so the file and its turnstile are that user's alone, in
+    `/run/qmcp/state`, which tmpfiles makes at every boot (0700); the file
+    itself is made by the first taker, and a restart empties the directory."""
     try:
         fd = take_queued_lock(LOCK_PATH if path is None else path,
                               LOCK_TIMEOUT_S if timeout is None else timeout, 0.2, queue)

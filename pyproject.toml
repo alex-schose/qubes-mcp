@@ -1,7 +1,7 @@
 [project]
 name = "qubes-mcp"
-version = "1.2.3"
-description = "Tag-scoped Qubes Admin API sandbox for AI assistants"
+version = "2.0.0"
+description = "MCP server that lets AI agents operate a tag-scoped part of a Qubes OS 4.3 machine"
 authors = [{name = "Alex Schose"}]
 license = {text = "MIT"}
 readme = "README.md"
@@ -13,7 +13,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Operating System :: POSIX :: Linux",
     "Topic :: Security",
-    "Topic :: System :: Operating System Kernels",
+    "Topic :: System :: Systems Administration",
 ]
 
 [project.urls]
@@ -30,4 +30,3 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["qubes_mcp*"]
-exclude = ["deploy*", "dom0-rpc*", "template-rpc*", "policy*"]

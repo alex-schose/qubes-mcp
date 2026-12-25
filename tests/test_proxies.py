@@ -17,10 +17,10 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dom0"))
 sys.path.insert(0, str(HERE))
 
-from qmcp import anon, core, fleet, projects  # noqa: E402
+import policyview  # noqa: E402
+from qmcp import core, fleet, gateways, projects  # noqa: E402
 from fakequbes import Injected  # noqa: E402
-from test_dom0 import HUB  # noqa: E402
-from test_anon import policy_view  # noqa: E402
+from test_dom0 import state  # noqa: E402
 from test_projects import LEAD, OTHER_LEAD, ProjectBase  # noqa: E402
 
 PX = "ai-osint-px"
@@ -28,7 +28,7 @@ NO_NET = "netvm must be one of this project's worker networks"
 
 
 def findings(app):
-    return {f.check: f for f in fleet.check(app, legacy_paths=(), system_info={"domains": {}})}
+    return {f.check: f for f in fleet.check(app, policy_run=policyview.offline)}
 
 
 class ProxyBase(ProjectBase):
@@ -54,7 +54,7 @@ class GatewayOrProxy(ProxyBase):
         self.assertTrue(core.is_netvm(px))
         self.assertFalse(core.is_gateway(px))
         self.assertFalse(core.is_guarded(px))
-        self.assertEqual(core.state(px), "managed")
+        self.assertEqual(state(px), "managed")
         self.assertTrue(core.is_gateway(router))
 
     def test_the_badge_alone_is_what_tells_them_apart(self):
@@ -82,7 +82,7 @@ class LeadMakesProxies(ProxyBase):
         vm = self.app.domains["ai-osint-px2"]
         self.assertTrue(vm.provides_network)
         self.assertEqual(self.tags("ai-osint-px2"),
-                         {"ai-managed", "qmcp-proj-p01", core.PROXY, f"qmcp-owner_{LEAD}"})
+                         {"ai-managed", "mcp-ai", "qmcp-proj-p01", core.PROXY})
         self.assertEqual(vm.netvm.name, "ai-net-router")
 
     def test_the_badge_is_on_before_provides_network(self):
@@ -99,10 +99,11 @@ class LeadMakesProxies(ProxyBase):
         self.assertTrue(self.app.domains["ai-osint-sa"].provides_network)
 
     def test_a_disposable_never_is(self):
+        # No named DispVM to ask it of, and the disposable service takes no flag.
         r = self.spawn(name="ai-osint-d", klass="DispVM", template="ai-dvm",
                        provides_network=True)
         self.assertFalse(r["ok"])
-        self.assertIn("can provide network", r["error"])
+        self.assertIn("klass must be one of", r["error"])
 
     def test_the_flag_is_a_boolean(self):
         for bad in ("yes", 1, None, [True]):
@@ -217,7 +218,10 @@ class HubProxies(ProxyBase):
         self.assertTrue(r["ok"], r)
         self.assertEqual(self.app.domains["ai-hub-w"].netvm.name, "ai-hub-px")
 
-    def test_a_p00_proxy_on_another_gateway_opens_no_new_way_out(self):
+    def test_a_p00_proxy_on_any_enrolled_gateway_serves_the_hub(self):
+        # Enrolling a router is the operator's word that AI may use it: a p00
+        # chain may end on any enrolled gateway that qualifies, not only the
+        # birth egress.
         a = self.app
         a.vm("ai-other-gw", provides_network=True, netvm=a.domains["sys-firewall"],
              tags={"ai-managed", "qmcp-guarded"}, features={"qubes-firewall": "1"})
@@ -226,7 +230,33 @@ class HubProxies(ProxyBase):
              provides_network=True, tags={"ai-managed", "qmcp-proj-p00", core.PROXY})
         r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-w", "template": "ai-debian-13",
                                                   "netvm": "ai-hub-px"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(a.domains["ai-hub-w"].netvm.name, "ai-hub-px")
+
+    def test_a_p00_proxy_on_an_enrolled_router_that_does_not_qualify_serves_nothing(self):
+        # Enrolled, but without Qubes' marker for a qube that applies its
+        # clients' rules: no gateway, so no chain ends on it.
+        a = self.app
+        a.vm("ai-other-gw", provides_network=True, netvm=a.domains["sys-firewall"],
+             tags={"ai-managed", "qmcp-guarded"})
+        self.enroll("ai-other-gw")
+        a.vm("ai-hub-px", template=a.domains["ai-debian-13"], netvm=a.domains["ai-other-gw"],
+             provides_network=True, tags={"ai-managed", "qmcp-proj-p00", core.PROXY})
+        r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-w", "template": "ai-debian-13",
+                                                  "netvm": "ai-hub-px"})
         self.assertEqual(r, {"ok": False, "error": "netvm must be an enrolled gateway"})
+        self.assertNotIn("ai-hub-w", a.domains)
+
+    def test_a_p00_proxy_on_a_router_never_enrolled_serves_nothing(self):
+        a = self.app
+        a.vm("ai-other-gw", provides_network=True, netvm=a.domains["sys-firewall"],
+             tags={"ai-managed", "qmcp-guarded"}, features={"qubes-firewall": "1"})
+        a.vm("ai-hub-px", template=a.domains["ai-debian-13"], netvm=a.domains["ai-other-gw"],
+             provides_network=True, tags={"ai-managed", "qmcp-proj-p00", core.PROXY})
+        r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-w", "template": "ai-debian-13",
+                                                  "netvm": "ai-hub-px"})
+        self.assertEqual(r, {"ok": False, "error": "netvm must be an enrolled gateway"})
+        self.assertNotIn("ai-hub-w", a.domains)
 
     def test_the_hub_cannot_use_a_projects_proxy_for_p00(self):
         r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-w", "template": "ai-debian-13",
@@ -279,10 +309,12 @@ class OperatorMove(ProxyBase):
             fleet.move(a, "ai-osint-w1", "p00", confirm=True)
         self.assertIn("a proxy of another slot", str(cm.exception))
 
-    def test_a_proxy_is_never_enrolled(self):
-        with self.assertRaises(fleet.RoleError) as cm:
-            fleet.enroll_gateway(self.app, PX)
-        self.assertIn("project proxy", str(cm.exception))
+    def test_a_proxy_is_never_an_enrolled_gateway(self):
+        a = self.app
+        a.domains[PX].tags.add(core.USE_TAG)
+        self.assertIn("project proxy",
+                      fleet.gateway_refusal({v.name: v for v in a.domains}, PX) or "")
+        self.assertNotIn(PX, gateways.load(a))
 
     def test_delete_removes_a_projects_chain_whole(self):
         a = self.app
@@ -314,14 +346,17 @@ class AuditFixes(ProxyBase):
         self.assertIn(f"its network {PX}, a project proxy, was cleared", out)
         self.assertNotIn("ai-managed", self.tags("ai-osint-w1"))
 
-    def test_a_client_whose_network_does_not_read_is_revoked_and_says_so(self):
+    def test_a_client_whose_network_does_not_read_stays_in_ai_space_and_says_so(self):
+        # 2.0: out of scope, qmcp-mgmt could neither clear its network nor
+        # `qmcp check` name it, so it stays in AI space, guarded, and says why.
         a = self.app
         a.domains["ai-osint-w1"]._props["netvm"] = a.domains[PX]
         a.fail_reads("get.netvm:ai-osint-w1", "fail")
         with self.assertRaises(fleet.RoleError) as cm:      # the report's problems raise
             fleet.revoke(a, "ai-osint-w1")
         self.assertIn("could not be read", str(cm.exception))
-        self.assertNotIn("ai-managed", self.tags("ai-osint-w1"))
+        self.assertEqual(self.tags("ai-osint-w1") & {"ai-managed", core.GUARDED},
+                         {"ai-managed", core.GUARDED})
 
     def test_a_proxys_revoke_takes_the_create_lock(self):
         from qmcp import budget
@@ -331,9 +366,11 @@ class AuditFixes(ProxyBase):
         self.addCleanup(setattr, budget, "acquire_create_lock", real)
         fleet.revoke(self.app, PX)
         self.assertTrue(taken)
+        # Every revoke takes it now (before the qube's lock): no restore pass
+        # holds the qube between its block coming off and its last scope tag.
         taken.clear()
         fleet.revoke(self.app, "ai-osint-w2")
-        self.assertFalse(taken)
+        self.assertTrue(taken)
 
     def test_a_qube_that_became_a_proxy_unlocked_is_not_revoked(self):
         with self.assertRaises(fleet.RoleError) as cm:
@@ -364,8 +401,8 @@ class AuditFixes(ProxyBase):
         a.domains[PX].tags.add("qmcp-proj-p02")          # two slots
         self.assertTrue(core.is_gateway(a.domains[PX]))
 
-    def test_a_held_or_stopped_proxy_serves_no_new_qube(self):
-        for badge in (core.QUARANTINE, projects.BLOCKED, projects.STOPPED):
+    def test_a_held_or_blocked_proxy_serves_no_new_qube(self):
+        for badge in (core.QUARANTINE, projects.BLOCKED):
             self.app.domains[PX].tags.add(badge)
             r = self.spawn(netvm=PX)
             self.assertEqual(r, {"ok": False, "error": NO_NET}, badge)
@@ -378,7 +415,7 @@ class AuditFixes(ProxyBase):
         r = self.lcall("qmcp.LifecycleAIManaged", {"name": "ai-osint-w1", "action": "start"})
         self.assertEqual(r, core.QUARANTINE_REFUSAL)
         a.domains[PX].tags.discard(core.QUARANTINE)
-        a.domains[PX].tags.add(projects.STOPPED)
+        a.domains[PX].tags.add(projects.BLOCKED)
         r = self.lcall("qmcp.LifecycleAIManaged", {"name": "ai-osint-w1", "action": "start"})
         self.assertEqual(r, core.BLOCKED_REFUSAL)
         self.assertFalse(a.domains["ai-osint-w1"].is_running())
@@ -501,25 +538,6 @@ class FakeIsQubesd(ProxyBase):
         a.domains["ai-osint-w1"].netvm = a.domains[PX]
         with self.assertRaises(Injected):
             a.domains[PX].provides_network = False
-
-
-# ======================================================================= the anonymity gate
-
-class AnonymousProjects(ProxyBase):
-    def test_a_member_on_its_projects_proxy_is_on_the_lists_terms(self):
-        a = self.app
-        p = projects.find(self.records(), "osint")
-        a.domains["ai-osint-w1"]._props["netvm"] = a.domains[PX]
-        tags_by = {v.name: set(v.tags) for v in a.domains}
-        by_name = {v.name: v for v in a.domains}
-        view = policy_view(a)
-        v = anon.evaluate(a, p, {}, view, by_name, tags_by)
-        text = repr(v.problems)
-        self.assertNotIn("the member ai-osint-w1 is on", text)
-        # The control: a member on another project's qube still fails.
-        a.domains["ai-osint-w2"]._props["netvm"] = a.domains["ai-gw-unbadged"]
-        v = anon.evaluate(a, p, {}, view, by_name, tags_by)
-        self.assertIn("the member ai-osint-w2 is on ai-gw-unbadged", repr(v.problems))
 
 
 if __name__ == "__main__":

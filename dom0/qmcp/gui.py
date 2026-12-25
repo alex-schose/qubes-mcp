@@ -1,25 +1,22 @@
-"""qmcp.gui — the operator's window in dom0, started as `qmcp-gui`.
+"""qmcp.gui — the operator's window in qmcp-mgmt, started as `qmcp-gui`.
 
 It runs the `qmcp` command and nothing else (see `qmcp.guimodel`): every read
-as the operator's own dom0 user, every change under `sudo -n`, shown first in
-the form that makes it and again in the report after it. It never runs as
-root. A proposal from the hub is read with `qmcp proposal show` when it is
+and every change as qmcp-mgmt's one user, a change shown first in the form
+that makes it and again in the report after it. It never runs as root.
+A proposal from the hub is read with `qmcp proposal show` when it is
 selected, and accepted with the fingerprint that show gave; a project's lead
 firewall is read with `qmcp project firewall NAME --json` when the project or
 its lead is selected, and the forms that change it show its rules now and
 after, side by side. A lead's model is a remote endpoint or a self-hosted
 model qube; a form that takes a lead's network away for one says so in red
-before OK, and so does one that shares a model qube between projects. An
-anonymous project is judged by the anonymity gate on every refresh (`qmcp
-gate --json`); the Anonymity tab lists its verdicts, the tree marks every
-qube by its anonymity badges, and the forms that make or change a hidden
-project say in red what its safety rests on. A qube back from a backup or a
+before OK, and so does one that shares a model qube between projects. Every
+refresh runs the restore check first (`qmcp gate --json`), and the tree marks
+a qube that wears the blocking badge. A qube back from a backup or a
 copy is under Needs attention, held, with its row of `qmcp restored list`,
 until it is accepted or rejected (one at a time from its row, or all of them
-from the Check tab, which also prepares any template); a template in AI space
-takes packages by their exact names from its row; the Settings tab changes
-the caps, birth egress and the audit log's keep-days, and exports and imports
-the operator files.
+from the Check tab); the Settings tab changes
+the caps, birth egress and the audit log's keep-days. The Gateways tab lists
+the enrolled gateways, which are enrolled by a tag set in dom0, not here.
 
 Every text a widget shows is set by one of the helpers between the two rules
 below, and they accept only `guimodel.Shown`, which only `esc()`,
@@ -40,7 +37,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from qmcp import guimodel as gm  # noqa: E402
+from qmcp import guimodel as gm, names  # noqa: E402
 from qmcp.guimodel import esc, esc_lines  # noqa: E402
 
 CSS = b"""
@@ -224,9 +221,9 @@ READ_TIMEOUT_S = 120
 #: The status bar after a failed read, first, as the bar cuts a long line: only
 #: what takes authority away stays on (its commands decide for themselves).
 #: Named from `guimodel.LOWERING`, so the sentence cannot leave one out.
-_LOWERING_NAMES = {"seal": "Seal", "revoke": "Revoke (without Remove)", "guard": "Guard",
+_LOWERING_NAMES = {"revoke": "Revoke (without Remove)", "guard": "Guard",
                    "reject_restored": "Reject restored"}
-STATUS_OFF = ("Only " + ", ".join(_LOWERING_NAMES[k] for k in ("seal", "revoke", "guard"))
+STATUS_OFF = ("Only " + ", ".join(_LOWERING_NAMES[k] for k in ("revoke", "guard"))
               + " and " + _LOWERING_NAMES["reject_restored"]
               + " are on until a refresh reads everything.")
 assert set(_LOWERING_NAMES) == set(gm.LOWERING), "STATUS_OFF must name every LOWERING action"
@@ -238,7 +235,7 @@ CLOSE_NOTE = ("Closing the window does not stop it: it runs to its end, and its 
 
 class Runner:
     """Runs one command without blocking the window, then calls `done(Result)`.
-    stdin is /dev/null, so `sudo -n` can only refuse, never prompt. At
+    stdin is /dev/null, so nothing it runs can prompt. At
     `timeout` the command is killed, unless `kill` is False: then the window
     stops waiting (`done` gets status 124) and the command runs on to its end,
     unseen."""
@@ -451,22 +448,18 @@ class Form(Gtk.Dialog):
 
 
 class ConfirmForm(Form):
-    """No fields: the command and what it does, to read before OK. `refusal`:
-    why the command would refuse it, as the window can see, so OK stays off.
-    The intro and the red `warning` are plain text, or text of several lines
-    escaped already (`esc_lines`)."""
+    """No fields: the command and what it does, to read before OK. The intro
+    and the red `warning` are plain text, or text of several lines escaped
+    already (`esc_lines`)."""
 
-    def __init__(self, parent, title, ok_label, intro, argv, warning=None, refusal=None):
+    def __init__(self, parent, title, ok_label, intro, argv, warning=None):
         super().__init__(parent, title, ok_label, intro)
         self._argv = argv
-        self._refusal = refusal
         if warning:
             _set(self.warning, warning if isinstance(warning, gm.Shown) else esc(warning))
         self.done_building()
 
     def build(self):
-        if self._refusal:
-            raise gm.FormError(self._refusal)
         return list(self._argv)
 
 
@@ -491,7 +484,6 @@ class LeadFields:
         self._fleet, self._gateways, self._hub, self._space = fleet_rows, gw_rows, hub, space
         self._slot, self._current_qube = slot, current_qube
         self._netvm_before = None
-        self._fresh_only = False
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.source = {}
         group = None
@@ -523,7 +515,7 @@ class LeadFields:
         self.lead_netvm = self.combo(
             "Lead network",
             [("", esc("not set: a new lead gets none, a promoted one keeps its own"))]
-            + [(n, esc(gm.network_text(n, gw_rows, anonymising=True)))
+            + [(n, esc(gm.network_text(n, gw_rows)))
                for n in gm.network_choices(gw_rows)])
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.model_kind = {}
@@ -580,20 +572,21 @@ class LeadFields:
         kind, qube = self.model_choice()
         if kind != "qube":
             return []
-        lead = self.origin.get_active_id() if self.lead_source() == "promote" else None
+        lead = self.origin.get_active_id() if self.lead_source() in ("promote", "existing") \
+            else None
         return gm.model_qube_red(qube, lead, self._slot, fleet_rows).splitlines()
 
     def lead_model_values(self, source, origin, netvm, typed, carried=None, change=False):
-        """(model endpoint, model qube) as the form sends them, each refused
-        where the command refuses it, with the lines under the fields said
-        first: where the lead will be, and what OK does to the model qube. A
-        lead change that keeps the project's model qube sends neither."""
+        """(model endpoint, model qube) as the form sends them, with the lines
+        under the fields said first: where the lead will be, and what OK does
+        to the model qube. A lead change that keeps the project's model qube
+        sends neither. The command judges whether the lead needs an endpoint."""
         kind, choice = self.model_choice()
         _set(self.qube_info, esc(gm.model_qube_info(choice, self._fleet, self._slot,
                                                     self._current_qube) if kind == "qube" else ""))
         if kind == "remote":
-            net = self.lead_network(source, origin, netvm, carried, change)
-            return gm.lead_model(net, typed, carried), None
+            self.lead_network(source, origin, netvm, carried, change)
+            return (typed or "").strip() or None, None
         self.lead_network(source, origin, netvm, carried, change, qube=choice or "")
         if not len(self.model_qube.get_model()):
             raise gm.FormError(gm.no_model_qube(self._hub))
@@ -614,24 +607,13 @@ class LeadFields:
     def lead_source(self):
         return next((k for k, rb in self.source.items() if rb.get_active()), None)
 
-    def set_fresh_only(self, fresh: bool) -> None:
-        """An anonymous project's lead: only ever made fresh from a template,
-        and named by dom0, so the other sources and the name field are off."""
-        self._fresh_only = fresh
-        for ident, rb in self.source.items():
-            rb.set_sensitive(not fresh or ident == "template")
-        if fresh and not self.source["template"].get_active():
-            self.source["template"].set_active(True)        # runs _source_changed
-        self._name_field()
-        self.update()
-
     def _name_field(self):
         """The lead name: typed for a fresh or cloned lead; a promoted lead
-        keeps its own, and an anonymous project's is named by dom0."""
-        named = self.lead_source() != "promote" and not self._fresh_only
+        keeps its own."""
+        named = self.lead_source() not in ("promote", "existing")
         self.lead_name.set_sensitive(named)
         self.lead_space.set_sensitive(named)
-        _placeholder(self.lead_name, esc("named by dom0" if self._fresh_only else "lead"))
+        _placeholder(self.lead_name, esc("lead"))
 
     def lead_class(self) -> str:
         """"standalone" when ticked for a lead from a template, else "appvm": a
@@ -646,7 +628,8 @@ class LeadFields:
         if source != "template":
             self.standalone.set_active(False)
         names = (gm.lead_templates(self._fleet) if source == "template"
-                 else gm.hubs_own_qubes(self._fleet, self._hub))
+                 else gm.existing_leads(self._fleet, getattr(self, "_projects", ()))
+                 if source == "existing" else gm.hubs_own_qubes(self._fleet, self._hub))
         _fill(self.origin, [(n, esc(n)) for n in names])
         if names:
             self.origin.set_active(0)
@@ -660,25 +643,14 @@ class LeadFields:
         netvm = self.lead_netvm.get_active_id() or None
         space = self._space()
         _set(self.lead_space, esc(space))
-        typed = self.lead_name.get_text() if source != "promote" and not self._fresh_only else ""
-        if source == "promote":
-            row = next((r for r in self._fleet if r.get("name") == self.origin.get_active_id()),
-                       None)
-            refusal = row and gm.shut_down_first(row, "into a lead's place")
-            if refusal:
-                raise gm.FormError(refusal)
+        typed = self.lead_name.get_text() if source not in ("promote", "existing") else ""
         return (source, self.origin.get_active_id(), gm.lead_name_from(typed, space), netvm,
                 self.model.get_text())
 
     def lead_network(self, source, origin, netvm, carried=None, change=False, qube=None):
         """The network the new lead will have, said under the fields with what
-        it asks of the model; the command's refusal of one that is not
-        enrolled, before OK. `qube`: the model qube chosen, if any."""
-        try:
-            net = gm.lead_network(source, origin, netvm, self._fleet, self._gateways)
-        except gm.FormError:
-            _set(self.lead_info, esc(""))
-            raise
+        it asks of the model. `qube`: the model qube chosen, if any."""
+        net = gm.lead_network(source, origin, netvm, self._fleet)
         _set(self.lead_info, esc(gm.lead_info(net, carried, change, qube, self._current_qube)))
         return net
 
@@ -690,7 +662,7 @@ class NetworkFields:
 
     def add_network_fields(self, choices, ticked=(), default=None, gw_rows=()):
         self.nets = self.checks("Worker networks", choices, ticked,
-                                {n: gm.network_text(n, gw_rows, anonymising=True)
+                                {n: gm.network_text(n, gw_rows)
                                  for n in choices})
         self.default_net = self.combo("Default worker network", [])
         for cb in self.nets.values():
@@ -714,47 +686,27 @@ class NetworkFields:
 
 
 class ProjectForm(Form, LeadFields, NetworkFields):
-    """A new project. Ticking Anonymous makes one under the anonymity gate:
-    dom0 picks its label, its lead comes fresh from a template and dom0 names
-    it, and the fields refuse what the command refuses for one (networks not
-    marked anonymising or off their recorded upstream, templates the hub
-    manages). A hidden one, which the hub may not see, carries in red the
-    command's warning about what its safety rests on, and one about a router
-    it would share with another project or the hub."""
+    """A new project."""
 
     LABEL_HINT = "1-8 lowercase letters or digits"
+    SOURCES = LeadFields.SOURCES + (
+        ("existing", "a lead that already wears its slot's badges, with no record (a 1.x "
+                     "project after the migration): its members come back as they are"),)
 
-    def __init__(self, parent, fleet_rows, gw_rows, hub, prefix="ai-", project_rows=(),
-                 mode="normal"):
+    def __init__(self, parent, fleet_rows, gw_rows, hub, prefix=names.DEFAULT_NAME_PREFIX, project_rows=()):
         super().__init__(parent, "New project", "Create project",
                          "A project is a lead, the workers it creates, and optionally a dump "
                          "sink. The lead's own template is approved first when it is in AI space. "
                          "The networks are the enrolled gateways (the Gateways tab). The lead's "
                          "model is a remote endpoint or a self-hosted model qube. A lead with a "
-                         "network needs its model endpoint: dom0 writes the lead's firewall to "
+                         "network needs its model endpoint: qmcp writes the lead's firewall to "
                          "allow that endpoint, DNS when it is a host name, and nothing else; a "
                          "lead with no network takes none. A lead whose model is a qube has no "
                          "network, and reaches the qube on port 11434: the qube leaves p00, loses "
-                         "its network and is guarded. An anonymous project gets a random label "
-                         "from dom0, uses only gateways marked anonymising (or none) and "
-                         "templates the hub cannot change, and its lead is made fresh from a "
-                         "template; the anonymity gate judges it from then on and stops it when "
-                         "it is not sound. It is hidden from the hub unless you tick that the hub "
-                         "may see it; the note is yours, to tell it apart."
-                         + (" In anonymous mode every project is anonymous." if mode == "anonymous"
-                            else ""))
+                         "its network and is guarded.")
         self.prefix = prefix
         self._projects = list(project_rows or ())
-        self._typed_label = ""
         self.label_entry = self.entry("Label", self.LABEL_HINT)
-        self.anonymous = _check(esc("anonymous: under the anonymity gate, and dom0 picks its label"))
-        self.row("Anonymous", self.anonymous)
-        self.hub_sees = _check(esc("the hub may see and operate it: hidden from the network, not "
-                                   "from the hub"))
-        self.hub_sees.connect("toggled", self.update)
-        self.row("The hub may see it", self.hub_sees)
-        self.note = self.entry("Note (dom0 only)", "optional, up to 80 characters: shown only "
-                                                   "here and by the qmcp command")
         self.add_lead_fields(fleet_rows, gw_rows, hub, self.space,
                              "host:port, e.g. api.anthropic.com:443")
         self.templates = self.checks("More approved templates",
@@ -764,105 +716,32 @@ class ProjectForm(Form, LeadFields, NetworkFields):
         self.dump = _check(esc("also create its dump sink"))
         self.dump.connect("toggled", self.update)
         self.row("Dump sink", self.dump)
-        self.anonymous.connect("toggled", self._anonymous_changed)
-        self._anonymous_changed()
-        if mode == "anonymous":
-            # Every project is anonymous: the tick is on, and stays on.
-            self.anonymous.set_active(True)
-            self.anonymous.set_sensitive(False)
         self.done_building()
 
-    def _anonymous_changed(self, *_):
-        """Anonymous: the label is dom0's (the field keeps what was typed for
-        when it is unticked), the lead fresh and named by dom0, and the hub's
-        tick and the note on. Unticked, both are off and the hub's tick
-        cleared, so nothing greyed out is ever sent."""
-        anonymous = self.anonymous.get_active()
-        if anonymous:
-            self._typed_label = self.label_entry.get_text()
-            _set(self.label_entry, esc(""))
-            _placeholder(self.label_entry, esc("picked by dom0 at random"))
-        else:
-            _placeholder(self.label_entry, esc(self.LABEL_HINT))
-            if self._typed_label and not self.label_entry.get_text():
-                _set(self.label_entry, esc(self._typed_label))
-            self.hub_sees.set_active(False)
-        self.label_entry.set_sensitive(not anonymous)
-        self.hub_sees.set_sensitive(anonymous)
-        self.note.set_sensitive(anonymous)
-        self.set_fresh_only(anonymous)
-        self.update()
-
-    def hidden(self) -> bool:
-        return self.anonymous.get_active() and not self.hub_sees.get_active()
-
     def space(self) -> str:
-        if self.anonymous.get_active():
-            return f"{self.prefix}<picked by dom0>-"
         label = self.label_entry.get_text().strip()
         return f"{self.prefix}{label or '<label>'}-"
 
-    def routers(self) -> set:
-        """The gateways the project would be on: its worker networks and its
-        lead's."""
-        nets = {n for n in self.network_values() if n not in (None, "none")}
-        lead = self.lead_netvm.get_active_id()
-        if lead not in (None, "", "none"):
-            nets.add(lead)
-        return nets
-
-    def red_text(self, fleet_rows) -> str:
-        """What the model choice does that is said in red; for a hidden
-        project, the command's warning about it, and one about a router it
-        shares with another project or the hub."""
-        lines = self.model_red_lines(fleet_rows)
-        if self.hidden():
-            lines += [gm.hidden_warning(), gm.shared_router_warning(gm.routers_shared(
-                self.routers(), None, self._projects, fleet_rows, self._hub))]
-        return "\n".join(line for line in lines if line)
-
     def build(self):
-        anonymous = self.anonymous.get_active()
         _set(self.warning, esc_lines(self.red_text(self._fleet)))
         label = self.label_entry.get_text().strip()
-        if not anonymous:
-            gm.check_label(label)                       # the label first: it makes the space
-        note = (self.note.get_text().strip() or None) if anonymous else None
-        if note is not None:
-            gm.check_note(note)
         source, origin, name, netvm, typed = self.lead_values()
-        if anonymous:
-            gm.anonymous_lead(source, origin, netvm, self._fleet, self._gateways)
         model, qube = self.lead_model_values(source, origin, netvm, typed)
         templates = [n for n, cb in self.templates.items() if cb.get_active()]
-        if anonymous:
-            gm.anonymous_networks(self.network_values(), self._gateways)
-            for t in templates:
-                gm.not_managed(t, self._fleet, "the template")
-        gm.anonymous_model_qube(qube, None, anonymous, self._fleet, self._projects)
-        why = gm.create_refusal(None if anonymous else label, self.prefix, self._projects,
-                                self._fleet, self.dump.get_active(), templates, source, origin) \
-            or gm.dvmt_share_refusal(templates, self.hidden(), None, self._projects, self._fleet)
-        if why:
-            raise gm.FormError(why)
         return gm.create_project(
-            None if anonymous else label, source, origin, name, netvm, templates,
-            gm.check_networks(self.network_values(), self._gateways), self.quota.get_text(),
-            self.dump.get_active(), model, qube, anonymous,
-            anonymous and self.hub_sees.get_active(), note, self.lead_class())
+            label, source, origin, name, netvm, templates,
+            self.network_values(), self.quota.get_text(),
+            self.dump.get_active(), model, qube, lead_class=self.lead_class())
 
 
 class EditForm(Form, NetworkFields):
-    def __init__(self, parent, fleet_rows, gw_rows, record, project_rows=()):
+    def __init__(self, parent, fleet_rows, gw_rows, record):
         super().__init__(parent, f"Edit project {record.get('label')}", "Apply",
                          "Only what you change is sent. Workers keep their networks, and a "
                          "network still in use by a worker cannot be taken off the list. A "
                          "changed list holds only enrolled gateways that still qualify, or none: "
                          "one marked NOT USABLE can be taken off it, not kept on it.")
         self.record = record
-        self._gateways = gw_rows
-        self._fleet = list(fleet_rows or ())
-        self._projects = list(project_rows or ())
         current_t = list(record.get("templates") or ())
         names = sorted(set(gm.approved_template_choices(fleet_rows)) | set(current_t))
         self.templates = self.checks("Approved templates", names, current_t)
@@ -883,35 +762,16 @@ class EditForm(Form, NetworkFields):
         same_networks = (networks[:1] == current_n[:1] and set(networks) == set(current_n))
         quota = self.quota.get_text().strip()
         templates = None if set(templates) == set(rec.get("templates") or ()) else templates
-        if rec.get("anonymous"):
-            # As the command refuses them for an anonymous project, before it saves.
-            for t in templates or ():
-                gm.not_managed(t, self._fleet, "the template")
-            if not same_networks:
-                gm.anonymous_networks(networks, self._gateways)
-        if templates is not None:
-            # As the command refuses a new list (`fleet._dvmt_share_refusal`).
-            why = gm.dvmt_share_refusal(templates, bool(rec.get("hidden")), rec.get("slot"),
-                                        self._projects, self._fleet)
-            if why:
-                raise gm.FormError(why)
-        if not same_networks:
-            gm.check_networks(networks, self._gateways)
-            why = gm.networks_in_use(rec, networks, self._fleet)
-            if why:
-                raise gm.FormError(why)
         return gm.edit_project(
             rec.get("label"), templates=templates,
-            networks=None if same_networks else gm.check_networks(networks, self._gateways),
+            networks=None if same_networks else networks,
             quota=None if quota == gm.quota_text(rec.get("quota")) else quota)
 
 
 class LeadForm(Form, LeadFields):
-    """A project's new lead. An anonymous project's is made fresh from a
-    template the hub cannot change, on an anonymising gateway or none, and
-    dom0 names it (`<label>-lead2` while the old one is kept)."""
+    """A project's new lead."""
 
-    def __init__(self, parent, fleet_rows, gw_rows, hub, record, prefix="ai-", project_rows=()):
+    def __init__(self, parent, fleet_rows, gw_rows, hub, record, prefix=names.DEFAULT_NAME_PREFIX, project_rows=()):
         old = record.get("lead")
         carried, qube = record.get("model"), record.get("model_qube")
         super().__init__(
@@ -922,17 +782,13 @@ class LeadForm(Form, LeadFields):
              "below adds that network to the list, and without the tick it goes to no network."
              if old else "The project has no lead: the new one takes over its workers.")
             + (f" The project's model is the model qube {qube}: a new lead with no network keeps "
-               "it, and one with a network needs a model endpoint, which replaces it; dom0 writes "
+               "it, and one with a network needs a model endpoint, which replaces it; qmcp writes "
                "its firewall to allow that endpoint, DNS when it is a host name, and nothing "
                "else." if qube else
                " A new lead with a network takes the model endpoint you give, or else the "
-               f"project's ({carried or 'none on record'}); dom0 writes its firewall to allow "
+               f"project's ({carried or 'none on record'}); qmcp writes its firewall to allow "
                "that endpoint, DNS when it is a host name, and nothing else. A new lead whose "
-               "model is a qube has no network.")
-            + (" The project is anonymous: its new lead is made fresh from a template the hub "
-               "cannot change, on a gateway marked anonymising or none, and dom0 names it "
-               "(<label>-lead, or <label>-lead2 while the old one is kept)."
-               if record.get("anonymous") else ""))
+               "model is a qube has no network."))
         self.record = record
         self.prefix = prefix
         self._projects = list(project_rows or ())
@@ -957,8 +813,6 @@ class LeadForm(Form, LeadFields):
             self.old_info = _label(esc(""), wrap=True)
             self.row("Kept as a worker", self.old_info)
             self.old_lead.connect("changed", self._old_changed)
-        if record.get("anonymous"):
-            self.set_fresh_only(True)
         self.done_building()
 
     def space(self) -> str:
@@ -971,16 +825,11 @@ class LeadForm(Form, LeadFields):
         self.add_old.set_sensitive(keep)
 
     def red_text(self, fleet_rows) -> str:
-        """A removal, then what the model choice does that the form says in red,
-        and for a hidden project choosing a model qube, the command's warning
-        about what it runs on."""
+        """A removal, then what the model choice does that the form says in red."""
         old = self.record.get("lead")
         lines = ([f"{old} will be removed, with everything in it. This cannot be undone."]
                  if old and self.old_lead.get_active_id() == "remove" else [])
         lines += self.model_red_lines(fleet_rows)
-        kind, qube = self.model_choice()
-        if self.record.get("hidden") and kind == "qube" and qube not in (None, "", "none"):
-            lines += [gm.hidden_warning()]
         return "\n".join(lines)
 
     def build(self):
@@ -995,62 +844,37 @@ class LeadForm(Form, LeadFields):
             keep = choice == "keep"
             add = self.add_old.get_active()
         source, origin, name, netvm, typed = self.lead_values()
-        anonymous = bool(self.record.get("anonymous"))
-        default = f"{self.space()}lead"
-        # An anonymous project's new lead is named by dom0, never the kept one's name.
-        if keep and source != "promote" and not name and old == default and not anonymous:
-            raise gm.FormError(f"the old lead keeps the name {default}: type a lead name "
-                               "for the new one")
-        if source != "promote" and not anonymous:
-            why = gm.lead_name_refusal(name, self.space(), old, keep, self._fleet)
-            if why:
-                raise gm.FormError(why)
-        if anonymous:
-            gm.anonymous_lead(source, origin, netvm, self._fleet, self._gateways)
         if old:
             _set(self.old_info, esc(gm.old_lead_network(self.record, self._fleet,
                                                         self._gateways, keep, add)))
-            old_net = gm.qube_network(self._fleet, old)
-            if anonymous and keep and add and old_net not in (self.record.get("networks") or ()):
-                gm.anonymous_networks([old_net], self._gateways)
         model, qube = self.lead_model_values(source, origin, netvm, typed,
                                              self.record.get("model"), change=True)
-        gm.anonymous_model_qube(qube, self.record.get("slot"), anonymous, self._fleet,
-                                self._projects)
         return gm.change_lead(self.record.get("label"), source, origin, name, netvm, keep,
                               model, add, qube, self.lead_class())
 
 
 class DumpForm(Form):
-    """A dump sink: refused before OK where the command refuses its name, in
-    its words (`gm.dump_refusal`), the default name included."""
+    """A dump sink; the command refuses a name it does not take."""
 
-    def __init__(self, parent, key, default_name, prefix="ai-", fleet_rows=()):
+    def __init__(self, parent, key, default_name):
         super().__init__(parent, f"Dump sink for {key}", "Create sink",
                          "A fresh qube with no network, outside AI space, that the members "
                          "copy into without a dialog.")
-        self.key, self.default_name, self.prefix = key, default_name, prefix
-        self._fleet = list(fleet_rows or ())
+        self.key, self.default_name = key, default_name
         self.sink_name = self.entry("Sink name", f"default: {default_name}")
         self.done_building()
 
     def build(self):
         typed = self.sink_name.get_text().strip() or None
-        argv = gm.add_dump(self.key, typed)                 # the name's shape first
-        why = gm.dump_refusal(typed or self.default_name, self.prefix, self._fleet)
-        if why:
-            raise gm.FormError(why)
-        return argv
+        return gm.add_dump(self.key, typed)
 
 
 class MoveForm(Form):
     def __init__(self, parent, row, records):
         super().__init__(parent, f"Move {row.get('name')}", "Move",
                          "Its network does not change, so a project takes it only on one of "
-                         "its worker networks. A move into, out of or between anonymous "
-                         "projects needs the tick too, and the anonymity gate judges the project "
-                         "it goes into as the move would leave it: the command refuses a move "
-                         "the gate would stop.")
+                         "its worker networks. A move out of one slot into another needs the "
+                         "tick.")
         self.row_data = row
         self.current = (row.get("slot") or "") or None
         self._records = records
@@ -1066,13 +890,7 @@ class MoveForm(Form):
         self.proxy.set_sensitive(row.get("proxy") is not True)
         self.proxy.connect("toggled", self.update)
         self.row("Proxy", self.proxy)
-        self.netinfo = _label(esc(""), wrap=True)
-        _named(self.netinfo, esc("network fit"))
-        self.row("Network", self.netinfo)
         self.done_building()
-
-    def network_fit(self, target) -> str:
-        return gm.move_network_fit(self.row_data, self._records, target)
 
     def _target_slot(self, target):
         if target in (None, "none"):
@@ -1083,42 +901,31 @@ class MoveForm(Form):
 
     def build(self):
         target = self.target.get_active_id()
-        _set(self.netinfo, esc(self.network_fit(target)))
         slot = self._target_slot(target)
         moving = target is not None and (self.current or None) != slot
-        warnings = gm.move_warnings(self._records, self.current, slot) if moving else []
-        # In red, in the form's own warning line: what the qube carries with it.
-        _set(self.warning, esc(("; ".join(warnings) + ".")[:1].upper()
-                               + ("; ".join(warnings) + ".")[1:] if warnings else ""))
-        tick = gm.move_tick(self._records, self.current, slot) if moving else None
+        tick = gm.move_tick(self.current, slot) if moving else None
         needs = tick is not None
-        if moving and {self.current, slot} - {None, "p00"}:
-            refusal = gm.shut_down_first(self.row_data, f"into {slot or 'no slot'}")
-            if refusal:
-                raise gm.FormError(refusal)
         self.confirm.set_sensitive(needs)
         if needs and not self.confirm.get_active():
             raise gm.FormError(tick)
         proxy = self.proxy.get_active() and self.row_data.get("proxy") is not True
-        if proxy and target in (None, "none"):
-            raise gm.FormError("a project proxy is a member of one slot: pick p00 or a project")
         return gm.move(self.row_data.get("name"), target, confirm=needs, proxy=proxy)
 
 
 class RevokeForm(Form):
-    def __init__(self, parent, name, note="", remove_refusal=None):
-        """`note`: what revoking it means beyond that (`guimodel.revoke_note`).
-        `remove_refusal`: why the command would refuse Remove, as the view
-        shows it (`guimodel.remove_refusal`), so OK is off while it is ticked."""
-        self._remove_refusal = remove_refusal
+    def __init__(self, parent, name, note=""):
+        """`note`: what revoking it means beyond that (`guimodel.revoke_note`)."""
         super().__init__(parent, f"Revoke {name}", "Revoke",
-                         "Takes it out of AI space: removes ai-managed and every other qmcp "
-                         "badge, so the hub and every lead lose it and this window stops "
-                         "listing it (Add a qube to AI space brings it back). Its default "
-                         "disposable is set to none, and it is killed if it runs, which stops "
-                         "what the hub had running in it, unless you leave it running. The "
-                         "qube itself is not removed, unless you tick Remove: then it is "
-                         "killed and removed with its storage, which cannot be undone."
+                         f"Takes it out of AI space: removes {names.UMBRELLA} and every other qmcp "
+                         f"badge but {names.badge('guarded')}, which stays and only keeps AI space out, so "
+                         "the hub and every lead lose it and qmcp no longer sees it (bringing "
+                         "it back is a step you take in dom0). Its default disposable is set to "
+                         "none, and it is killed if it runs, which stops what the hub had "
+                         "running in it, unless you leave it running. The qube itself is not "
+                         "removed, unless you tick Remove: then it is killed and removed with "
+                         "its storage, which cannot be undone; a remove Qubes refuses (another "
+                         "qube or a global setting uses it) leaves it revoked and killed, not "
+                         "removed, and the report says so."
                          + (f" {note}" if note else ""))
         self.qube_name = name
         self.keep = _check(esc("leave it running"))
@@ -1131,51 +938,18 @@ class RevokeForm(Form):
 
     def build(self):
         remove = self.remove.get_active()
-        if remove and self._remove_refusal:
-            raise gm.FormError(self._remove_refusal)
         _set(self.warning, esc(f"Removes {self.qube_name} and its storage after the revoke: "
                                f"this cannot be undone." if remove else ""))
         return gm.role("revoke", self.qube_name, keep_running=self.keep.get_active(),
                        remove=remove)
 
 
-class OpenForm(Form):
-    """Open a guarded qube to the hub for a bounded time. The duration is a
-    list, not a typed field: every value here is one the command accepts, so
-    the form cannot build a command the command then refuses, and `--for`'s
-    own parser stays the only reader of what a duration means."""
-
-    CHOICES = (("15m", "15 minutes"), ("30m", "30 minutes"), ("1h", "1 hour"),
-               ("2h", "2 hours"), ("4h", "4 hours"), ("8h", "8 hours"),
-               ("24h", "24 hours (the longest)"))
-
-    def __init__(self, parent, row):
-        super().__init__(parent, f"Open {row.get('name')}", "Open", gm.open_intro(row))
-        self.qube_name = row.get("name")
-        self.duration = self.combo("For", [(v, esc(t)) for v, t in self.CHOICES], active="1h")
-        self.firewall = _check(esc("also let the hub write this qube's firewall rules"))
-        self.firewall.connect("toggled", self.update)
-        self.row("Firewall", self.firewall)
-        self.done_building()
-
-    def build(self):
-        return gm.open_qube(self.qube_name, self.duration.get_active_id(),
-                            firewall=self.firewall.get_active())
-
-
 class AddForm(Form):
-    """Manage or guard a qube outside AI space: refused before OK where the
-    command refuses it, as its `list` row shows (`gm.role_refusal`)."""
+    """Manage or guard a qube outside AI space."""
 
-    def __init__(self, parent, fleet_rows, hub, sinks, gw_rows=()):
-        super().__init__(parent, "Add a qube to AI space", "Add",
-                         "Managed: the hub may run commands in it as root and change it. "
-                         "Guarded: listed and used as a reference, never operated. A qube "
-                         "that provides network can only be guarded.")
+    def __init__(self, parent, fleet_rows, hub, sinks):
+        super().__init__(parent, "Add a qube to AI space", "Add", gm.ADD_INTRO)
         names = gm.outside_choices(fleet_rows, hub, sinks)
-        self._rows = {r["name"]: r for r in fleet_rows or () if isinstance(r, dict)
-                      and isinstance(r.get("name"), str)}
-        self._gateways = list(gw_rows or ())
         self.qube = self.combo("Qube", [(n, esc(n)) for n in names], preselect=False)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.guarded = _radio(None, esc("guarded"))           # the default: the lesser authority
@@ -1189,63 +963,7 @@ class AddForm(Form):
     def build(self):
         name = self.qube.get_active_id()
         action = "manage" if self.managed.get_active() else "guard"
-        argv = gm.role(action, name)
-        why = gm.role_refusal(action, self._rows.get(name), self._gateways)
-        if why:
-            raise gm.FormError(why)
-        return argv
-
-
-class PrepareForm(Form):
-    """Write the in-qube services into any TemplateVM or StandaloneVM, in AI
-    space or not, chosen from a list: the templates a lead is best made from
-    are outside AI space, where the tree has no row to start from. Each is
-    marked with why the command refuses it, where its row shows why."""
-
-    def __init__(self, parent, fleet_rows, chosen=None):
-        super().__init__(parent, "Prepare a template", "Prepare", gm.PREPARE_INTRO)
-        self._rows = {r["name"]: r for r in fleet_rows or ()
-                      if isinstance(r, dict) and isinstance(r.get("name"), str)}
-        names = gm.prepare_choices(fleet_rows)
-        self.qube = self.combo("Qube", [(n, esc(gm.prepare_text(self._rows[n]))) for n in names],
-                               active=chosen if chosen in names else None, preselect=False)
-        self.power = _label(esc(""), wrap=True)
-        self.row("Power", self.power)
-        self.done_building()
-
-    def build(self):
-        name = self.qube.get_active_id()
-        row = self._rows.get(name) if name else None
-        _set(self.power, esc(gm.prepare_power(row)))
-        why = gm.prepare_refusal(row)
-        if why:
-            raise gm.FormError(why)
-        return gm.prepare_template(name)
-
-
-class InstallForm(Form):
-    """Install packages into a TemplateVM in AI space, from its row. The names
-    are typed, separated by spaces, and the command line follows them as they
-    change; OK stays off, with the command's own reason, while the list or the
-    template's row is one the command refuses. The command may run for many
-    minutes, and the window waits for it (`Window.write` gives a change no time
-    limit)."""
-
-    def __init__(self, parent, row):
-        super().__init__(parent, f"Install packages into {row.get('name')}", "Install",
-                         gm.INSTALL_INTRO)
-        self.row_data = dict(row)
-        self.packages = self.entry("Packages", "exact names, separated by spaces: curl jq")
-        self.power = _label(esc(gm.prepare_power(row)), wrap=True)
-        self.row("Power", self.power)
-        self.done_building()
-
-    def build(self):
-        # The template's reason first: no name typed can lift it.
-        why = gm.install_refusal(self.row_data)
-        if why:
-            raise gm.FormError(why)
-        return gm.install_packages(self.row_data.get("name"), self.packages.get_text())
+        return gm.role(action, name)
 
 
 class SettingsForm(Form):
@@ -1283,63 +1001,26 @@ class SettingsForm(Form):
         egress = self.birth_egress.get_active_id()
         keep = self.keep_days.get_text().strip()
         keep = None if keep == self.keep_read else keep
-        if pool is not None:
-            why = gm.pool_cap_refusal(pool, v.get("ai_space_bytes"))
-            if why:
-                raise gm.FormError(why)
         return gm.settings_set(pool, private, None if egress in (None, "unchanged") else egress,
                                keep)
 
 
-class AuditModeForm(Form):
-    """Where a project's audit lines go. Leaving disk says in red that the
-    old lines stay on dom0's disk, and that deleting a file is not erasing it."""
+class SetupForm(Form):
+    """The one-time setup: both caps, as `qmcp setup` needs them. Off, with
+    the reason, once qmcp-mgmt is set up."""
 
-    def __init__(self, parent, key, record):
-        super().__init__(parent, f"Audit log of {key}", "Apply", gm.AUDIT_FORM_INTRO)
-        self.key = key
-        self.old = record.get("audit") if record.get("audit") in gm.AUDIT_MODES else None
-        self.mode = self.combo("Its lines go to",
-                               [(m, esc(gm.PROJECT_AUDIT_TEXT[m])) for m in gm.AUDIT_MODES],
-                               active=self.old)
+    def __init__(self, parent, settings):
+        super().__init__(parent, gm.setup_title(), "Set up", gm.SETUP_INTRO)
+        self.settings = dict(settings or {})
+        self.pool_cap = self.entry("Pool cap (all of AI space)", "e.g. 200G", "")
+        self.private_cap = self.entry("Private-volume cap (one qube)", "e.g. 20G", "")
         self.done_building()
 
     def build(self):
-        mode = self.mode.get_active_id()
-        _set(self.warning, esc(gm.audit_form_warning(self.old, mode) or ""))
-        if self.old is None:
-            raise gm.FormError("the project's audit mode was not read: Refresh")
-        if mode == self.old:
-            raise gm.FormError(f"its lines go to {mode} already")
-        return gm.project_audit(self.key, mode)
-
-
-class ExportForm(Form):
-    def __init__(self, parent):
-        super().__init__(parent, "Export the operator files", "Export", gm.EXPORT_INTRO)
-        self.file = self.entry("File", "empty: qmcp-export-<UTC time>.json in your dom0 home")
-        self.done_building()
-
-    def build(self):
-        return gm.export_config(self.file.get_text().strip() or None)
-
-
-class ImportForm(Form):
-    """An export's operator files, onto a fresh install. What it is for and
-    what comes after it are in red before OK; a project or a gateway on show
-    turns OK off, as the command refuses then."""
-
-    def __init__(self, parent, records, gw_rows):
-        super().__init__(parent, "Import the operator files", "Import", gm.IMPORT_INTRO)
-        _set(self.warning, esc(gm.IMPORT_RED))
-        self._refusal = gm.import_refusal(records, gw_rows)
-        self.file = self.entry("Export file", "the full path of the file Export wrote")
-        self.done_building()
-
-    def build(self):
-        if self._refusal:
-            raise gm.FormError(self._refusal)
-        return gm.import_config(self.file.get_text())
+        why = gm.setup_refusal(self.settings)
+        if why:
+            raise gm.FormError(why)
+        return gm.setup(self.pool_cap.get_text(), self.private_cap.get_text())
 
 
 class ProposalForm(Form):
@@ -1370,166 +1051,6 @@ class ProposalForm(Form):
             return gm.accept_proposal(self.doc.get("id"), self.doc.get("sha256"),
                                       gm.tick_of(self.doc) if self.ticked else None)
         return gm.reject_proposal(self.doc.get("id"))
-
-
-class EnrollForm(Form):
-    """Enroll a qube that provides network as a gateway AI space may use."""
-
-    def __init__(self, parent, fleet_rows, gw_rows, hub, mode="normal"):
-        super().__init__(parent, "Enroll a gateway", "Enroll",
-                         "AI space may use an enrolled gateway as a network: a project lists "
-                         "it, a lead is born on it, the hub's creates use it. Enroll a plain "
-                         "router of your own, outside AI space or guarded, in front of the qube "
-                         "it uses (sys-firewall, sys-whonix, a VPN qube). The command also checks "
-                         "what this form cannot see: that it is not a Whonix gateway itself, "
-                         "that Qubes' qubes-firewall feature is on for it (its own value, else "
-                         "its template's), and that no template the hub manages builds it. "
-                         "Marking it anonymising records the network it is on now as its "
-                         "upstream: an anonymous project on it stays sound only while it stays "
-                         "there, and after moving it you mark it again. Tick its updates only "
-                         "when that upstream is the anonymiser itself (sys-whonix, a VPN qube), "
-                         "never sys-firewall: an anonymous project's templates may then send "
-                         "their updates there. The qube itself does not change.")
-        self._rows = {r["name"]: r for r in fleet_rows
-                      if isinstance(r, dict) and isinstance(r.get("name"), str)}
-        self._hub, self._mode = hub, mode
-        self.qube = self.combo("Qube", [(n, esc(gm.enroll_text(self._rows[n], hub)))
-                                        for n in gm.enroll_choices(fleet_rows, gw_rows, hub)],
-                               preselect=False)
-        self.anonymising = _check(esc("it reaches the network anonymously (Tor); records the "
-                                      "network it is on now"))
-        self.anonymising.connect("toggled", self.update)
-        self.row("Anonymising", self.anonymising)
-        self.upstream = _label(esc(""), wrap=True)
-        self.row("Its upstream", self.upstream)
-        self.updates = _check(esc("templates' updates may go to its upstream: that qube carries "
-                                  "them anonymously"))
-        self.updates.connect("toggled", self.update)
-        self.row("Updates", self.updates)
-        self.label_entry = self.entry("Label", "optional, up to 40 characters, e.g. a jurisdiction")
-        self.done_building()
-
-    def build(self):
-        name = self.qube.get_active_id()
-        row = self._rows.get(name) if name else None
-        net = row.get("netvm") if row else None
-        anonymising = self.anonymising.get_active()
-        self.updates.set_sensitive(anonymising)
-        if not anonymising and self.updates.get_active():
-            self.updates.set_active(False)
-        _set(self.upstream, esc("" if row is None else
-                                f"{name} is on {net or 'no network'} now"
-                                + ("; ticked, that is recorded as its upstream"
-                                   if anonymising else "")))
-        why = gm.enroll_refusal(row, self._hub) if name else None
-        if why:
-            raise gm.FormError(why)
-        if not anonymising and self._mode != "normal":
-            raise gm.FormError(gm.mode_clearnet_refusal(self._mode))
-        if anonymising and row is not None:
-            why = gm.anonymising_refusal(name, net)
-            if why:
-                raise gm.FormError(why)
-        return gm.enroll_gateway(name, anonymising, self.label_entry.get_text(),
-                                 self.updates.get_active())
-
-
-class GatewayForm(Form):
-    """Change an enrolled gateway's flag or label: only what changed is sent.
-    Marking it anonymising records the network it is on now; for one marked
-    already, the tick records it again, after it was moved on purpose."""
-
-    def __init__(self, parent, row, fleet_rows=(), project_rows=(), mode="normal"):
-        super().__init__(parent, f"Change gateway {row.get('name')}", "Apply",
-                         "Only what you change is sent. Marking it anonymising records the network "
-                         "it is on now as its upstream: the anonymity gate stops every anonymous "
-                         "project on it once it is anywhere else, so after moving it on purpose, "
-                         "mark it again. After a move the tick stays only if Updates stays "
-                         "ticked here: untick it unless the new upstream is the anonymiser "
-                         "itself. Taking the mark off one an anonymous project uses is "
-                         "refused, and so is taking the updates tick off where the gate would "
-                         "then stop a project. The qube itself does not change.")
-        self.row_data = row
-        self._mode = mode
-        self._fleet, self._projects = list(fleet_rows or ()), list(project_rows or ())
-        self.anonymising = self.combo("Anonymising", [
-            ("yes", esc("yes: it reaches the network anonymously (Tor)")), ("no", esc("no"))],
-            active="yes" if row.get("anonymising") is True else "no")
-        self.remark = _check(esc(f"record its network again: it is on "
-                                 f"{row.get('upstream') or 'no network'} now, and "
-                                 f"{row.get('recorded_upstream') or 'none'} is recorded"))
-        self.remark.connect("toggled", self.update)
-        self.row("Its upstream", self.remark)
-        self.remark.set_sensitive(row.get("anonymising") is True)
-        self.updates = _check(esc(f"templates' updates may go to "
-                                  f"{row.get('recorded_upstream') or 'its recorded upstream'}: "
-                                  f"that qube carries them anonymously"))
-        self.updates.set_active(row.get("updates") is True)
-        self.updates.connect("toggled", self.update)
-        self.row("Updates", self.updates)
-        # A label the field would show escaped is not put in it: an edit
-        # would send the escapes as typed. It is shown beside, and changes
-        # only by typing a new one or ticking it clear.
-        label = row.get("label") or ""
-        self.clear_label = None
-        if gm.esc(label) == label:
-            self.label_entry = self.entry("Label", "up to 40 characters; empty: no label", label)
-        else:
-            self.row("Label now", _label(esc(label), wrap=True, selectable=True))
-            self.label_entry = self.entry("New label", "up to 40 characters; empty: keep the "
-                                                       "label shown above")
-            self.clear_label = _check(esc("clear the label"))
-            self.clear_label.connect("toggled", self.update)
-            self.row("Clear it", self.clear_label)
-        self.done_building()
-
-    def label_value(self):
-        """The label to send: None leaves it, "" clears it."""
-        typed = self.label_entry.get_text()
-        if self.clear_label is None:
-            return None if typed == (self.row_data.get("label") or "") else typed
-        if self.clear_label.get_active():
-            if typed:
-                raise gm.FormError("type a new label, or tick to clear it, not both")
-            return ""
-        return typed or None
-
-    def build(self):
-        row = self.row_data
-        name = row.get("name")
-        was = row.get("anonymising") is True
-        anonymising = self.anonymising.get_active_id() == "yes"
-        # Only an anonymising gateway that stays so is marked again.
-        self.remark.set_sensitive(was and anonymising)
-        if not (was and anonymising) and self.remark.get_active():
-            self.remark.set_active(False)
-        mark = anonymising and (not was or self.remark.get_active())
-        label = self.label_value()
-        self.updates.set_sensitive(anonymising)
-        if not anonymising and self.updates.get_active():
-            self.updates.set_active(False)
-        ticked = self.updates.get_active()
-        if gm.held_row(name, self._fleet):
-            # The command refuses a held gateway any change, as it does there.
-            raise gm.FormError(f"'{name}' is held for your review: accept or reject it first "
-                               f"(qmcp restored)")
-        if mark:
-            why = gm.anonymising_refusal(name, row.get("upstream"))
-            if why:
-                raise gm.FormError(why)
-        if was and not anonymising:
-            if self._mode != "normal":
-                raise gm.FormError(gm.mode_clearnet_refusal(self._mode))
-            why = gm.unmark_refusal(name, self._projects, self._fleet)
-            if why:
-                raise gm.FormError(why)
-        # Re-marking keeps the tick only on the same network: say it again.
-        moved = mark and was and row.get("upstream") != row.get("recorded_upstream")
-        updates = None if (ticked == (row.get("updates") is True) and not (moved and ticked)) \
-            else ticked
-        return gm.change_gateway(
-            name, True if mark else (None if anonymising == was else anonymising), label,
-            None if not anonymising and not was else updates)
 
 
 class FirewallForm(Form):
@@ -1618,15 +1139,11 @@ class ModelQubeForm(FirewallForm):
     the command's warning, in red too. Both are worked out from the fleet the
     form opened on, and OK refuses once they read differently."""
 
-    def __init__(self, parent, doc, read_at=None, fleet_rows=(), hub=None, record=None,
-                 project_rows=()):
-        """`record`: the project's record, which says whether it is anonymous
-        or hidden (the firewall read does not)."""
+    def __init__(self, parent, doc, read_at=None, fleet_rows=(), hub=None):
         super().__init__(parent, f"The lead's model qube, {doc.get('project')}", "Set model qube",
                          gm.model_qube_intro(doc), doc)
         self.set_default_size(620, -1)              # no rules side by side: nothing is written
         self._fleet, self._hub = list(fleet_rows or ()), hub
-        self._record, self._projects = record or {}, list(project_rows or ())
         options = gm.model_qube_options(self._fleet, hub, doc.get("slot"), doc.get("model_qube"))
         self.model_qube = self.combo("Model qube", [(i, esc(t)) for i, t in options],
                                      preselect=False)
@@ -1635,13 +1152,10 @@ class ModelQubeForm(FirewallForm):
         self.done_building()
 
     def red_text(self, fleet_rows) -> str:
-        """The lead that loses its network, a qube shared with another project,
-        and for a hidden project the command's warning about what it runs on."""
+        """The lead that loses its network, and a qube shared with another
+        project."""
         choice = self.model_qube.get_active_id()
-        text = gm.model_qube_red(choice, self.doc.get("lead"), self.doc.get("slot"), fleet_rows)
-        if self._record.get("hidden") and choice != "none":
-            text = "\n".join(t for t in (text, gm.hidden_warning()) if t)
-        return text
+        return gm.model_qube_red(choice, self.doc.get("lead"), self.doc.get("slot"), fleet_rows)
 
     def red_changed(self, fleet_rows):
         if self.red_text(fleet_rows) != self.red_text(self._fleet):
@@ -1656,11 +1170,8 @@ class ModelQubeForm(FirewallForm):
                                                self.doc.get("model_qube"))))
         if not len(self.model_qube.get_model()):
             raise gm.FormError(gm.no_model_qube(self._hub))
-        why = gm.model_qube_refusal(self.doc, choice, self._fleet)
-        if why:
-            raise gm.FormError(why)
-        gm.anonymous_model_qube(choice, self.doc.get("slot"), self._record.get("anonymous"),
-                                self._fleet, self._projects)
+        if not choice:
+            raise gm.FormError("choose the model qube, or none")
         return gm.set_lead_model_qube(self.key, choice)
 
 
@@ -1668,39 +1179,32 @@ class ModelQubeForm(FirewallForm):
 
 class Window(Gtk.Window):
     """The tree of AI space and projects with each lead's firewall, the hub's
-    proposals, the gateway registry, the anonymity gate's verdicts, the check
-    light, the audit log and the settings; every command that changes
-    something, but `migrate`, `restored accept --all` (Accept all names the
-    qubes it shows) and what the timers and the boot unit run, is a button and
-    a form."""
+    proposals, the enrolled gateways, the check light, the audit log and the
+    settings; every command that changes something, but `restored accept
+    --all` (Accept all names the qubes it shows) and what the timers run, is a
+    button and a form."""
 
     ACTIONS = (
         ("new_project", "New project..."), ("edit_project", "Edit project..."),
         ("change_lead", "Change lead..."), ("remove_lead", "Remove lead..."),
         ("add_dump", "Dump sink..."), ("delete_project", "Delete project..."),
         ("finish_delete", "Finish delete..."), ("move", "Move..."), ("manage", "Manage..."),
-        ("guard", "Guard..."), ("open", "Open..."), ("seal", "Seal..."),
+        ("guard", "Guard..."),
         ("revoke", "Revoke..."), ("add_to_ai_space", "Add a qube to AI space..."),
         ("set_model", "Set lead model..."), ("set_rules", "Set lead rules..."),
         ("accept_rules", "Accept current rules..."), ("set_model_qube", "Set model qube..."),
-        ("unblock", "Unblock..."), ("prepare", "Prepare..."), ("audit_mode", "Audit log..."),
-        ("packages", "Install packages..."),
         ("accept_restored", "Accept restored..."), ("reject_restored", "Reject restored..."),
     )
-    #: The Check tab's: write the in-qube services into any template, and
-    #: accept every qube held for review (the step after an import).
-    CHECK_ACTIONS = (("prepare_template", "Prepare a template..."),
-                     ("accept_all_restored", "Accept all held..."))
+    #: The Check tab's: accept every qube held for review (the step after a
+    #: restore).
+    CHECK_ACTIONS = (("accept_all_restored", "Accept all held..."),)
     #: The Settings tab's.
-    SETTINGS_ACTIONS = (("edit_settings", "Edit settings..."), ("export", "Export..."),
-                        ("import", "Import..."))
+    SETTINGS_ACTIONS = (("edit_settings", "Edit settings..."), ("set_up", "Set up..."))
     #: The forms that change a lead's firewall or model: action -> (form, title).
     FIREWALL_FORMS = {"set_model": (ModelForm, "Set lead model"),
                       "set_rules": (RulesForm, "Set lead rules"),
                       "accept_rules": (AcceptRulesForm, "Accept current rules"),
                       "set_model_qube": (ModelQubeForm, "Set model qube")}
-    GATEWAY_ACTIONS = (("enroll_gateway", "Enroll..."), ("change_gateway", "Change..."),
-                       ("remove_gateway", "Remove..."))
 
     def __init__(self, runner=None, report=None, show_forms=True):
         super().__init__(title="qubes-mcp")
@@ -1758,12 +1262,6 @@ class Window(Gtk.Window):
         self.gateways: list = []
         self.gateways_read = False
         self.gateway_selected = None
-        #: The anonymity gate's verdicts (`gate --json`), as the last complete
-        #: refresh read them, and the slot selected on the Anonymity tab.
-        self.gate_verdicts: list = []
-        self.gate_read = False
-        self.gate_selected = None
-        self._gate_filling = False
         #: The rows of `restored list --json`, as the last complete refresh
         #: read them: what came back from a backup or a copy, held or not yet.
         self.restored_rows: list = []
@@ -1820,8 +1318,6 @@ class Window(Gtk.Window):
         self.proposals_tab = _label(esc(gm.proposals_tab(None)))
         self.notebook.append_page(self._proposals_page(), self.proposals_tab)
         self.notebook.append_page(self._gateways_page(), _label(esc("Gateways")))
-        self.gate_tab = _label(esc(gm.gate_tab([], False)))
-        self.notebook.append_page(self._gate_page(), self.gate_tab)
         self.notebook.append_page(self._check_page(), _label(esc("Check")))
         self.notebook.append_page(self._audit_page(), _label(esc("Audit")))
         self.notebook.append_page(self._settings_page(), _label(esc("Settings")))
@@ -1899,9 +1395,10 @@ class Window(Gtk.Window):
         return paned
 
     def _gateways_page(self):
-        """The gateway registry: a list, the selection's every field, and its
-        actions. A separate tab, not a group in the tree: an entry is a record
-        of the registry, its qube usually outside AI space, and possibly gone."""
+        """The enrolled gateways: a list and the selection's every field. A
+        separate tab, not a group in the tree: a gateway's qube is usually
+        outside AI space. Enrolling is a tag set in dom0, so there is no
+        button here."""
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         self.gateway_store = Gtk.ListStore(*([str] * (1 + len(gm.GATEWAY_COLUMNS))))
         view = Gtk.TreeView(model=self.gateway_store)
@@ -1917,7 +1414,7 @@ class Window(Gtk.Window):
         for side in ("start", "end", "top", "bottom"):
             getattr(right, f"set_margin_{side}")(8)
         self.gateway_note = _label(esc(gm.gateways_note(None)), wrap=True)
-        _named(self.gateway_note, esc("gateway registry status"))
+        _named(self.gateway_note, esc("enrolled gateways status"))
         right.pack_start(self.gateway_note, False, False, 0)
         self.gateway_details = Gtk.Grid(column_spacing=12, row_spacing=4)
         right.pack_start(_scrolled(self.gateway_details, 260), True, True, 0)
@@ -1926,60 +1423,15 @@ class Window(Gtk.Window):
         self.gateway_warning.get_style_context().add_class("qmcp-note")
         _named(self.gateway_warning, esc("gateway notes"))
         right.pack_start(self.gateway_warning, False, False, 0)
-        bar = Gtk.Box(spacing=6, homogeneous=True)
-        self.gateway_buttons = {}
-        for ident, text in self.GATEWAY_ACTIONS:
-            button = _button(esc(text), lambda _b, ident=ident: self.act(ident))
-            self.gateway_buttons[ident] = button
-            bar.pack_start(button, True, True, 0)
-        right.pack_start(bar, False, False, 0)
-        right.set_size_request(420, -1)
-        paned.pack2(right, False, False)
-        paned.set_position(780)
-        return paned
-
-    def _gate_page(self):
-        """The anonymity gate: a row per anonymous project, with what the last
-        refresh's gate run found and did, and Unblock for one it stopped."""
-        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        self.gate_store = Gtk.ListStore(*([str] * (1 + len(gm.GATE_COLUMNS))))
-        view = Gtk.TreeView(model=self.gate_store)
-        for i, (key, heading) in enumerate(gm.GATE_COLUMNS):
-            _column(view, esc(heading), i + 1, expand=(key == "fails"),
-                    wrap=(300 if key == "fails" else 0))
-        _named(view, esc("anonymous projects"))
-        view.get_selection().connect("changed", self._on_gate_select)
-        self.gate_list = view
-        paned.pack1(_scrolled(view), True, False)
-
-        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        for side in ("start", "end", "top", "bottom"):
-            getattr(right, f"set_margin_{side}")(8)
-        self.gate_note = _label(esc(gm.gate_note([], False)), wrap=True)
-        _named(self.gate_note, esc("anonymity gate status"))
-        right.pack_start(self.gate_note, False, False, 0)
-        self.gate_details = Gtk.Grid(column_spacing=12, row_spacing=4)
-        right.pack_start(_scrolled(self.gate_details, 260), True, True, 0)
-        # What the gate found wrong with the selected project, in red.
-        self.gate_warning = _label(esc(""), wrap=True, selectable=True)
-        self.gate_warning.get_style_context().add_class("qmcp-FAILED")
-        _named(self.gate_warning, esc("gate verdict"))
-        right.pack_start(_bounded(self.gate_warning, _screen_room(None, 0) // 5), False, False, 0)
-        bar = Gtk.Box(spacing=6, homogeneous=True)
-        self.gate_buttons = {"gate_unblock": _button(esc("Unblock..."),
-                                                     lambda _b: self.act("gate_unblock"))}
-        bar.pack_start(self.gate_buttons["gate_unblock"], True, True, 0)
-        right.pack_start(bar, False, False, 0)
         right.set_size_request(420, -1)
         paned.pack2(right, False, False)
         paned.set_position(780)
         return paned
 
     def _check_page(self):
-        """The check's findings, failures first, and two changes they ask for:
-        writing the in-qube services into a template (the "in-qube services"
-        item names them, and those outside AI space have no row in the tree),
-        and accepting every qube held for review ("restored qubes")."""
+        """The check's findings, failures first, and the change they ask for
+        after a restore: accepting every qube held for review ("restored
+        qubes")."""
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         for side in ("start", "end", "top", "bottom"):
             getattr(box, f"set_margin_{side}")(6)
@@ -2004,18 +1456,16 @@ class Window(Gtk.Window):
         for side in ("start", "end", "top", "bottom"):
             getattr(box, f"set_margin_{side}")(6)
         bar = Gtk.Box(spacing=8)
-        bar.pack_start(_button(esc("Verify the chain"), lambda *_: self.verify()), False, False, 0)
         self.rotate_button = _button(esc("Rotate..."), lambda *_: self.act("rotate"))
         bar.pack_start(self.rotate_button, False, False, 0)
-        self.verify_label = _label(esc(f"The install's chain: calls from the hub and the leads "
-                                       f"to dom0's state-changing services, every command of "
-                                       f"yours that changes something (caller operator) and "
-                                       f"what dom0's passes did, newest first: the last "
-                                       f"{gm.AUDIT_TAIL} lines of every caller, or of the one "
-                                       f"chosen below. "
-                                       + gm.AUDIT_ELSEWHERE), wrap=True)
-        _named(self.verify_label, esc("verify result"))
-        bar.pack_start(self.verify_label, True, True, 0)
+        self.audit_label = _label(esc(f"The install's audit log: calls from the hub and the leads "
+                                      f"to qmcp's state-changing services, every command of "
+                                      f"yours that changes something (caller operator) and "
+                                      f"what qmcp's own passes did, newest first: the last "
+                                      f"{gm.AUDIT_TAIL} lines of every caller, or of the one "
+                                      f"chosen below."), wrap=True)
+        _named(self.audit_label, esc("what the audit log holds"))
+        bar.pack_start(self.audit_label, True, True, 0)
         box.pack_start(bar, False, False, 0)
         # Whose lines: every caller's last lines, or one caller's, so a busy
         # hub never pushes the operator's or the gate's lines off the tab.
@@ -2169,8 +1619,8 @@ class Window(Gtk.Window):
                             timeout=READ_TIMEOUT_S, kill=name not in gm.ACTING_READS)
 
     def _read_done(self, name, result):
-        """One read answered. Once the first ones have (the gate, which acts),
-        the others start, so they read the fleet as it left it."""
+        """One read answered. Once the first ones have (the restore check,
+        which acts), the others start, so they read the fleet as it left it."""
         self.reads[name] = result
         self.pending -= 1
         if name in gm.FIRST_READS:
@@ -2188,11 +1638,11 @@ class Window(Gtk.Window):
             self.refresh()
 
     def _absorb(self):
-        """Take the qubes, records, proposals, gateways, the gate's verdicts,
-        audit lines and settings of a refresh together, or not at all. Once a refresh has read
+        """Take the qubes, records, proposals, gateways, audit lines, settings
+        and restored rows of a refresh together, or not at all. Once a refresh has read
         everything, a later one with a failed read keeps those from the last
         complete one (never fresh qubes judged against old records, nor fresh
-        records against an old registry) and turns changes off.
+        records against old gateways) and turns changes off.
         The light and the Check tab always show this refresh's check, which
         judges the fleet by itself, or UNKNOWN if it did not answer. Before the
         first complete refresh, what was read is shown, and nothing that needs
@@ -2221,7 +1671,9 @@ class Window(Gtk.Window):
         audit_status = parsed("audit_status", gm.parse_json, dict)
         proposal_rows = parsed("proposals", gm.parse_json, list)
         gateways = parsed("gateways", gm.parse_json, list)
-        gate = parsed("gate", gm.parse_gate, list)
+        # The restore check's own answer is not shown: what it held is in the
+        # reads after it. A failed run still makes the refresh incomplete.
+        parsed("gate", gm.parse_gate, dict)
         restored = parsed("restored", gm.parse_restored, list)
         self.check_doc = check            # a light from a failed read would be a guess
         self.complete = not self.errors
@@ -2254,9 +1706,6 @@ class Window(Gtk.Window):
         if gateways is not None:
             self.gateways = gateways
             self.gateways_read = True
-        if gate is not None:
-            self.gate_verdicts = gate
-            self.gate_read = True
         if restored is not None:
             self.restored_rows = restored
             self.restored_read = True
@@ -2276,7 +1725,7 @@ class Window(Gtk.Window):
             tree = gm.build_tree(self.fleet if self.fleet_read else None,
                                  self.project_rows if self.records_read else None,
                                  self.settings if self.settings_read else None,
-                                 self.gate_view(), self.restored_view())
+                                 self.restored_view())
 
             def add(parent, nodes):
                 for node in nodes:
@@ -2298,10 +1747,7 @@ class Window(Gtk.Window):
         ctx = self.light.get_style_context()
         for name in LIGHTS:
             ctx.remove_class(f"qmcp-{name}")
-        # A GREEN check with a guarded qube open is amber, not green: the
-        # colour INCOMPLETE already uses, which is this window's amber.
-        open_now = result == "GREEN" and bool(gm.open_window_note(self.check_doc))
-        ctx.add_class("qmcp-INCOMPLETE" if open_now else f"qmcp-{result}")
+        ctx.add_class(f"qmcp-{result}")
         _set(self.light, esc(gm.light_text(self.check_doc)))
         if self.check_doc is not None:
             _set(self.checked, esc("checked " + time.strftime("%H:%M:%S")))
@@ -2350,7 +1796,6 @@ class Window(Gtk.Window):
         self.settings_grid.show_all()
         self._render_proposals()
         self._render_gateways()
-        self._render_gate()
 
         if self.errors:
             shown = (f"Showing the qubes and records read at {self.view_time}. "
@@ -2392,8 +1837,7 @@ class Window(Gtk.Window):
         node = self.node()
         if node is None:
             return
-        rows = gm.details(node, self.project_rows, self.fleet, self.gate_view(),
-                          self.settings.get("hub"), self.restored_view())
+        rows = gm.details(node, self.project_rows, self.fleet, self.restored_view())
         rows += gm.firewall_section(self.fw_pane, gm.firewall_key(node, self.records), self.fleet)
         for i, (heading, text) in enumerate(rows):
             self.details.attach(_label(esc(heading)), 0, i, 1, 1)
@@ -2418,7 +1862,7 @@ class Window(Gtk.Window):
             self._sync()
 
     def gateway_row(self):
-        """The selected gateway's row, from the registry on show."""
+        """The selected gateway's row, from the enrolled gateways on show."""
         return next((r for r in gm.gateway_list(self.gateways)
                      if r["name"] == self.gateway_selected), None)
 
@@ -2459,10 +1903,6 @@ class Window(Gtk.Window):
         _set(self.gateway_warning, esc("; ".join(gm.gateway_notes(row)) if row else ""))
         self._sync()
 
-    def gate_view(self):
-        """The anonymity gate's verdicts on show; None when it was never read."""
-        return self.gate_verdicts if self.gate_read else None
-
     def restored_view(self):
         """The rows of `restored list` on show; None when it was never read."""
         return self.restored_rows if self.restored_read else None
@@ -2471,68 +1911,6 @@ class Window(Gtk.Window):
         """The `list` row of `name` on show, or None."""
         return next((r for r in self.fleet if isinstance(r, dict) and r.get("name") == name),
                     None) if name else None
-
-    def gate_rows(self) -> list:
-        return gm.gate_rows(self.gate_view(), self.project_rows if self.records_read else None)
-
-    def gate_row(self):
-        """The row selected on the Anonymity tab."""
-        return next((r for r in self.gate_rows() if r["slot"] == self.gate_selected), None)
-
-    def _render_gate(self):
-        rows = self.gate_rows()
-        slot = self.gate_selected
-        self._gate_filling = True
-        try:
-            self.gate_store.clear()
-            for row in rows:
-                it = _list_append(self.gate_store, row["slot"], gm.gate_cells(row))
-                if row["slot"] == slot:
-                    self.gate_list.get_selection().select_iter(it)
-        finally:
-            self._gate_filling = False
-        if not any(r["slot"] == slot for r in rows):
-            self.gate_selected = None
-        _set(self.gate_tab, esc(gm.gate_tab(rows, self.gate_read)))
-        _set(self.gate_note, esc(gm.gate_note(rows, self.gate_read, self.records_read,
-                                              self.errors.get("gate"), self.view_time)))
-        self._render_gate_row()
-
-    def _on_gate_select(self, selection):
-        if self._gate_filling:
-            return
-        model, it = selection.get_selected()
-        self.gate_selected = model[it][0] if it is not None else None
-        self._render_gate_row()
-
-    def _render_gate_row(self):
-        _clear(self.gate_details)
-        row = self.gate_row()
-        for i, (heading, text) in enumerate(gm.gate_details(row)):
-            self.gate_details.attach(_label(esc(heading)), 0, i, 1, 1)
-            value = _label(text, selectable=True, wrap=True)
-            _named(value, esc(heading))
-            self.gate_details.attach(value, 1, i, 1, 1)
-        self.gate_details.show_all()
-        bad = row is not None and row.get("status") in ("red", "unreadable")
-        _set(self.gate_warning, esc(gm.gate_status_text(row) if bad else ""))
-        self._sync()
-
-    def _gate_actions(self) -> set:
-        """What the Anonymity tab allows now: Unblock for the selected project
-        while the gate has it stopped, and changes are on."""
-        if not self.changes_on():
-            return set()
-        rec = self._gate_record(self.gate_selected)
-        return {"gate_unblock"} if (isinstance(rec, dict) and rec.get("anonymous")
-                                    and rec.get("blocked") is True) else set()
-
-    def _gate_record(self, slot):
-        """The record Unblock works on for a row of the Anonymity tab: the
-        project's, or for the hub's verdict (anonymous mode) p00's stand-in."""
-        if not slot:
-            return None
-        return gm.hub_record(gm.verdict_for(slot, self.gate_view())) or self.records.get(slot)
 
     def _on_audit_select(self, selection):
         model, it = selection.get_selected()
@@ -2610,7 +1988,7 @@ class Window(Gtk.Window):
     def _sync(self):
         writable = self.changes_on()
         available = (gm.actions(self.node(), self.records, self.fw_pane, self.fleet,
-                                self.settings.get("hub"), self.settings.get("mode"))
+                                self.settings.get("hub"))
                      if not self.busy else set())
         if not writable:
             # A failed or running refresh turns off what grants or moves
@@ -2622,32 +2000,21 @@ class Window(Gtk.Window):
         decide = self._deciding()
         for ident, button in self.proposal_buttons.items():
             button.set_sensitive(ident in decide)
-        registry = self._registry_actions()
-        for ident, button in self.gateway_buttons.items():
-            button.set_sensitive(ident in registry)
-        gate = self._gate_actions()
-        for ident, button in self.gate_buttons.items():
-            button.set_sensitive(ident in gate)
         check = self._check_actions()
         for ident, button in self.check_buttons.items():
             button.set_sensitive(ident in check)
-        for button in self.settings_buttons.values():
-            button.set_sensitive(writable)
+        for ident, button in self.settings_buttons.items():
+            # Set up only while the settings read and name no hub: once set
+            # up, the command refuses it, and the caps change in Edit settings.
+            button.set_sensitive(writable and (ident != "set_up" or (
+                self.settings_read and isinstance(self.settings, dict) and gm.setup_refusal(self.settings) is None)))
 
     def _check_actions(self) -> set:
-        """What the Check tab allows now, while changes are on: Prepare a
-        template, and Accept all held while any qube is held, as last read."""
+        """What the Check tab allows now, while changes are on: Accept all held
+        while any qube is held, as last read."""
         if not self.changes_on():
             return set()
-        return {"prepare_template"} | (
-            {"accept_all_restored"} if gm.held_rows(self.restored_view()) else set())
-
-    def _registry_actions(self) -> set:
-        """What the Gateways tab allows now: Enroll, and Change and Remove for
-        the selected gateway, while changes are on."""
-        if not self.changes_on():
-            return set()
-        return gm.gateway_actions(self.gateway_row())
+        return {"accept_all_restored"} if gm.held_rows(self.restored_view()) else set()
 
     def _deciding(self) -> set:
         """What the Proposals tab allows now, buttons and forms alike: what the
@@ -2738,45 +2105,34 @@ class Window(Gtk.Window):
         node = self.node()
         key = gm.project_key(node) if node is not None else None
         hub = self.settings.get("hub")
-        prefix = self.settings.get("name_prefix") or "ai-"
+        prefix = self.settings.get("name_prefix") or names.DEFAULT_NAME_PREFIX
         if ident == "new_project":
-            form = ProjectForm(self, self.fleet, self.gateways, hub, prefix, self.project_rows,
-                               self.settings.get("mode"))
+            form = ProjectForm(self, self.fleet, self.gateways, hub, prefix, self.project_rows)
             return self._open(form, "Create project", check=lambda: form.red_changed(self.fleet))
         if ident == "add_to_ai_space":
             sinks = [r.get("dump") for r in self.records.values() if r.get("dump")]
-            return self._open(AddForm(self, self.fleet, hub, sinks, self.gateways),
-                              "Add to AI space")
+            return self._open(AddForm(self, self.fleet, hub, sinks), "Add to AI space")
         if ident == "rotate":
             status = self.audit_status if self.audit_status_read else None
             return self._open(ConfirmForm(
                 self, "Rotate the audit log", "Rotate", gm.rotate_intro(status),
-                gm.audit_rotate(), refusal=gm.rotate_refusal(status)), "Rotate the audit log")
+                gm.audit_rotate()), "Rotate the audit log")
         if ident in ProposalForm.KINDS:
             return self.decide(ident)
-        if ident in dict(self.GATEWAY_ACTIONS):
-            return self.registry(ident)
         if ident in self.FIREWALL_FORMS:
             return self.lead_firewall(ident)
-        if ident in ("unblock", "gate_unblock"):
-            return self.unblock(ident)
         if ident in dict(self.CHECK_ACTIONS):
             return self.check_action(ident)
+        if ident == "set_up":
+            return self._open(SetupForm(self, self.settings), gm.setup_title())
         if ident == "edit_settings":
             return self._open(SettingsForm(self, self.settings, self.gateways, self.fleet),
                               "Edit settings")
-        if ident == "export":
-            return self._open(ExportForm(self), "Export")
-        if ident == "import":
-            # Asked again at OK, against the records and the registry as the
-            # latest refresh read them.
-            return self._open(ImportForm(self, self.records, self.gateways), "Import",
-                              check=lambda: gm.import_refusal(self.records, self.gateways))
         if node is None:
             return None
         if ident == "edit_project":
-            return self._open(EditForm(self, self.fleet, self.gateways, node.data,
-                                              self.project_rows), "Edit project")
+            return self._open(EditForm(self, self.fleet, self.gateways, node.data),
+                              "Edit project")
         if ident == "change_lead":
             form = LeadForm(self, self.fleet, self.gateways, hub, node.data, prefix,
                             self.project_rows)
@@ -2791,57 +2147,27 @@ class Window(Gtk.Window):
         if ident == "add_dump":
             slot = gm.slot_of(node) or "p00"
             label = node.data.get("label")
-            return self._open(DumpForm(self, key or slot, f"{label}-dump" if label else "hub-dump",
-                                       prefix, self.fleet), "Dump sink")
+            return self._open(DumpForm(self, key or slot, names.sink_name(label)), "Dump sink")
         if ident in ("delete_project", "finish_delete"):
             return self.delete(key)
-        if ident == "audit_mode":
-            return self._open(AuditModeForm(self, key, node.data), "Audit log")
         if node.kind != "qube":
             return None
         name = node.data.get("name")
         if ident == "move":
             return self._open(MoveForm(self, node.data, self.records), "Move")
         if ident == "revoke":
-            form = RevokeForm(self, name, gm.revoke_note(node.data),
-                              gm.remove_refusal(node.data, self.records, self.fleet))
+            form = RevokeForm(self, name, gm.revoke_note(node.data))
             # A revoke only takes authority away and runs on any view; one that
             # removes the qube cannot be undone, so it waits for a fresh one.
             return self._open(form, "Revoke", lowers=lambda: not form.remove.get_active())
         if ident in ("manage", "guard"):
             return self._open(ConfirmForm(self, f"{ident.capitalize()} {name}", ident.capitalize(),
-                                          gm.role_intro(ident, node.data, self.records),
+                                          gm.role_intro(ident, node.data),
                                           gm.guard_qube(name) if ident == "guard"
-                                          else gm.role(ident, name),
-                                          warning=(gm.manage_red(node.data, self.records)
-                                                   if ident == "manage" else None),
-                                          refusal=gm.role_refusal(ident, node.data,
-                                                                  self.gateways)),
+                                          else gm.role(ident, name)),
                               ident.capitalize(), lowers=ident == "guard")
-        if ident == "open":
-            return self._open(OpenForm(self, node.data), "Open")
-        if ident == "prepare":
-            # Asked again at OK, against the qube's row as the latest refresh read it.
-            return self._open(ConfirmForm(
-                self, f"Prepare {name}", "Prepare",
-                " ".join(filter(None, (gm.PREPARE_INTRO, gm.prepare_power(node.data)))),
-                gm.prepare_template(name),
-                refusal=gm.prepare_refusal(node.data)), "Prepare",
-                check=lambda: self._prepare_now(name))
-        if ident == "packages":
-            # Asked again at OK, against the template's row as the latest refresh read it.
-            return self._open(InstallForm(self, node.data), "Install packages",
-                              check=lambda: self._install_now(name))
         if ident in ("accept_restored", "reject_restored"):
             return self.review(ident, name)
-        if ident == "seal":
-            # The kill is destructive and is said in red, as every other
-            # destructive action is, rather than only in the intro.
-            return self._open(ConfirmForm(self, f"Seal {name}", "Seal", gm.seal_intro(node.data),
-                                          gm.seal_qube(name),
-                                          warning="If the qube is running it is killed. Work it "
-                                                  "has part-finished, a package install above "
-                                                  "all, is interrupted."), "Seal", lowers=True)
         return None
 
     def review(self, ident, name):
@@ -2865,60 +2191,56 @@ class Window(Gtk.Window):
             opened, gm.review_state(name, self.fleet, self.restored_view())),
             lowers=ident == "reject_restored")
 
-    def _prepare_now(self, name):
-        """Why the command refuses to prepare `name`, as the latest refresh
-        read its row, or None: asked at OK."""
-        if name is not None and self.fleet_row(name) is None:
-            return f"'{name}' is not in the fleet as last read: refresh"
-        return gm.prepare_refusal(self.fleet_row(name))
-
-    def _install_now(self, name):
-        """Why the command refuses to install into `name`, as the latest
-        refresh read its row, or None: asked at OK."""
-        if name is not None and self.fleet_row(name) is None:
-            return f"'{name}' is not in the fleet as last read: refresh"
-        return gm.install_refusal(self.fleet_row(name))
-
     def check_action(self, ident):
-        """The Check tab's: prepare any template, from a list preselected with
-        the qube selected in the tree when it is one; or accept every held
-        qube, through a form that lists them as last read and runs only while
-        the same ones are held."""
+        """The Check tab's: accept every held qube, through a form that lists
+        them as last read and runs only while the same ones are held."""
         if ident not in self._check_actions():
             return None
-        if ident == "prepare_template":
-            node = self.node()
-            chosen = node.data.get("name") if node is not None and node.kind == "qube" else None
-            form = PrepareForm(self, self.fleet, chosen)
-            return self._open(form, "Prepare a template",
-                              check=lambda: self._prepare_now(form.qube.get_active_id()))
         rows = self.restored_view()
         opened = gm.held_state(rows)
         red = gm.accept_all_red(rows)
         form = ConfirmForm(self, "Accept every held qube", "Accept all",
                            esc_lines(gm.accept_all_intro(rows)),
                            gm.restored_accept(gm.held_names(rows)),
-                           warning=esc_lines(red) if red else None,
-                           refusal=gm.accept_all_refusal(rows))
+                           warning=esc_lines(red) if red else None)
         return self._open(form, "Accept every held qube",
                           check=lambda: gm.held_changed(opened, self.restored_view()))
 
-    def delete(self, key):
+    def delete(self, key, sink_removed=False):
         """Ask the command for its plan first (no --yes changes nothing), then
-        show that plan as the confirmation."""
+        show that plan as the confirmation. A plan refused because the dump
+        sink is out of qmcp's sight is reported, and a form offers the plan
+        again with --sink-removed: the operator's word that he removed it,
+        which qmcp-mgmt cannot see."""
+        return self.write(f"Delete project {key}", gm.delete_plan(key, sink_removed),
+                          self._delete_planned(key, sink_removed), timeout=READ_TIMEOUT_S)
+
+    def _delete_planned(self, key, sink_removed):
         title = f"Delete project {key}"
 
         def planned(result):
             plan = (result.out or "").strip()
             if "Re-run with --yes" not in plan:
                 self.report(title, result)
+                if not sink_removed and "--sink-removed" in (result.err or ""):
+                    self._open(ConfirmForm(
+                        self, "Forget a removed dump sink", "Show the plan",
+                        "The dump sink is out of qmcp's sight. If you removed it in dom0, "
+                        "the delete can forget it: OK shows that plan first, and changes "
+                        "nothing.", gm.delete_plan(key, sink_removed=True),
+                        warning="Only if you removed it. A sink that still exists keeps the "
+                                "project's dump badge, and a new project in the slot would "
+                                "copy into it without a dialog."),
+                        "Forget a removed dump sink", then=self._delete_planned(key, True),
+                        lowers=True)
                 return
             plan = plan.replace("qmcp project delete: ", "").replace(" Re-run with --yes.", "")
-            self._open(ConfirmForm(self, title, "Delete", esc_lines(plan), gm.delete_project(key),
+            self._open(ConfirmForm(self, title, "Delete", esc_lines(plan),
+                                   gm.delete_project(key, sink_removed),
                                    warning="Every qube this plan says it removes is removed, "
                                            "with everything in it, and so is any member made "
                                            "since. This cannot be undone."), title)
-        return self.write(title, gm.delete_plan(key), planned, timeout=READ_TIMEOUT_S)
+        return planned
 
     def decide(self, ident):
         """Accept, reject or close the selected proposal, through a form that
@@ -2936,61 +2258,6 @@ class Window(Gtk.Window):
                           check=lambda: gm.proposal_changed(doc, ident, self.pane,
                                                             self.proposal_tick.get_active()))
 
-    def unblock(self, ident):
-        """Take the gate's stop off the selected project, or the one whose lead
-        or member is selected, or the one selected on the Anonymity tab: a
-        form that shows the command, and refuses while the gate's verdict on
-        show is not green, as the command refuses then."""
-        if ident == "gate_unblock":
-            if ident not in self._gate_actions():
-                return None
-            rec = self._gate_record(self.gate_selected)
-        else:
-            if not self.changes_on():
-                return None
-            rec = (gm.blocked_project(self.node(), self.records)
-                   or gm.leftover_block(self.node(), self.records, self.settings.get("mode"),
-                                        self.fleet))
-        if rec is None:
-            return None
-        if rec.get("leftover"):
-            # No verdict: asked again at OK, against the mode as the latest
-            # refresh read it.
-            return self._open(ConfirmForm(self, "Unblock p00", "Unblock", gm.unblock_intro(rec),
-                                          gm.unblock_project(rec["label"])), "Unblock p00",
-                              check=lambda: None if self.settings.get("mode") == "normal" else
-                              "the mode is not normal as the latest refresh read it: open "
-                              "Unblock again")
-        verdict = gm.verdict_for(rec.get("slot"), self.gate_view())
-        slot = rec.get("slot")
-        # Asked again at OK, against the gate's verdict as the latest refresh read
-        # it: a refresh may have landed while the form was open.
-        return self._open(ConfirmForm(self, f"Unblock {rec.get('label')}", "Unblock",
-                                      gm.unblock_intro(rec), gm.unblock_project(rec.get("label")),
-                                      refusal=gm.unblock_refusal(rec, verdict)), "Unblock project",
-                          check=lambda: gm.unblock_refusal(
-                              rec if rec.get("hub") else self.records.get(slot, rec),
-                              gm.verdict_for(slot, self.gate_view())))
-
-    def registry(self, ident):
-        """Enroll a gateway, or change or remove the selected one, through a
-        form that shows the command first; only what the tab allows now."""
-        if ident not in self._registry_actions():
-            return None
-        if ident == "enroll_gateway":
-            return self._open(EnrollForm(self, self.fleet, self.gateways,
-                                         self.settings.get("hub"), self.settings.get("mode")),
-                              "Enroll a gateway")
-        row = self.gateway_row()
-        if ident == "change_gateway":
-            return self._open(GatewayForm(self, row, self.fleet, self.project_rows,
-                                          self.settings.get("mode")), "Change gateway")
-        # It removes authority, never a qube: no red line. The command refuses
-        # a gateway still in use, and so does the form, from the row on show.
-        return self._open(ConfirmForm(self, f"Remove gateway {row['name']}", "Remove",
-                                      gm.remove_gateway_intro(row), gm.remove_gateway(row["name"]),
-                                      refusal=gm.gateway_in_use(row)), "Remove gateway")
-
     def lead_firewall(self, ident):
         """Set the selected lead's model or rules, or accept its current
         rules, through a form made from the firewall view on show. At OK the
@@ -3001,25 +2268,12 @@ class Window(Gtk.Window):
         doc = self.fw_pane.doc
         form_class, title = self.FIREWALL_FORMS[ident]
         if form_class is ModelQubeForm:
-            form = form_class(self, doc, self.fw_pane.read_at, self.fleet, self.settings.get("hub"),
-                              self.records.get(doc.get("slot")), self.project_rows)
+            form = form_class(self, doc, self.fw_pane.read_at, self.fleet, self.settings.get("hub"))
             return self._open(form, title, check=lambda: (
                 gm.firewall_changed(doc, ident, self.fw_pane, self.fleet)
                 or form.red_changed(self.fleet)))
         return self._open(form_class(self, doc, self.fw_pane.read_at), title,
                           check=lambda: gm.firewall_changed(doc, ident, self.fw_pane, self.fleet))
-
-    def verify(self):
-        def done(result):
-            try:
-                doc = gm.parse_json(result)
-                ok = bool(doc.get("ok"))
-                text = (f"chain OK: {doc.get('entries')} entries" if ok
-                        else f"chain BROKEN: {doc.get('error')} (at entry {doc.get('entries')})")
-            except (gm.ReadError, AttributeError) as e:
-                text = f"verify did not answer: {e}"
-            _set(self.verify_label, esc(text))
-        self.runner.run(gm.AUDIT_VERIFY, done, timeout=READ_TIMEOUT_S)
 
     def closing(self, _win=None, _event=None) -> bool:
         """The window's close button. While a change runs, ask first: closing
@@ -3074,8 +2328,8 @@ class Window(Gtk.Window):
 
 def main(argv=None) -> int:
     if os.geteuid() == 0:
-        print("qmcp-gui: run it as your own dom0 user, not root; it makes changes "
-              "through sudo -n qmcp", file=sys.stderr)
+        print(f"qmcp-gui: run it as your own user in {names.MGMT}, not root; it makes "
+              "changes through qmcp, as that user", file=sys.stderr)
         return 2
     if not Gtk.init_check(sys.argv[:1])[0]:
         print("qmcp-gui: no display", file=sys.stderr)

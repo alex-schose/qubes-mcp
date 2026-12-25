@@ -1,12 +1,12 @@
-"""Offline suite for proposals (M2c): the hub asks, the operator accepts.
+"""Offline suite for proposals: the hub asks, the operator accepts.
 
-It runs the dom0 library against tests/fakequbes.py, as test_projects.py does,
+It runs the library (dom0/qmcp) against tests/fakequbes.py, as test_projects.py does,
 with the store in a temporary directory. The guarantees, each with a test that
 fails when it breaks:
 
 - **Only the hub proposes,** and only the operator decides: a lead, a worker
   or any other qube is refused by the services (the policy refuses them first;
-  tests/test_policy.py), and accepting or rejecting is a root command in dom0.
+  tests/test_policy_v2.py), and accepting or rejecting is the operator's command in qmcp-mgmt.
 - **Submitting checks the shape and looks nothing up:** a template the hub
   cannot see is stored, never refused by name.
 - **What the operator read is what runs:** accept refuses a stored file whose
@@ -19,7 +19,7 @@ fails when it breaks:
 - **A proposal whose command may have run is never pending again:** a decision
   file that does not parse, and an accept that started and never finished,
   both read as failed.
-- **Every change the operator makes is on the audit chain,** as caller
+- **Every change the operator makes is on the audit log,** as caller
   "operator", with its names and options, a quota only as "set"; reads and
   plans leave nothing.
 """
@@ -42,15 +42,15 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dom0"))
 sys.path.insert(0, str(HERE))
 
-from qmcp import anon, audit, budget, cli, core, fleet, projects, proposals, services  # noqa: E402
+import policyview  # noqa: E402
+from qmcp import audit, budget, cli, core, fleet, projects, proposals, services  # noqa: E402
 from fakequbes import GiB  # noqa: E402
 from test_dom0 import HUB  # noqa: E402
-from test_projects import LEAD, RECORDS, ProjectBase  # noqa: E402
+from test_projects import LEAD, ProjectBase  # noqa: E402
 
 DAY = 24 * 3600
 #: The installed paths, read before any test points the modules at a temp dir.
-REAL = {"store": proposals.PROPOSALS_DIR, "lock": proposals.LOCK_PATH, "log": audit.LOG_PATH,
-        "windows": fleet.WINDOW_DIR}
+REAL = {"store": proposals.PROPOSALS_DIR, "lock": proposals.LOCK_PATH, "log": audit.LOG_PATH}
 
 
 def create(**over):
@@ -71,7 +71,7 @@ class PBase(ProjectBase):
     def store(self):
         return pathlib.Path(proposals.PROPOSALS_DIR)
 
-    def cli(self, *argv, root=True):
+    def cli(self, *argv, root=False):
         saved = cli._app, os.geteuid
         cli._app = lambda: self.app
         if root:
@@ -99,22 +99,19 @@ class PBase(ProjectBase):
 
 class Shape(unittest.TestCase):
     def test_every_type_normalises_to_a_fixed_point_with_every_key(self):
-        # (always, only when given): a field added in 0.9.21 joins the normal
-        # form only when given, so a proposal 0.9.20 stored reads back as itself.
+        # (always, only when given): an optional field joins the normal form
+        # only when given.
         keys = {
             "project-create": ({"label", "lead", "lead_netvm", "lead_name", "templates", "networks",
                                 "quota", "dump"}, {"model"}),
             "project-edit": ({"project", "add_templates", "remove_templates", "add_networks",
                               "remove_networks", "default_network", "quota"}, set()),
-            "project-dump": ({"project", "name"}, set()),
             "project-lead": ({"project", "remove", "lead", "lead_netvm", "lead_name", "keep_old"},
                              {"model", "add_old_network"}),
             "project-firewall": ({"project"}, {"model", "rules"}),
             "project-delete": ({"project"}, set()),
-            "qube-open": ({"qube", "for", "firewall"}, set()),
             "qube-manage": ({"qube"}, set()),
-            "qube-revoke": ({"qube", "shutdown"}, {"remove"}),
-            "template-install": ({"template", "packages"}, set()),
+            "qube-revoke": ({"qube", "shutdown"}, set()),
         }
         samples = [
             create(), create(lead={"from": "promote", "qube": "ai-work2"}, lead_netvm="none",
@@ -123,8 +120,6 @@ class Shape(unittest.TestCase):
             {"type": "project-edit", "title": "t", "project": "osint", "add_networks": ["none"],
              "default_network": "none", "quota": 30 * GiB},
             {"type": "project-edit", "title": "t", "project": "osint", "remove_templates": ["ai-dvm"]},
-            {"type": "project-dump", "title": "t", "project": "p00"},
-            {"type": "project-dump", "title": "t", "project": "osint", "name": "osint-sink"},
             {"type": "project-lead", "title": "t", "project": "osint", "remove": True},
             {"type": "project-lead", "title": "t", "project": "osint", "keep_old": False,
              "lead": {"from": "clone", "qube": "ai-work2"}, "lead_name": "ai-osint-lead2"},
@@ -136,17 +131,9 @@ class Shape(unittest.TestCase):
             {"type": "project-firewall", "title": "t", "project": "osint", "model": "h.example:8443"},
             {"type": "project-firewall", "title": "t", "project": "osint",
              "rules": ["action=accept proto=tcp dsthost=h.example dstports=443", "action=drop"]},
-            {"type": "qube-open", "title": "t", "qube": "ai-tpl-g", "for": "2h"},
-            {"type": "qube-open", "title": "t", "qube": "ai-tpl-g", "for": "45s",
-             "firewall": True},
             {"type": "qube-manage", "title": "t", "qube": "work-outside"},
             {"type": "qube-revoke", "title": "t", "qube": "ai-work"},
             {"type": "qube-revoke", "title": "t", "qube": "ai-work", "shutdown": False},
-            {"type": "qube-revoke", "title": "t", "qube": "ai-work", "remove": True},
-            {"type": "qube-revoke", "title": "t", "qube": "ai-work", "remove": False},
-            {"type": "qube-revoke", "title": "t", "qube": "ai-work", "remove": None},
-            {"type": "template-install", "title": "t", "template": "ai-tpl-g",
-             "packages": ["curl", "gir1.2-gtk-3.0", "g++"]},
         ]
         self.assertEqual({s["type"] for s in samples}, set(proposals.TYPES))
         for req in samples:
@@ -200,7 +187,6 @@ class Shape(unittest.TestCase):
             ({"type": "project-edit", "title": "t", "project": "osint", "remove_networks": ["none"],
               "default_network": "none"}, "default_network"),
             ({"type": "project-edit", "title": "t", "project": "p00", "quota": 1}, "project"),
-            ({"type": "project-dump", "title": "t", "project": "osint", "name": "ai-sink2"}, "name"),
             ({"type": "project-lead", "title": "t", "project": "osint", "remove": True,
               "keep_old": True}, "remove"),
             ({"type": "project-lead", "title": "t", "project": "osint", "remove": "yes"}, "remove"),
@@ -215,7 +201,6 @@ class Shape(unittest.TestCase):
             # Never by slot: by accept, a slot can hold another project.
             ({"type": "project-delete", "title": "t", "project": "p03"}, "project"),
             ({"type": "project-lead", "title": "t", "project": "p01", "remove": True}, "project"),
-            ({"type": "project-dump", "title": "t", "project": "p02"}, "project"),
             (create(quota=2 ** 60 + 1), "quota"),
         ]
         for req, word in bad:
@@ -226,19 +211,16 @@ class Shape(unittest.TestCase):
     def test_a_default_sink_name_inside_the_prefix_is_refused_at_submit(self):
         # A label such as "ai" makes the default sink "ai-dump", inside "ai-":
         # the command refuses it at accept, so the submit refuses it, and says why.
-        for req in (create(label="ai", dump=True),
-                    {"type": "project-dump", "title": "t", "project": "ai"}):
-            with self.assertRaises(proposals.Invalid, msg=req) as ctx:
-                proposals.normalise(req, "ai-")
-            self.assertIn("ai-dump", str(ctx.exception))
-        # Without a sink, with a name, under another prefix or read back from a
-        # stored file (no prefix), nothing is refused.
-        proposals.normalise(create(label="ai", dump=False), "ai-")
-        proposals.normalise({"type": "project-dump", "title": "t", "project": "ai",
-                             "name": "box-ai"}, "ai-")
-        proposals.normalise(create(label="ai", dump=True), "x-")
+        word = "ai-"[:-1]                       # the prefix's own word as a label
+        req = create(label=word, dump=True)
+        with self.assertRaises(proposals.Invalid, msg=req) as ctx:
+            proposals.normalise(req, "ai-")
+        self.assertIn("ai-dump", str(ctx.exception))
+        # Without a sink, under another prefix or read back from a stored file
+        # (no prefix), nothing is refused.
+        proposals.normalise(create(label=word, dump=False), "ai-")
+        proposals.normalise(create(label=word, dump=True), "x-")
         proposals.normalise(create(label="ai", dump=True), None)
-        proposals.normalise({"type": "project-dump", "title": "t", "project": "p00"}, "ai-")
 
     def test_null_in_a_network_list_is_none(self):
         # The records and the hub's pool stats write no network as null; in a
@@ -276,8 +258,7 @@ class Shape(unittest.TestCase):
 
 
     def test_a_standalone_lead(self):
-        # Stored only as "standalone", so a proposal from before 0.9.27, or one
-        # that says "appvm", reads back as it always did.
+        # Stored only as "standalone": one that says "appvm" stores no key.
         p = proposals.normalise(create(lead_class="standalone"), "ai-")
         self.assertEqual(p["lead_class"], "standalone")
         self.assertIn("--lead-template ai-debian-13 --lead-class standalone",
@@ -345,9 +326,9 @@ class Services(PBase):
         # stored, and the host is never consulted, so the reply says nothing
         # about names outside AI space.
         class NoHost:
-            # One read only: the caller's own tags, whether the hub is stopped
-            # by the anonymity gate or held for review. Nothing about any name
-            # in the proposal.
+            # The hub is known by its name alone, so no read is needed; at
+            # most one of its own tags is allowed. Nothing about any name in
+            # the proposal.
             def qubesd_call(self, dest, method, arg=None, *rest):
                 if (dest, method, arg) != (HUB, "admin.vm.tag.List", None):
                     raise AssertionError(f"a submit looked at the host: {dest} {method} {arg}")
@@ -401,19 +382,19 @@ class Services(PBase):
         saved = proposals.SUBMIT_WAIT_S
         proposals.SUBMIT_WAIT_S = 0.2
         self.addCleanup(setattr, proposals, "SUBMIT_WAIT_S", saved)
-        fd = os.open(proposals.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o660)
+        fd = os.open(proposals.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
         self.assertIn("busy", self.submit()["error"])
 
-    def test_the_stored_file_is_dom0s_canonical_copy(self):
+    def test_the_stored_file_is_qmcp_mgmts_canonical_copy(self):
         self.submit(create(templates=[], dump=False))
         path = self.store() / "000001.json"
         rec = json.loads(path.read_bytes())
         self.assertEqual(set(rec), {"v", "id", "submitted", "caller", "proposal"})
         self.assertEqual(rec["caller"], HUB)
         self.assertEqual(proposals.canonical(rec), path.read_bytes())
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
 
 class Notification(PBase):
@@ -456,7 +437,7 @@ class HubReadsProjects(PBase):
                                        "templates": ["ai-debian-13", "ai-dvm"],
                                        "networks": ["ai-net-router", None], "quota": 20 * GiB,
                                        "used": rows["p01"]["used"], "has_dump": True,
-                                       "model": None, "model_qube": None, "anonymous": False})
+                                       "model": None, "model_qube": None})
         self.assertIsInstance(rows["p01"]["used"], int)
         self.assertNotIn("osint-dump", json.dumps(r))
         self.assertNotIn("projects", self.lcall("qmcp.GetPoolStats"))
@@ -489,18 +470,25 @@ class Store(PBase):
         self.submit()
         path = self.store() / "000001.json"
         rec = json.loads(path.read_bytes())
-        for why, data in [
-            ("not JSON", b"{oops"),
-            ("not canonical", json.dumps(rec, indent=1).encode()),
-            ("not normal form", proposals.canonical(dict(rec, proposal=dict(rec["proposal"], x=1)))),
-            ("another id", proposals.canonical(dict(rec, id=2))),
-            ("bad caller", proposals.canonical(dict(rec, caller="a b"))),
+        failed = {"id": 1, "state": "failed", "type": None, "title": None, "submitted": None,
+                  "expires": None, "sha256": None}
+        for why, data, hub_sees in [
+            ("not JSON", b"{oops", []),
+            ("not canonical", json.dumps(rec, indent=1).encode(), [failed]),
+            # A kind or shape this release dropped: still the hub's, as failed.
+            ("not normal form", proposals.canonical(dict(rec, proposal=dict(rec["proposal"], x=1))),
+             [failed]),
+            ("another id", proposals.canonical(dict(rec, id=2)), []),
+            ("bad caller", proposals.canonical(dict(rec, caller="a b")), []),
+            ("another caller", proposals.canonical(dict(rec, caller="ai-x", v=0)), []),
         ]:
             path.write_bytes(data)
             rows = proposals.listing()
             self.assertEqual((rows[0]["state"], rows[0]["type"]), (proposals.UNREADABLE, None), why)
             self.assertIsNotNone(rows[0]["problem"], why)
-            self.assertEqual(self.status()["proposals"], [], why)
+            self.assertEqual(self.status()["proposals"], hub_sees, why)
+            if hub_sees:
+                self.assertEqual(self.status({"id": 1}), dict(failed, ok=True, proposal=None), why)
             with self.assertRaisesRegex(proposals.Refused, "cannot be read", msg=why):
                 proposals.accept(self.app, 1, hashlib.sha256(data).hexdigest())
         self.assertEqual(proposals.reject(1), "rejected")
@@ -598,26 +586,6 @@ class SecondTick(PBase):
         del self.app.domains[LEAD]
         self.assertEqual(self.reasons(remove), [])
         self.assertEqual(self.reasons(change), [])
-
-
-    def test_show_computes_nothing_from_a_hidden_projects_record(self):
-        # Accepting fails as for a project that does not exist, so `show` says
-        # that, and gives no before, after or plan read from the record.
-        reqs = [{"type": "project-edit", "title": "t", "project": "other", "quota": 30 * GiB},
-                {"type": "project-firewall", "title": "t", "project": "other",
-                 "model": "api.example.com:443"},
-                {"type": "project-delete", "title": "t", "project": "other"}]
-        ids = [self.submit(req)["id"] for req in reqs]
-        self.assertIsNotNone(proposals.show(self.app, ids[0])["after"])     # the control
-        self.assertIn("ai-other-lead", proposals.show(self.app, ids[2])["plan"])
-        rec = json.loads(json.dumps(RECORDS))
-        rec["slots"]["p02"].update({"anonymous": True, "hidden": True})
-        self.write_records(rec)
-        for pid in ids:
-            doc = proposals.show(self.app, pid)
-            self.assertIsNone(doc["before"], doc["type"])
-            self.assertIsNone(doc["after"], doc["type"])
-            self.assertEqual(doc["plan"], "there is no project other now: accepting it will fail")
 
 
 # ======================================================================= accepting and rejecting
@@ -754,10 +722,7 @@ class Accept(PBase):
         self.assertIn("not on the list", report[-1])
         self.assertEqual(projects.find(self.records(), "osint").networks, (None,))
 
-    def test_dump_lead_and_delete_through_proposals(self):
-        p1 = self.submit({"type": "project-dump", "title": "t", "project": "other"})["id"]
-        self.assertTrue(self.accept(p1)[0])
-        self.assertEqual(projects.find(self.records(), "other").dump, "other-dump")
+    def test_lead_and_delete_through_proposals(self):
         p2 = self.submit({"type": "project-lead", "title": "t", "project": "osint", "remove": True})["id"]
         self.assertTrue(self.accept(p2, yes=True)[0])
         self.assertIsNone(projects.find(self.records(), "osint").lead)
@@ -772,7 +737,7 @@ class Accept(PBase):
         self.assertIsNone(projects.find(self.records(), "other"))
 
     def test_a_proposal_naming_no_project_says_it_will_fail(self):
-        pid = self.submit({"type": "project-dump", "title": "t", "project": "ghost"})["id"]
+        pid = self.submit({"type": "project-lead", "title": "t", "project": "ghost", "remove": True})["id"]
         self.assertIn("there is no project ghost", proposals.show(self.app, pid)["plan"])
 
     def test_every_attempt_is_one_operator_line_with_the_fingerprint(self):
@@ -983,13 +948,10 @@ class AuditFixes(PBase):
     def test_002_success_never_depends_on_words_in_a_name(self):
         # A name the hub chooses may hold any word; a line holding "NOT " once
         # made a completed accept, and the command's exit status, read failed.
-        pid = self.submit({"type": "project-dump", "title": "t", "project": "other",
-                           "name": "sinkNOT"})["id"]
-        ok, report = self.accept(pid)
-        self.assertTrue(ok and any("sinkNOT" in line for line in report), report)
-        self.assertEqual(self.status({"id": pid})["state"], "accepted")
         pid2 = self.submit(create(label="nots", lead_name="ai-nots-NOT"))["id"]
-        self.assertTrue(self.accept(pid2)[0])
+        ok, report = self.accept(pid2)
+        self.assertTrue(ok and any("ai-nots-NOT" in line for line in report), report)
+        self.assertEqual(self.status({"id": pid2})["state"], "accepted")
         rc, out, _ = self.cli("project", "create", "noter", "--lead-template", "ai-debian-13",
                               "--lead-name", "ai-noter-NOT", "--network", "none", "--quota", "1G")
         self.assertEqual(rc, 0, out)
@@ -1014,7 +976,7 @@ class AuditFixes(PBase):
     def test_003_project_locks_that_cannot_be_had_leave_it_pending(self):
         pid = self.submit()["id"]
         sha = proposals.show(self.app, pid)["sha256"]
-        fd = os.open(budget.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o660)
+        fd = os.open(budget.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)                    # a create in flight
         with self.assertRaisesRegex(proposals.Refused, "still pending"):
@@ -1067,22 +1029,6 @@ class AuditFixes(PBase):
         proposals._probe_claim(e, str(self.store() / "000001.accepting"), str(dec))
         self.assertEqual((e.claim, e.decided, e.decision["state"]), (None, True, "accepted"))
 
-    def test_008_an_audit_log_of_another_group_fails_the_check(self):
-        self.cli("guard", "ai-work2")
-        real = os.stat
-
-        def other_group(path, *a, **kw):
-            st = real(path, *a, **kw)
-            if str(path) == audit.LOG_PATH:
-                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid,
-                                       st.st_gid + 1, st.st_size, st.st_atime, st.st_mtime,
-                                       st.st_ctime))
-            return st
-        os.stat = other_group
-        self.addCleanup(setattr, os, "stat", real)
-        findings = fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})
-        self.assertEqual(next(f for f in findings if f.check == "audit log").status, "fail")
-
     def test_009_the_hubs_read_redacts_a_name_outside_ai_space(self):
         self.app.domains["ai-dvm"].tags.discard("ai-managed")
         row = next(r for r in self.call("qmcp.GetPoolStats")["projects"] if r["slot"] == "p01")
@@ -1134,16 +1080,6 @@ class Command(PBase):
         self.assertEqual(rc, 1)
         self.assertIn("already rejected", err)
 
-    @unittest.skipIf(os.geteuid() == 0, "the root check only refuses non-root")
-    def test_deciding_needs_root(self):
-        pid = self.submit()["id"]
-        sha = proposals.show(self.app, pid)["sha256"]
-        for argv in (("accept", str(pid), "--sha256", sha), ("reject", str(pid))):
-            rc, _, _ = self.cli("proposal", *argv, root=False)
-            self.assertIn("run as root", str(rc))
-        self.assertEqual(proposals.listing()[0]["state"], "pending")
-        self.assertEqual(self.operator_lines(), [])
-
     def test_a_failed_accept_prints_the_report_and_exits_1(self):
         pid = self.submit(create(label="osint"))["id"]
         sha = proposals.show(self.app, pid)["sha256"]
@@ -1187,7 +1123,7 @@ class OperatorLines(PBase):
     def test_reads_plans_and_dry_runs_leave_nothing(self):
         for argv in (("project", "list", "--json"), ("project", "show", "osint"), ("list",),
                      ("settings",), ("audit", "tail"), ("project", "delete", "osint"),
-                     ("migrate",), ("proposal", "list")):
+                     ("proposal", "list")):
             self.cli(*argv, root=False)
         self.assertEqual(self.operator_lines(), [])
 
@@ -1198,16 +1134,6 @@ class OperatorLines(PBase):
         line = self.operator_lines()[-1]
         self.assertEqual((line["service"], line["ok"], line["error"]),
                          ("qmcp project create", False, "exit status 1"))
-
-    @unittest.skipIf(os.geteuid() == 0, "the root check only refuses non-root")
-    def test_a_command_refused_before_it_runs_leaves_nothing(self):
-        self.cli("project", "delete", "osint", "--yes", root=False)
-        self.assertEqual(self.operator_lines(), [])
-
-    def test_a_malformed_map_leaves_nothing(self):
-        rc, _, _ = self.cli("migrate", "--apply", "--map", "ai-work=sideways")
-        self.assertIn("--map wants NAME=managed|guarded", str(rc))     # the exit message
-        self.assertEqual(self.operator_lines(), [])
 
     def test_a_malformed_value_its_own_checks_refuse_is_a_line_with_ok_false(self):
         rc, _, _ = self.cli("project", "edit", "osint", "--quota", "40X")
@@ -1221,396 +1147,31 @@ class OperatorLines(PBase):
         audit.rotate()
         first = self.audit_lines()[0]
         self.assertEqual((first["service"], first["caller"]), (audit.ROTATE_SERVICE, "operator"))
-        self.assertTrue(audit.verify()[0])
 
 
 # ======================================================================= the install
 
 class Install(PBase):
     def finding(self, name):
-        findings = fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})
+        findings = fleet.check(self.app, policy_run=policyview.offline)
         return next(f for f in findings if f.check == name)
-
-    def in_another_group(self, *paths):
-        """From now on, os.stat and os.lstat report `paths` in a group one past
-        their own."""
-        moved = {str(x) for x in paths}
-
-        def moving(real):
-            def other_group(path, *a, **kw):
-                st = real(path, *a, **kw)
-                if str(path) in moved:
-                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
-                                           st.st_uid, st.st_gid + 1, st.st_size, st.st_atime,
-                                           st.st_mtime, st.st_ctime))
-                return st
-            return other_group
-        for name in ("stat", "lstat"):
-            real = getattr(os, name)
-            setattr(os, name, moving(real))
-            self.addCleanup(setattr, os, name, real)
 
     def test_the_store_check(self):
         self.assertEqual(self.finding("proposal store").status, "pass")
         self.submit()
         self.assertIn("1 pending", self.finding("proposal store").detail)
-        os.chmod(self.store(), 0o770)                           # no setgid
-        self.assertEqual(self.finding("proposal store").status, "fail")
-        os.chmod(self.store(), 0o2750)                          # no group write
-        self.assertEqual(self.finding("proposal store").status, "fail")
-        os.chmod(self.store(), 0o2770)
         (self.store() / "000001.json").write_text("{")
         self.assertEqual(self.finding("proposal store").status, "warn")
         proposals.reject(1)
         self.assertEqual(self.finding("proposal store").status, "pass")
         (self.store() / "000001.json").write_text("{")
         os.rename(self.store(), self.tmp / "gone")
-        self.assertEqual(self.finding("proposal store").status, "fail")
+        self.assertEqual(self.finding("proposal store").status, "error")
 
-    def test_a_lock_the_services_cannot_write_fails_the_check(self):
-        os.close(os.open(proposals.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o660))
-        os.chmod(proposals.LOCK_PATH, 0o660)
-        self.assertEqual(self.finding("proposal store").status, "pass")
-        os.chmod(proposals.LOCK_PATH, 0o640)
-        self.assertEqual(self.finding("proposal store").status, "fail")
-        os.chmod(proposals.LOCK_PATH, 0o660)
-        self.in_another_group(proposals.LOCK_PATH)
-        self.assertEqual(self.finding("proposal store").status, "fail")
-        self.assertIn("not writable by the services group", self.finding("proposal store").detail)
-
-    def test_the_audit_log_the_writer_creates_is_group_writable(self):
-        os.unlink(audit.LOG_PATH)          # the base makes one; this proves the writer's own
-        old = os.umask(0o022)              # sudo's umask: the writer must not depend on it
-        try:
-            self.cli("guard", "ai-work2")
-        finally:
-            os.umask(old)
-        self.assertEqual(stat.S_IMODE(os.stat(audit.LOG_PATH).st_mode), 0o660)
-
-    def test_a_create_lock_the_services_cannot_write_fails_the_check(self):
-        os.close(os.open(budget.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o660))
-        os.chmod(budget.LOCK_PATH, 0o660)
-        self.assertEqual(self.finding("runtime dir").status, "pass")
-        os.chmod(budget.LOCK_PATH, 0o640)
-        self.assertEqual(self.finding("runtime dir").status, "fail")
-        os.chmod(budget.LOCK_PATH, 0o660)
-        self.in_another_group(budget.LOCK_PATH)
-        self.assertEqual(self.finding("runtime dir").status, "fail")
-        self.assertIn("not writable by the services group", self.finding("runtime dir").detail)
-
-    def test_a_directory_and_its_files_moved_together_still_fail(self):
-        # The check holds each file to the services' group itself, never to its
-        # neighbour's: moving a directory with its files must not pass.
-        calls = os.path.join(core.RUN_DIR, "calls")
-        os.close(os.open(budget.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o660))
-        os.close(os.open(proposals.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o660))
-        for path in (budget.LOCK_PATH, proposals.LOCK_PATH):
-            os.chmod(path, 0o660)
-        self.cli("guard", "ai-work2")                     # an audit log with a line in it
-        for name in ("runtime dir", "proposal store"):
-            self.assertEqual(self.finding(name).status, "pass", name)
-        self.assertNotIn("audit log", [f.check for f in fleet.check(
-            self.app, legacy_paths=(), system_info={"domains": {}})])
-        self.in_another_group(calls, budget.LOCK_PATH, audit.LOG_PATH,
-                              proposals.PROPOSALS_DIR, proposals.LOCK_PATH)
-        for name in ("runtime dir", "audit log", "proposal store"):
-            self.assertEqual(self.finding(name).status, "fail", name)
-
-    def test_a_runtime_directory_that_would_close_a_new_lock_fails_the_check(self):
-        # The services' group's, setgid so a lock root makes again is theirs to
-        # open, and root's alone to write: a group-writable one lets them swap
-        # a subdirectory for a link (1.0.3).
-        run = core.RUN_DIR
-        self.assertEqual(self.finding("runtime dir").status, "pass")
-        for mode in (0o0750, 0o2770):                  # no setgid; group write
-            os.chmod(run, mode)
-            self.assertEqual(self.finding("runtime dir").status, "fail", oct(mode))
-            self.assertIn(run, self.finding("runtime dir").detail)
-        os.chmod(run, 0o2750)
-        self.assertEqual(self.finding("runtime dir").status, "pass")
-        self.in_another_group(run)
-        self.assertEqual(self.finding("runtime dir").status, "fail")
-
-    def test_a_declared_lock_that_went_missing_fails_the_check(self):
-        # Under a 2750 /run/qmcp only root or tmpfiles makes one again: until
-        # then the services refuse what takes it, and the check says so.
-        for path in (anon.LOCK_PATH, anon.HEARTBEAT_PATH):
-            with self.subTest(path=path):
-                saved = pathlib.Path(path).read_bytes()
-                os.unlink(path)
-                r = self.finding("runtime dir")
-                self.assertEqual(r.status, "fail")
-                self.assertIn(os.path.basename(path), r.detail)
-                pathlib.Path(path).write_bytes(saved)
-                os.chmod(path, 0o660)
-
-    def test_the_qube_lock_directory_must_be_the_services_to_write(self):
-        # Every call that operates a qube takes its lock there: a directory the
-        # services cannot write in refuses them all.
-        qubes = os.path.join(core.RUN_DIR, core.QUBE_LOCK_SUBDIR)
-        self.assertEqual(self.finding("runtime dir").status, "pass")
-        for mode in (0o0770, 0o2750):
-            os.chmod(qubes, mode)
-            self.assertEqual(self.finding("runtime dir").status, "fail", oct(mode))
-            self.assertIn(qubes, self.finding("runtime dir").detail)
-        os.chmod(qubes, 0o2770)
-        os.rmdir(qubes)
-        self.assertEqual(self.finding("runtime dir").status, "fail")
-        self.assertIn("missing", self.finding("runtime dir").detail)
-
-    def test_each_shared_directory_alone_in_another_group_fails(self):
-        calls = os.path.join(core.RUN_DIR, "calls")
-        for path, name in ((calls, "runtime dir"), (proposals.PROPOSALS_DIR, "proposal store")):
-            real = os.stat
-            self.assertEqual(self.finding(name).status, "pass", name)
-            self.in_another_group(path)
-            self.assertEqual(self.finding(name).status, "fail", name)
-            os.stat = real                                  # the next directory alone
-
-    def test_a_host_without_the_services_group_fails_the_check(self):
-        saved = fleet.SERVICES_GROUP
-        fleet.SERVICES_GROUP = "qmcp-no-such-group"
-        self.addCleanup(setattr, fleet, "SERVICES_GROUP", saved)
-        self.assertEqual(self.finding("services group").status, "fail")
-        for name in ("runtime dir", "audit log", "proposal store"):
-            self.assertEqual(self.finding(name).status, "fail", name)
-
-    def test_an_audit_log_the_services_cannot_write_fails_the_check(self):
-        self.cli("guard", "ai-work2")
-        self.assertNotIn("audit log", [f.check for f in fleet.check(
-            self.app, legacy_paths=(), system_info={"domains": {}}) if f.status == "fail"])
-        self.assertEqual(stat.S_IMODE(os.stat(audit.LOG_PATH).st_mode) & 0o060, 0o060)
-        os.chmod(audit.LOG_PATH, 0o640)
-        self.assertEqual(self.finding("audit log").status, "fail")
-        os.unlink(audit.LOG_PATH)                         # the services cannot create it
-        self.assertEqual(self.finding("audit log").status, "fail")
-        self.assertIn("missing", self.finding("audit log").detail)
-
-    def test_the_uninstaller_knows_every_service(self):
-        text = (HERE.parent / "deploy" / "uninstall.sh").read_text()
-        listed = set(text.split('LEGACY_RPC="', 1)[1].split('"', 1)[0].split())
-        self.assertLessEqual(set(services.SERVICES), listed)
-
-    def test_tmpfiles_declares_what_root_and_the_services_share(self):
-        rows = {tuple(line.split()[:5]) for line in
-                (HERE.parent / "deploy" / "qmcp-tmpfiles.conf").read_text().splitlines()
-                if line.strip() and not line.startswith("#")}
-        for row in [("d", REAL["store"], "2770", "root", "qubes"),
-                    ("f", REAL["lock"], "0660", "root", "qubes"),
-                    ("z", REAL["lock"], "0660", "root", "qubes"),
-                    ("f", REAL["log"], "0660", "root", "qubes"),
-                    ("z", REAL["log"], "0660", "root", "qubes"),
-                    # The open-window records: root writes one, and the expiry
-                    # pass, which runs as the services' user, unlinks it.
-                    ("d", REAL["windows"], "2770", "root", "qubes"),
-                    # The gate's lock and heartbeat: the timer runs as the
-                    # services' user, and a root command takes the lock too.
-                    ("f", "/run/qmcp/state/gate.lock", "0660", "root", "qubes"),
-                    ("z", "/run/qmcp/state/gate.lock", "0660", "root", "qubes"),
-                    ("f", "/run/qmcp/state/gate.last", "0660", "root", "qubes"),
-                    ("z", "/run/qmcp/state/gate.last", "0660", "root", "qubes")]:
-            self.assertIn(row, rows, row)
-
-    def test_the_timer_runs_the_expiry_pass(self):
-        """A window that "ends by itself" needs something to end it. The pass
-        exists in the library and in the command; it closes a window only
-        because the gate's unit runs it, and nothing else in the suite would
-        notice if that line went away — it was missing from the first build of
-        this release, and three documents already said the timer ran it."""
-        unit = (HERE.parent / "deploy" / "qmcp-gate.service").read_text()
-        execs = [l.split("=", 1)[1].strip() for l in unit.splitlines()
-                 if l.startswith("ExecStart=")]
-        self.assertEqual(execs, ["/usr/local/bin/qmcp seal --expired",
-                                 "/usr/local/bin/qmcp gate"])
-        # The pass returns 3 when it could not judge a window, so the unit must
-        # count 3 a success or the gate behind it would not run.
-        success = next(l.split("=", 1)[1].split() for l in unit.splitlines()
-                       if l.startswith("SuccessExitStatus="))
-        self.assertIn("3", success)
-        # And the timer must start that unit.
-        timer = (HERE.parent / "deploy" / "qmcp-gate.timer").read_text()
-        self.assertIn("OnUnitActiveSec=", timer)
-
-    def test_the_boot_seal_and_the_gate_keep_their_ordering_and_bounds(self):
-        """What makes the boot seal come first, and what keeps a hung gate
-        from holding its lock, is a line in a unit file each: pinned here."""
-        from qmcp import anon
-
-        def keys(name):
-            out = {}
-            for line in (HERE.parent / "deploy" / name).read_text().splitlines():
-                if line and not line.startswith(("#", "[")) and "=" in line:
-                    k, v = line.split("=", 1)
-                    out.setdefault(k.strip(), []).append(v.strip())
-            return out
-        seal = keys("qmcp-seal.service")
-        self.assertIn("qubesd.service", seal["After"][0].split())
-        self.assertEqual(seal["Before"], ["systemd-user-sessions.service"])
-        self.assertEqual(seal["ExecStart"], ["/usr/local/bin/qmcp seal --all"])
-        self.assertNotIn("Requires", seal)
-        self.assertEqual(keys("qubes-vm-qmcp-seal.conf"), {"After": ["qmcp-seal.service"]})
-        gate = keys("qmcp-gate.service")
-        self.assertEqual(gate["TimeoutStartSec"], ["60"])
-        self.assertEqual(gate["Environment"], [f"{anon.HEARTBEAT_ENV}=1"])
-        self.assertEqual(keys("qmcp-gate.timer")["OnBootSec"], ["10s"])
-
-    def test_the_deploy_units_are_installed_and_uninstalled(self):
-        """A unit list kept by hand beside its files drifts, and the drift has
-        no symptom: the uninstaller's clean-state check enumerates UNITS, so a
-        unit missing from it is left enabled and reported clean."""
-        deploy = HERE.parent / "deploy"
-        install = (deploy / "install.sh").read_text()
-        uninstall = (deploy / "uninstall.sh").read_text()
-        units = sorted(f.name for f in deploy.iterdir()
-                       if f.suffix in (".service", ".timer"))
-        self.assertIn("qmcp-seal.service", units)           # not a vacuous pass
-        # Anchored at the line start: 'UNITS="' also matches LEGACY_UNITS=".
-        listed = set(uninstall.split('\nUNITS="', 1)[1].split('"', 1)[0].split())
-        paths = uninstall.split("OTHER_PATHS=", 1)[1].split('"', 2)[1]
-        for unit in units:
-            self.assertIn(unit, install, f"install.sh does not install {unit}")
-            self.assertIn(unit, listed, f"uninstall.sh's UNITS does not name {unit}")
-            self.assertIn(f"/etc/systemd/system/{unit}", paths, unit)
-        # The drop-in on Qubes' own autostart unit: installed, and removed by
-        # name, never by removing a directory that is not ours.
-        drop = "/etc/systemd/system/qubes-vm@.service.d/10-qmcp-seal.conf"
-        self.assertIn("qubes-vm-qmcp-seal.conf", install)
-        self.assertIn(drop, paths)
-        self.assertNotIn("rm -rf /etc/systemd/system/qubes-vm@.service.d", uninstall)
-
-
-class RevokeKeepsAPendingKill(PBase):
-    def test_a_hub_revoke_that_keeps_running_a_qube_owed_a_kill_is_refused(self):
-        a = self.app
-        a.vm("ai-g1", template=a.domains["ai-debian-13"], netvm=None, power="Running",
-             tags={"ai-managed", "qmcp-guarded"})
-        fleet.open_window(a, "ai-g1", 3600)
-        a.fail.add("kill")
-        fleet.seal(a, "ai-g1")                                  # its kill fails: pending
-        a.fail.clear()
-        self.assertEqual(fleet.pending_kills(), ["ai-g1"])
-        r = self.submit({"type": "qube-revoke", "title": "t", "qube": "ai-g1", "shutdown": False})
-        ok, report = self.accept(r["id"], yes=True)
-        self.assertFalse(ok, report)
-        self.assertEqual(fleet.pending_kills(), ["ai-g1"])
-        fleet.expire_windows(a)
-        self.assertEqual(a.domains["ai-g1"].get_power_state(), "Halted")
-
-
-class OpenProposal(PBase):
-    """The hub may ask for a window on a guarded qube; only the operator opens
-    one. The hub cannot write the badges — the rulebook refuses it every
-    dom0 service its own lines do not name — so the proposal is the whole of
-    its reach here."""
-
-    TPL = "ai-tpl-g"
-
-    def ask(self, **over):
-        req = {"type": "qube-open", "title": "install curl in the reference template",
-               "qube": self.TPL, "for": "2h"}
-        req.update(over)
-        return self.submit(req)
-
-    def tags(self, name=None):
-        return self.app.domains[name or self.TPL].tags.raw()
-
-    def test_a_window_always_needs_the_second_tick(self):
-        self.assertTrue(self.ask()["ok"])
-        doc = proposals.show(self.app, 1)
-        self.assertIsNotNone(doc["tick"])
-        reasons = " ".join(doc["second_tick"])
-        self.assertIn("OPENS the guarded qube", reasons)
-        self.assertIn("2h", reasons)
-        self.assertIn("kills the qube", reasons)
-        self.assertEqual(doc["command"], f"qmcp open {self.TPL} --for 2h")
-        # One click is not enough. A refusal before the command runs leaves the
-        # proposal pending and changes nothing, so nothing is opened by trying.
-        with self.assertRaises(proposals.Refused) as cm:
-            self.accept(1)
-        self.assertIn("needs the second tick", str(cm.exception))
-        self.assertFalse(self.tags() & {core.OPEN, core.OPEN_FW})
-        self.assertEqual(proposals.show(self.app, 1)["state"], "pending")
-
-    def test_accepting_opens_the_window_and_the_firewall_half_is_named(self):
-        self.assertTrue(self.ask(firewall=True)["ok"])
-        doc = proposals.show(self.app, 1)
-        self.assertIn("firewall rules", " ".join(doc["second_tick"]))
-        self.assertEqual(doc["command"], f"qmcp open {self.TPL} --for 2h --firewall")
-        ok, report = self.accept(1, yes=True)
-        self.assertTrue(ok, report)
-        self.assertEqual(self.tags() & {core.OPEN, core.OPEN_FW}, {core.OPEN, core.OPEN_FW})
-        self.assertTrue(fleet.read_window(self.TPL)["firewall"])
-        self.assertEqual(proposals.show(self.app, 1)["state"], "accepted")
-
-    def test_the_command_refuses_at_accept_what_submit_never_looked_up(self):
-        # Submit checks the shape and looks no name up, so it is no oracle; the
-        # command's own refusals decide, on the fleet as it is at accept.
-        self.assertTrue(self.ask(qube="ai-net-router")["ok"])       # a gateway
-        ok, report = self.accept(1, yes=True)
-        self.assertFalse(ok)
-        self.assertIn("provides network", " ".join(report))
-        self.assertEqual(proposals.show(self.app, 1)["state"], "failed")
-        self.assertNotIn(core.OPEN, self.tags("ai-net-router"))
-
-    def test_a_duration_the_command_would_refuse_is_refused_at_submit(self):
-        for bad in ("2d", "25h", "0s", "", "1.5h", "-1h"):
-            reply = self.ask(**{"for": bad})
-            self.assertFalse(reply["ok"], bad)
-        self.assertEqual(len(list(self.store().glob("*.json"))), 0)
-
-    def test_a_duration_with_any_space_or_line_break_is_refused(self):
-        # Stored as sent and printed by `proposal show`: a carriage return
-        # would overwrite the command's line, so only the bare form is taken.
-        for bad in (" 2h", "2h ", "2h\r", "2h\n", "\r2h", "\x852h\x0b", "2h\u2003"):
-            reply = self.ask(**{"for": bad})
-            self.assertFalse(reply["ok"], repr(bad))
-        self.assertEqual(len(list(self.store().glob("*.json"))), 0)
-        self.assertTrue(self.ask()["ok"])
-        self.assertEqual(proposals.show(self.app, 1)["proposal"]["for"], "2h")
-
-    def test_only_the_hub_may_ask(self):
-        reply = self.ask()
-        self.assertTrue(reply["ok"])
-        self.assertFalse(self.submit({"type": "qube-open", "title": "t", "qube": self.TPL,
-                                      "for": "1h"}, caller="ai-work")["ok"])
-
-    def test_the_stored_proposal_holds_the_hubs_own_words(self):
-        self.assertTrue(self.ask(**{"for": "120m"})["ok"])
-        doc = proposals.show(self.app, 1)
-        self.assertEqual(doc["proposal"]["for"], "120m")
-        self.assertEqual(doc["command"], f"qmcp open {self.TPL} --for 120m")
-        ok, report = self.accept(1, yes=True)
-        self.assertTrue(ok, report)
-        self.assertGreater(fleet.window_left(self.TPL), 7100)
-
-
-
-
-    def test_an_accept_while_the_gate_runs_refuses_and_stays_pending(self):
-        import fcntl
-        from qmcp import anon
-        self.assertTrue(self.ask()["ok"])
-        doc = proposals.show(self.app, 1)
-        held = os.open(anon.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o660)
-        self.addCleanup(os.close, held)
-        fcntl.flock(held, fcntl.LOCK_EX)
-        saved = anon.LOCK_WAIT_S
-        self.addCleanup(setattr, anon, "LOCK_WAIT_S", saved)
-        anon.LOCK_WAIT_S = 0.3
-        with self.assertRaisesRegex(proposals.Refused, "still pending"):
-            proposals.accept(self.app, 1, doc["sha256"], tick=doc["tick"])
-        self.assertEqual(proposals.show(self.app, 1)["state"], "pending")
-        self.assertFalse(self.tags() & {core.OPEN})
-        fcntl.flock(held, fcntl.LOCK_UN)
-        ok, _ = proposals.accept(self.app, 1, doc["sha256"], tick=doc["tick"])
-        self.assertTrue(ok)
-        self.assertIn(core.OPEN, self.tags())
 
 class QubeProposals(PBase):
-    """0.9.28's three: manage a qube (adopt it, or un-guard it), revoke one,
-    and install exact packages into a template. Each always needs the second
-    tick, runs the command's own code at accept, and treats a qube of a
-    hidden project exactly as a name that does not exist."""
+    """Manage a qube (adopt it, or un-guard it) and revoke one. Each always
+    needs the second tick and runs the command's own code at accept."""
 
     def ask(self, kind, **over):
         req = {"type": kind, "title": "the hub asks"}
@@ -1624,10 +1185,7 @@ class QubeProposals(PBase):
         cases = (("qube-manage", {"qube": "scratch"}, "MANAGES scratch",
                   lambda: "ai-managed" in self.app.domains["scratch"].tags),
                  ("qube-revoke", {"qube": "ai-work2"}, "REVOKES ai-work2",
-                  lambda: "ai-managed" not in self.app.domains["ai-work2"].tags),
-                 ("template-install", {"template": "ai-tpl-g", "packages": ["curl"]},
-                  "INSTALLS 1 package(s) into the template ai-tpl-g",
-                  lambda: self.app.domains["ai-tpl-g"].installed_packages()))
+                  lambda: "ai-managed" not in self.app.domains["ai-work2"].tags))
         for kind, fields, words, changed in cases:
             with self.subTest(kind):
                 pid = self.ask(kind, **fields)
@@ -1660,23 +1218,12 @@ class QubeProposals(PBase):
                 ({"type": "qube-manage", "qube": "ai-work2"}, "qmcp manage ai-work2"),
                 ({"type": "qube-revoke", "qube": "ai-work2"}, "qmcp revoke ai-work2"),
                 ({"type": "qube-revoke", "qube": "ai-work2", "shutdown": False},
-                 "qmcp revoke ai-work2 --no-shutdown"),
-                ({"type": "qube-revoke", "qube": "ai-work2", "remove": True},
-                 "qmcp revoke ai-work2 --remove"),
-                ({"type": "template-install", "template": "ai-tpl-g", "packages": ["curl", "g++"]},
-                 "qmcp template install ai-tpl-g curl g++")):
+                 "qmcp revoke ai-work2 --no-shutdown")):
             p = proposals.normalise(dict(fields, title="t"), "ai-")
             self.assertEqual(proposals.command(p), command)
-            self.assertEqual(proposals.subject(p), fields.get("qube") or fields.get("template"))
+            self.assertEqual(proposals.subject(p), fields["qube"])
 
-    def test_a_package_list_the_command_would_refuse_is_refused_at_submit(self):
-        for bad in ([], ["curl"] * 2, ["sl-"], ["bas*"], ["@core"], ["-y"], ["x/y"], ["a b"],
-                    ["pkg=1.0"], ["pkg:amd64"], ["pkgconfig(x)"], [1], "curl",
-                    ["p%d" % i for i in range(33)]):
-            reply = self.submit({"type": "template-install", "title": "t",
-                                 "template": "ai-tpl-g", "packages": bad})
-            self.assertFalse(reply["ok"], bad)
-            self.assertIn("packages", reply["error"], bad)
+    def test_fields_the_command_would_refuse_are_refused_at_submit(self):
         self.assertFalse(self.submit({"type": "qube-revoke", "title": "t", "qube": "ai-work2",
                                       "shutdown": "no"})["ok"])
         self.assertFalse(self.submit({"type": "qube-manage", "title": "t", "qube": "none"})["ok"])
@@ -1685,9 +1232,7 @@ class QubeProposals(PBase):
     def test_submit_looks_no_name_up(self):
         before = self.app.domains.lookups
         for kind, fields in (("qube-manage", {"qube": "operator-secret"}),
-                             ("qube-revoke", {"qube": "operator-secret"}),
-                             ("template-install", {"template": "operator-secret",
-                                                   "packages": ["curl"]})):
+                             ("qube-revoke", {"qube": "operator-secret"})):
             self.ask(kind, **fields)
         self.assertEqual(self.app.domains.lookups, before)
 
@@ -1713,22 +1258,6 @@ class QubeProposals(PBase):
         reasons = " ".join(proposals.show(self.app, pid)["second_tick"])
         self.assertIn("is a template", reasons)
         self.assertIn("the projects other approve it", reasons)
-
-    def test_managing_an_anonymous_projects_template_says_the_gate_stops_it(self):
-        records = json.loads(json.dumps(RECORDS))
-        records["slots"]["p02"]["anonymous"] = True
-        self.write_records(records)
-        pid = self.ask("qube-manage", qube="ai-tpl-g")
-        reasons = " ".join(proposals.show(self.app, pid)["second_tick"])
-        # This fixture has no rulebook for the gate to read: the judgement is
-        # said to be unmade, never dropped (test_anon judges it for real).
-        self.assertIn("whether the anonymity gate stops a project right after could not be told: "
-                      "other (cannot tell", reasons)
-        records["slots"]["p02"]["anonymous"] = False
-        del records["slots"]["p02"]["anonymous"]
-        self.write_records(records)
-        reasons = " ".join(proposals.show(self.app, pid)["second_tick"])
-        self.assertNotIn("anonymity gate", reasons)
 
     def test_a_class_that_cannot_be_read_is_said_never_dropped(self):
         # Whether the qube is a template decides a reason line; a read that
@@ -1758,59 +1287,15 @@ class QubeProposals(PBase):
         self.assertIn("is the lead of osint", " ".join(report))
         self.assertIn("qmcp-lead-p01", self.app.domains[LEAD].tags)
 
-    def test_the_plan_names_no_refusal_for_a_read_that_failed(self):
-        # A failed read proves nothing in `show`: the command checks again at accept.
-        pid = self.ask("qube-revoke", qube="ai-work2", remove=True)
-        self.app.fail_reads("get.template:ai-work", "fail fail fail fail")
-        plan = proposals.show(self.app, pid)["plan"] or ""
-        self.assertNotIn("could not be read", plan)
-        self.assertNotIn("will fail", plan)
-
-    def test_the_plan_names_no_refusal_when_the_records_stop_reading(self):
-        # `show` read the records; the remove's own read of them then failed.
-        pid = self.ask("qube-revoke", qube="ai-work2", remove=True)
-        real = projects.load
-
-        def load(*a, **kw):
-            if sys._getframe(1).f_code.co_name == "_remove_refusal":
-                raise projects.ProjectsUnreadable("injected")
-            return real(*a, **kw)
-        with mock.patch.object(projects, "load", load):
-            plan = proposals.show(self.app, pid)["plan"] or ""
-        self.assertNotIn("do not read", plan)
-        self.assertNotIn("will fail", plan)
-
-    def test_a_revoke_with_remove_removes_a_qube_qmcp_did_not_create(self):
-        self.assertNotIn("qmcp-owner_mcp-control", set(self.app.domains["ai-work2"].tags))
-        pid = self.ask("qube-revoke", qube="ai-work2", remove=True)
-        doc = proposals.show(self.app, pid)
-        self.assertIn("REMOVES ai-work2", " ".join(doc["second_tick"]))
-        with self.assertRaises(proposals.Refused):                  # one click changes nothing
-            self.accept(pid)
-        self.assertIn("ai-work2", self.app.domains)
-        self.assertIn("ai-managed", set(self.app.domains["ai-work2"].tags))
-        ok, report = self.accept(pid, yes=True)
-        self.assertTrue(ok, report)
-        self.assertIn("removed", " ".join(report))
-        self.assertNotIn("ai-work2", self.app.domains)
-
-    def test_a_remove_the_command_refuses_changes_nothing(self):
-        for qube, words in (("ai-debian-13", "approved template"), ("ai-tpl-g", "guarded")):
-            with self.subTest(qube=qube):
-                before = set(self.app.domains[qube].tags)
-                pid = self.ask("qube-revoke", qube=qube, remove=True)
-                self.assertIn(words, proposals.show(self.app, pid)["plan"] or "")
-                ok, report = self.accept(pid, yes=True)
-                self.assertFalse(ok)
-                self.assertIn(words, " ".join(report))
-                self.assertEqual(proposals.show(self.app, pid)["state"], "failed")
-                self.assertEqual(set(self.app.domains[qube].tags), before)
-
-    def test_remove_with_shutdown_false_is_refused_at_submit(self):
-        reply = self.submit({"type": "qube-revoke", "title": "t", "qube": "ai-work2",
-                             "remove": True, "shutdown": False})
-        self.assertFalse(reply["ok"])
-        self.assertIn("remove", reply["error"])
+    def test_a_revoke_takes_no_remove(self):
+        # The hub removes a qube it operates itself (qubes_remove); a revoke
+        # proposal only takes one out of AI space.
+        for value in (True, False):
+            reply = self.submit({"type": "qube-revoke", "title": "t", "qube": "ai-work2",
+                                 "remove": value})
+            self.assertFalse(reply["ok"], value)
+            self.assertIn("remove", reply["error"])
+        self.assertEqual(len(list(self.store().glob("*.json"))), 0)
 
     def test_revoking_takes_a_member_out_of_its_slot_and_shuts_it_down(self):
         w2 = self.app.domains["ai-osint-w2"]
@@ -1840,141 +1325,7 @@ class QubeProposals(PBase):
         pid = self.ask("qube-revoke", qube="ai-gq", shutdown=False)
         self.assertIn("it keeps running", " ".join(proposals.show(self.app, pid)["second_tick"]))
         self.assertTrue(self.accept(pid, yes=True)[0])
-        self.assertEqual((set(g.tags), g.get_power_state()), (set(), "Running"))
-        g2 = self.app.vm("ai-gq2", tags={"ai-managed", core.GUARDED}, power="Running")
-        fleet.open_window(self.app, "ai-gq2", 3600)
-        pid = self.ask("qube-revoke", qube="ai-gq2", shutdown=False)
-        self.assertFalse(self.accept(pid, yes=True)[0])
-        self.assertIn(core.OPEN, g2.tags)
-
-    def test_installing_runs_the_command_and_names_the_packages(self):
-        pid = self.ask("template-install", template="ai-tpl-g", packages=["curl", "jq"])
-        doc = proposals.show(self.app, pid)
-        reasons = " ".join(doc["second_tick"])
-        self.assertIn("curl jq", reasons)
-        self.assertIn("pacman -Su", reasons)
-        self.assertIn("the projects other approve ai-tpl-g", reasons)
-        self.assertEqual(doc["command"], "qmcp template install ai-tpl-g curl jq")
-        ok, report = self.accept(pid, yes=True)
-        self.assertTrue(ok, report)
-        self.assertEqual(self.app.domains["ai-tpl-g"].installed_packages(), ["curl", "jq"])
-        self.assertIn("installed with apt-get", report[0])
-
-    def test_an_install_refused_inside_the_template_closes_it_as_failed(self):
-        pid = self.ask("template-install", template="ai-tpl-g", packages=["curl", "nosuch"])
-        ok, report = self.accept(pid, yes=True)
-        self.assertFalse(ok)
-        self.assertIn("refused inside the template", report[0])
-        self.assertEqual(self.app.domains["ai-tpl-g"].installed_packages(), [])
-        self.assertEqual(proposals.show(self.app, pid)["state"], "failed")
-        self.assertEqual(self.status({"id": pid})["state"], "failed")
-
-    def test_a_long_install_holds_no_project_lock_and_a_manage_does(self):
-        # Teeth: a manage runs under the project commands' locks, as every
-        # other command does; the install lets them go once it is marked, so
-        # the hub's and the leads' creates do not wait half an hour on it.
-        seen = {}
-        real_install, real_manage = proposals.inqube.install, fleet.manage
-
-        def install(*a, **kw):
-            seen["install"] = fleet._HELD[0]
-            return real_install(*a, **kw)
-
-        def manage(*a, **kw):
-            seen["manage"] = fleet._HELD[0]
-            return real_manage(*a, **kw)
-
-        self.app.vm("scratch", netvm=None)
-        with mock.patch.object(proposals.inqube, "install", install), \
-                mock.patch.object(fleet, "manage", manage):
-            pid = self.ask("template-install", template="ai-tpl-g", packages=["curl"])
-            self.assertTrue(self.accept(pid, yes=True)[0])
-            pid = self.ask("qube-manage", qube="scratch")
-            self.assertTrue(self.accept(pid, yes=True)[0])
-        self.assertEqual(seen["install"], 0)
-        self.assertGreater(seen["manage"], 0)
-        self.assertEqual(fleet._HELD[0], 0)
-
-    def test_a_hidden_projects_qube_fails_as_a_name_that_does_not_exist(self):
-        hidden = self.app.vm("ai-hid-w1", netvm=None,
-                             tags={"ai-managed", "qmcp-proj-p05", projects.ANON, projects.HUBBLIND})
-        hid_tpl = self.app.vm("ai-hid-tpl", klass="TemplateVM",
-                              tags={"ai-managed", "qmcp-guarded", projects.HUBBLIND})
-        for kind, fields, real in (("qube-manage", {"qube": "ai-hid-w1"}, hidden),
-                                   ("qube-revoke", {"qube": "ai-hid-w1"}, hidden),
-                                   ("template-install", {"template": "ai-hid-tpl",
-                                                         "packages": ["curl"]}, hid_tpl)):
-            with self.subTest(kind):
-                before = set(real.tags)
-                pid = self.ask(kind, **fields)
-                ghost = self.ask(kind, **{k: ("ai-no-such" if k in ("qube", "template") else v)
-                                          for k, v in fields.items()})
-                doc, ghost_doc = proposals.show(self.app, pid), proposals.show(self.app, ghost)
-                # The second tick says nothing of it: the same lines as for a
-                # name that does not exist, the name aside.
-                self.assertEqual(len(doc["second_tick"]), len(ghost_doc["second_tick"]))
-                self.assertIn("hidden project", doc["plan"])
-                ok, report = self.accept(pid, yes=True)
-                ok2, report2 = self.accept(ghost, yes=True)
-                self.assertFalse(ok or ok2)
-                name = fields.get("qube") or fields.get("template")
-                self.assertEqual(report[-1].replace(name, "X"), report2[-1].replace("ai-no-such", "X"))
-                self.assertEqual(set(real.tags), before)
-                self.assertEqual(real.installed_packages(), [])
-                self.assertEqual(self.status({"id": pid})["state"], "failed")
-
-    def test_badges_that_cannot_be_read_refuse_rather_than_guess(self):
-        # The second tick reads them once and gets them; the hidden check at
-        # accept reads them again and fails: the accept refuses before the
-        # mark, the qube is not managed on the strength of a read that did not
-        # happen, and the proposal stays pending, so trying again can work.
-        self.app.vm("scratch", netvm=None)
-        pid = self.ask("qube-manage", qube="scratch")
-        doc = proposals.show(self.app, pid)
-        self.app.fail_reads("tag.List:scratch", "ok fail")
-        with self.assertRaisesRegex(proposals.Refused, "badges cannot be read") as ctx:
-            proposals.accept(self.app, pid, doc["sha256"], tick=doc["tick"])
-        self.assertIn("still pending", str(ctx.exception))
-        self.assertEqual(self.app.failed["tag.List:scratch"], 1)
-        self.assertNotIn("ai-managed", self.app.domains["scratch"].tags)
-        self.assertEqual(proposals.show(self.app, pid)["state"], "pending")
-        ok, report = proposals.accept(self.app, pid, doc["sha256"], tick=doc["tick"])
-        self.assertTrue(ok, report)
-        self.assertIn("ai-managed", self.app.domains["scratch"].tags)
-
-    def test_a_lookup_for_the_hidden_check_that_fails_leaves_a_project_proposal_pending(self):
-        # The same for a qube a project proposal names: an approved template
-        # whose lookup fails is not known not to be a hidden project's.
-        pid = self.submit({"type": "project-edit", "title": "t", "project": "osint",
-                           "add_templates": ["ai-tpl-g"]})["id"]
-        doc = proposals.show(self.app, pid)
-        self.app.fail_reads("lookup:ai-tpl-g", "fail")
-        with self.assertRaisesRegex(proposals.Refused, "cannot be looked up.*still pending"):
-            proposals.accept(self.app, pid, doc["sha256"], tick=doc["tick"])
-        self.assertEqual(proposals.show(self.app, pid)["state"], "pending")
-        self.assertNotIn("ai-tpl-g", projects.find(self.records(), "osint").templates)
-
-    def test_an_install_into_an_open_template_is_shown_refused_and_never_runs(self):
-        tpl = self.app.domains["ai-tpl-g"]
-        tpl.tags.add(core.OPEN)
-        pid = self.ask("template-install", template="ai-tpl-g", packages=["curl"])
-        self.assertIn("open to the hub: seal it first", proposals.show(self.app, pid)["plan"])
-        ok, report = self.accept(pid, yes=True)
-        self.assertFalse(ok)
-        self.assertIn("open to the hub", report[-1])
-        self.assertEqual(tpl.installed_packages(), [])
-
-    def test_an_install_whose_template_cannot_be_looked_up_stays_pending(self):
-        pid = self.ask("template-install", template="ai-tpl-g", packages=["curl"])
-        doc = proposals.show(self.app, pid)
-        # The second tick's lookup succeeds; the hidden check's fails.
-        self.app.fail_reads("lookup:ai-tpl-g", "ok fail")
-        with self.assertRaisesRegex(proposals.Refused, "cannot be looked up.*still pending"):
-            proposals.accept(self.app, pid, doc["sha256"], tick=doc["tick"])
-        self.assertEqual(proposals.show(self.app, pid)["state"], "pending")
-        ok, report = proposals.accept(self.app, pid, doc["sha256"], tick=doc["tick"])
-        self.assertTrue(ok, report)
-        self.assertEqual(self.app.domains["ai-tpl-g"].installed_packages(), ["curl"])
+        self.assertEqual((set(g.tags), g.get_power_state()), ({core.GUARDED}, "Running"))
 
     def test_the_hub_revokes_only_a_qube_in_ai_space(self):
         # `qmcp revoke` on a qube outside AI space still pins its default
@@ -2013,9 +1364,7 @@ class QubeProposals(PBase):
                 ("qube-manage", {"qube": "ai-sink"}, "ai-sink is a drop box"),
                 ("qube-manage", {"qube": "ai-net-router"}, "provides network"),
                 ("qube-manage", {"qube": "ai-held-x"}, "held for your review"),
-                ("qube-revoke", {"qube": LEAD}, f"{LEAD} is the lead of osint"),
-                ("template-install", {"template": "ai-work", "packages": ["curl"]},
-                 "is a AppVM")):
+                ("qube-revoke", {"qube": LEAD}, f"{LEAD} is the lead of osint")):
             with self.subTest(fields):
                 pid = self.ask(kind, **fields)
                 plan = proposals.show(self.app, pid)["plan"] or ""
@@ -2039,15 +1388,14 @@ class QubeProposals(PBase):
 
     def test_a_failed_lookup_never_skips_the_hubs_refusals(self):
         # A lookup that fails is not "no such qube": wherever it fails, a
-        # hidden project's qube is never managed and a qube outside AI space
-        # never revoked. A positive control first: with no failure, both
-        # refuse for their own reasons.
-        hidden = self.app.vm("ai-hub-model", netvm=None, tags={
-            "ai-managed", core.GUARDED, "qmcp-model-p05", projects.HUBBLIND})
+        # drop box is never managed and a qube outside AI space never
+        # revoked. A positive control first: with no failure, both refuse
+        # for their own reasons.
+        sink = self.app.domains["ai-sink"]
         personal = self.app.domains["personal"]
         personal.start()
-        cases = (("qube-manage", "ai-hub-model",
-                  lambda: core.GUARDED in hidden.tags),
+        cases = (("qube-manage", "ai-sink",
+                  lambda: core.UMBRELLA not in sink.tags),
                  ("qube-revoke", "personal",
                   lambda: personal.get_power_state() == "Running"))
         for kind, name, unchanged in cases:
@@ -2067,22 +1415,6 @@ class QubeProposals(PBase):
                     self.assertFalse(ok)
                     self.assertTrue(unchanged())
 
-    def test_a_hidden_qube_answers_as_missing_before_any_refusal_that_names_it(self):
-        # A hidden project's dump sink is also a drop box, and a restored one
-        # may be held: neither refusal may come first and name what it is.
-        sink = self.app.vm("x7dump", tags={"ai-dump", "qmcp-dump-p05", projects.HUBBLIND})
-        held = self.app.vm("ai-x7-w1", tags={"ai-managed", "qmcp-proj-p05", projects.HUBBLIND,
-                                             core.QUARANTINE})
-        for kind, name in (("qube-manage", "x7dump"), ("qube-revoke", "x7dump"),
-                           ("qube-manage", "ai-x7-w1"), ("qube-revoke", "ai-x7-w1")):
-            with self.subTest(kind=kind, name=name):
-                ok, report = self.accept(self.ask(kind, qube=name), yes=True)
-                self.assertFalse(ok)
-                self.assertEqual(report[-1], f"stopped: no qube named '{name}'")
-        self.assertEqual((set(sink.tags), set(held.tags)),
-                         ({"ai-dump", "qmcp-dump-p05", projects.HUBBLIND},
-                          {"ai-managed", "qmcp-proj-p05", projects.HUBBLIND, core.QUARANTINE}))
-
     def test_show_says_a_failed_lookup_and_never_that_the_qube_is_gone(self):
         pid = self.ask("qube-manage", qube="ai-tpl-g")
         self.app.fail.add("lookup:ai-tpl-g")
@@ -2094,25 +1426,20 @@ class QubeProposals(PBase):
         self.assertIn("could not be looked up", " ".join(doc["second_tick"]))
         self.assertNotIn("there is no qube", doc["plan"])
 
-    def test_a_hub_cannot_manage_a_qube_that_holds_a_device(self):
-        usb = self.app.vm("sys-usb-x", netvm=None, devices=["pci:00_14.0"])
+    def test_a_hub_manage_says_qmcp_cannot_see_devices_and_reads_none(self):
+        # qmcp-mgmt has no device method: the operator attaches by hand, and
+        # the second tick says the hub would get root over any device held.
+        self.app.vm("sys-usb-x", netvm=None, devices=["pci:00_14.0"])
         pid = self.ask("qube-manage", qube="sys-usb-x")
-        self.assertIn("holds 1 PCI device(s)", proposals.show(self.app, pid)["plan"])
-        ok, report = self.accept(pid, yes=True)
-        self.assertFalse(ok)
-        self.assertNotIn("ai-managed", usb.tags)
-        # A device list that cannot be read refuses too; the operator's own
-        # command takes the qube.
-        self.app.vm("plain-x", netvm=None)
-        pid = self.ask("qube-manage", qube="plain-x")
-        self.app.fail.add("devices:plain-x")
+        self.app.fail.add("devices:sys-usb-x")
         try:
+            doc = proposals.show(self.app, pid)
+            self.assertIn("qmcp cannot see sys-usb-x's devices", " ".join(doc["second_tick"]))
             ok, report = self.accept(pid, yes=True)
         finally:
-            self.app.fail.discard("devices:plain-x")
-        self.assertFalse(ok)
-        self.assertIn("devices cannot be read", report[-1])
-        self.assertIn("managed", fleet.manage(self.app, "sys-usb-x"))
+            self.app.fail.discard("devices:sys-usb-x")
+        self.assertTrue(ok, report)
+        self.assertIn("ai-managed", self.app.domains["sys-usb-x"].tags)
 
     def test_a_hub_cannot_manage_a_template_a_qube_outside_ai_space_runs_on(self):
         # The hub would have root in what the operator's own qube runs: refused,
@@ -2190,36 +1517,12 @@ class QubeProposals(PBase):
         self.app.vm("vault-x", template=self.app.domains["ai-tpl-g"], netvm=None)
         self.assertIn("managed", fleet.manage(self.app, "ai-tpl-g"))
 
-    def test_managing_an_open_qube_ends_its_window_with_no_kill(self):
-        g = self.app.vm("ai-gq", tags={"ai-managed", core.GUARDED}, power="Running")
-        fleet.open_window(self.app, "ai-gq", 3600)
-        pid = self.ask("qube-manage", qube="ai-gq")
-        self.assertIn("open to the hub now: managing it ends the window",
-                      " ".join(proposals.show(self.app, pid)["second_tick"]))
-        ok, report = self.accept(pid, yes=True)
-        self.assertTrue(ok, report)
-        self.assertFalse(set(g.tags) & {core.OPEN, core.OPEN_FW, core.GUARDED})
-        with self.assertRaises(Exception):
-            fleet.read_window("ai-gq")
-        fleet.expire_windows(self.app)
-        self.assertEqual(g.get_power_state(), "Running")
-
-    def test_revoking_an_open_qube_clears_its_record(self):
-        self.app.vm("ai-gq", tags={"ai-managed", core.GUARDED}, power="Running")
-        fleet.open_window(self.app, "ai-gq", 3600)
-        pid = self.ask("qube-revoke", qube="ai-gq")
-        self.assertIn("open to the hub now: revoking it ends the window",
-                      " ".join(proposals.show(self.app, pid)["second_tick"]))
-        self.assertTrue(self.accept(pid, yes=True)[0])
-        with self.assertRaises(Exception):
-            fleet.read_window("ai-gq")
-
     def test_the_tick_names_what_else_a_template_or_a_gateway_carries(self):
         # A guarded template a gateway is built on, a disposable template, a
         # gateway with clients, a disposable.
         tpl = self.app.vm("ai-gw-tpl", klass="TemplateVM", tags={"ai-managed", core.GUARDED})
         self.app.domains["ai-net-router"]._props["template"] = tpl
-        pid = self.ask("template-install", template="ai-gw-tpl", packages=["curl"])
+        pid = self.ask("qube-manage", qube="ai-gw-tpl")
         reasons = " ".join(proposals.show(self.app, pid)["second_tick"])
         self.assertIn("1 qube(s) are built on ai-gw-tpl, among them ai-net-router", reasons)
         def tick(kind, **fields):
@@ -2271,11 +1574,11 @@ class QubeProposals(PBase):
         self.assertIn("there is no qube ai-gone now", proposals.show(self.app, pid)["plan"])
 
     def test_each_accept_is_one_operator_line_naming_the_qube(self):
-        pid = self.ask("template-install", template="ai-tpl-g", packages=["curl"])
+        pid = self.ask("qube-revoke", qube="ai-work2")
         self.accept(pid, yes=True)
         line = [l for l in self.operator_lines() if l["service"] == "qmcp proposal accept"][-1]
         self.assertEqual((line["args"]["type"], line["args"]["subject"]),
-                         ("template-install", "ai-tpl-g"))
+                         ("qube-revoke", "ai-work2"))
 
 
 if __name__ == "__main__":

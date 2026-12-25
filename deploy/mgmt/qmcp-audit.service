@@ -1,0 +1,18 @@
+# /usr/lib/systemd/system/qmcp-audit.service -- qubes-mcp, in qmcp-mgmt
+#
+# Once an hour (qmcp-audit.timer): rotate the audit log when its first line
+# is from an earlier UTC day or it is past 32 MiB (the new log's first line
+# names the file it continues), remove rotated logs older than the keep-days setting, and bound
+# the RAM log under /run/qmcp/audit by size.
+
+[Unit]
+# Never in qmcp-mgmt-tpl itself: its root is what every qmcp-mgmt starts from.
+ConditionPathExists=!/run/qubes/this-is-templatevm
+Description=qubes-mcp: rotate the audit log, remove rotated logs by age, bound the RAM log
+
+[Service]
+Type=oneshot
+User=user
+ExecStart=/usr/bin/qmcp audit rotate --auto
+TimeoutStartSec=300
+NoNewPrivileges=yes

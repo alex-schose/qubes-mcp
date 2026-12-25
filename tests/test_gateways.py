@@ -1,10 +1,10 @@
-"""Offline suite for M3a: the gateway registry, the networks AI space may use,
+"""Offline suite for the enrolled gateways, the networks AI space may use,
 and leads' firewalls, against tests/fakequbes.py.
 
-Each expectation below is the design's (the registry is the only source of
-usable networks; a lead's firewall is the operator's), written down before the
-code was read for what it does: a test that records what code does can bless a
-hole.
+Each expectation below is the design's (a qube the operator tagged `qmcp-use`
+in dom0 that provides network is the only source of usable networks; a lead's
+firewall is the operator's), written down before the code was read for what
+it does: a test that records what code does can bless a hole.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dom0"))
 sys.path.insert(0, str(HERE))
 
+import policyview  # noqa: E402
 from qmcp import core, firewall, fleet, gateways, projects, proposals, scope  # noqa: E402
 from test_dom0 import HUB  # noqa: E402
 from test_projects import LEAD, ProjectBase  # noqa: E402
@@ -28,30 +29,47 @@ ENDPOINT = ["action=accept dsthost=api.anthropic.com proto=tcp dstports=443-443"
 
 
 def findings(app, **kw):
-    return {f.check: f for f in fleet.check(app, legacy_paths=(), system_info={"domains": {}}, **kw)}
+    return {f.check: f for f in fleet.check(app, policy_run=policyview.offline, **kw)}
 
 
-# ======================================================================= the registry file
+# ======================================================================= enrolment
 
-class RegistryFile(ProjectBase):
-    def test_absent_means_none_enrolled_and_unreadable_means_none_usable(self):
-        path = pathlib.Path(gateways.GATEWAYS_PATH)
-        path.unlink()
-        self.assertEqual(gateways.load(), {})
-        for text in ("{not json", '{"version": 2, "gateways": {}}',
-                     '{"version": 1, "gateways": {"ai-net-router": {"anonymising": 1, "label": ""}}}',
-                     '{"version": 1, "gateways": {"bad name!": {"anonymising": false, "label": ""}}}',
-                     '{"version": 1, "gateways": {"x": {"anonymising": false, "label": "\\n"}}}',
-                     '{"version": 1, "gateways": {"x": {"anonymising": false}}}',
-                     '{"version": 1, "gateways": {}, "extra": 1}', '{"version": 1, "gateways": []}',
-                     '[]', json.dumps({"version": 1, "gateways": {
-                         f"gw{i}": {"anonymising": False, "label": ""}
-                         for i in range(gateways.MAX_GATEWAYS + 1)}})):
-            path.write_text(text)
-            with self.assertRaises(gateways.GatewaysUnreadable, msg=text):
-                gateways.load()
-            # Fail closed: nothing is enrolled, so nothing can be given a network.
-            self.assertEqual(gateways.enrolled_names(), frozenset(), text)
+class Enrolment(ProjectBase):
+    def test_a_qube_is_enrolled_by_its_use_tag_and_its_network(self):
+        a = self.app
+        self.assertEqual(gateways.load(a), frozenset({"ai-net-router"}))
+        self.assertTrue(gateways.is_enrolled_strict(a, "ai-net-router"))
+        # The tag on a qube that provides no network enrolls nothing.
+        a.domains["personal"].tags.add(core.USE_TAG)
+        self.assertFalse(gateways.is_enrolled_strict(a, "personal"))
+        # A router without the tag is not enrolled; with it, it is.
+        self.assertFalse(gateways.is_enrolled_strict(a, "sys-firewall"))
+        a.domains["sys-firewall"].tags.add(core.USE_TAG)
+        self.assertEqual(gateways.load(a), frozenset({"ai-net-router", "sys-firewall"}))
+        # Taking the tag off unenrolls it.
+        a.domains["ai-net-router"].tags.discard(core.USE_TAG)
+        self.assertEqual(gateways.load(a), frozenset({"sys-firewall"}))
+        # A name that is no qube's, or no name at all, is never enrolled.
+        for name in ("no-such-qube", "bad name!", "", None):
+            self.assertFalse(gateways.is_enrolled_strict(a, name), name)
+
+    def test_a_read_that_fails_is_never_enrolled(self):
+        a = self.app
+        a.fail.add("tag.List:ai-net-router")
+        with self.assertRaises(gateways.GatewaysUnreadable):
+            gateways.load(a)
+        with self.assertRaises(gateways.GatewaysUnreadable):
+            gateways.is_enrolled_strict(a, "ai-net-router")
+        # Fail closed: nothing is enrolled, so nothing can be given a network.
+        self.assertEqual(gateways.enrolled_names(a), frozenset())
+        self.assertFalse(gateways.is_enrolled(a, "ai-net-router"))
+        a.fail.clear()
+        a.fail.add("get.provides_network:ai-net-router")
+        with self.assertRaises(gateways.GatewaysUnreadable):
+            gateways.load(a)
+        a.fail.clear()
+        # The control: the same reads, answered, enroll it.
+        self.assertEqual(gateways.load(a), frozenset({"ai-net-router"}))
 
     def test_a_source_whose_network_cannot_be_read_gives_no_birth_network(self):
         # Refused, never born offline as if the source had none.
@@ -60,11 +78,11 @@ class RegistryFile(ProjectBase):
         self.assertEqual(r["error"], "birth egress could not be resolved")
         self.assertNotIn("ai-hub-c1", {v.name for v in self.app.domains})
 
-    def test_a_network_refused_from_the_registry_does_not_wait_for_the_create_lock(self):
-        # Refused from the request and the registry alone, at once: never
-        # behind the creates in flight.
+    def test_a_network_refused_for_its_enrolment_does_not_wait_for_the_create_lock(self):
+        # Refused from the request and the enrolment read alone, at once:
+        # never behind the creates in flight.
         from qmcp import budget
-        pathlib.Path(gateways.GATEWAYS_PATH).write_text("{not json")
+        self.app.fail.add("tag.List:ai-net-router")
         real = budget.acquire_create_lock
 
         def no_lock(*a, **kw):
@@ -82,7 +100,8 @@ class RegistryFile(ProjectBase):
         real = budget.acquire_create_lock
 
         def slow_lock(*a, **kw):
-            gateways.save({})                                         # the operator, meanwhile
+            # The operator, meanwhile, in dom0: the tag comes off.
+            self.app.domains["ai-net-router"].tags.discard(core.USE_TAG)
             return real(*a, **kw)
         budget.acquire_create_lock = slow_lock
         try:
@@ -93,14 +112,15 @@ class RegistryFile(ProjectBase):
         self.assertEqual(r["error"], "netvm must be an enrolled gateway")
         self.assertNotIn("ai-osint-n3", {v.name for v in self.app.domains})
 
-    def test_the_hubs_own_network_unread_is_refused_not_replaced(self):
-        # The birth chain falls back to the configured network only when the
-        # hub's own is none or not enrolled, never when it could not be read.
+    def test_the_hubs_own_network_is_never_read(self):
+        # The hub is outside qmcp-mgmt's scope: a create from a TemplateVM is
+        # born on the configured birth egress, and the hub's network, which
+        # would fail to read, is never asked for.
         self.egress("ai-net-router")
         self.app.fail.add(f"get.netvm:{HUB}")
         r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-o1", "template": "ai-debian-13"})
-        self.assertEqual(r["error"], "birth egress could not be resolved")
-        self.assertNotIn("ai-hub-o1", {v.name for v in self.app.domains})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.app.domains["ai-hub-o1"].netvm.name, "ai-net-router")
 
     def test_a_birth_egress_that_is_not_enrolled_is_warned(self):
         self.egress("sys-firewall")
@@ -108,42 +128,24 @@ class RegistryFile(ProjectBase):
         self.egress("ai-net-router")
         self.assertEqual(findings(self.app)["birth egress"].status, "pass")
 
-    def test_an_unreadable_registry_refuses_every_create_that_needs_a_network(self):
-        pathlib.Path(gateways.GATEWAYS_PATH).write_text("{not json")
+    def test_an_unreadable_enrolment_refuses_every_create_that_needs_a_network(self):
         self.egress("ai-net-router")
+        self.app.fail.add("get.provides_network:ai-net-router")
         r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-new", "template": "ai-debian-13"})
         self.assertEqual(r["error"], "birth egress could not be resolved")
         r = self.lcall("qmcp.SpawnAIManagedQube", {"name": "ai-osint-new", "template": "ai-debian-13"})
         self.assertEqual(r["error"], "birth egress could not be resolved")
-        r = self.lcall("qmcp.SpawnAIManagedQube", {"name": "ai-osint-n2", "template": "ai-debian-13",
+        r = self.lcall("qmcp.SpawnAIManagedQube", {"name": "ai-osint-n5", "template": "ai-debian-13",
                                                    "netvm": "ai-net-router"})
         self.assertEqual(r["error"], "netvm must be an enrolled gateway")
         r = self.lcall("qmcp.CloneAIManagedQube", {"source": "ai-osint-w1", "name": "ai-osint-c1"})
         self.assertEqual(r["error"], "birth egress could not be resolved")
-        self.assertFalse({"ai-osint-n2", "ai-osint-c1"} & {v.name for v in self.app.domains})
+        self.assertFalse({"ai-osint-n5", "ai-osint-c1"} & {v.name for v in self.app.domains})
         # No network is still a network the hub may choose.
         r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-off", "template": "ai-debian-13",
                                                   "netvm": None})
         self.assertTrue(r["ok"], r)
         self.assertNotIn("ai-hub-new", self.app.domains)
-
-    def test_round_trip(self):
-        reg = {"sys-ai-tor": gateways.Gateway("sys-ai-tor", True, "Tor")}
-        gateways.save(reg)
-        back = gateways.load()
-        self.assertEqual((back["sys-ai-tor"].anonymising, back["sys-ai-tor"].label), (True, "Tor"))
-        # Root writes it; the services, a non-root dom0 user, must read it.
-        self.assertEqual(os.stat(gateways.GATEWAYS_PATH).st_mode & 0o777, 0o644)
-        # At the limit it saves; past it, and with a bad entry, nothing is written.
-        full = {f"gw{i}": gateways.Gateway(f"gw{i}") for i in range(gateways.MAX_GATEWAYS)}
-        gateways.save(full)
-        before = pathlib.Path(gateways.GATEWAYS_PATH).read_text()
-        for bad in (dict(full, extra=gateways.Gateway("extra")),
-                    {"x": gateways.Gateway("x", False, "a\nb")}):
-            with self.assertRaises(gateways.GatewaysUnreadable):
-                gateways.save(bad)
-            self.assertEqual(pathlib.Path(gateways.GATEWAYS_PATH).read_text(), before)
-
 
 # ======================================================================= who may be enrolled
 
@@ -172,21 +174,33 @@ class Enroll(ProjectBase):
         # A disposable router whose disposable template sits on a template the hub manages.
         dvmt = a.vm("dvm-on-hub-tpl", template=a.domains["ai-debian-13"], template_for_dispvms=True)
         a.vm("disp-gw", klass="DispVM", provides_network=True, template=dvmt)
+        # The operator tags every router outside AI space qmcp-use, so that
+        # qmcp-mgmt may read it; sys-untagged is the one left out.
+        for n in ("sys-ai-net", "sys-whonix", "sys-ai-tor", "sys-hub-tpl-gw",
+                  "sys-guarded-tpl-gw", "sys-no-marker", "sys-marker-off", "disp-gw"):
+            a.domains[n].tags.add("qmcp-use")
+        a.vm("sys-untagged", provides_network=True, netvm=fw, template=a.domains["debian-13"])
+
+    def refusal(self, name):
+        return fleet.gateway_refusal({v.name: v for v in self.app.domains}, name)
 
     def test_who_may_be_enrolled(self):
         for name in ("sys-ai-net", "sys-ai-tor", "sys-guarded-tpl-gw", "ai-net-router"):
-            self.assertIsNone(fleet.gateway_refusal({v.name: v for v in self.app.domains}, name), name)
+            self.assertIsNone(self.refusal(name), name)
+        self.app.domains["ai-gw-unbadged"].tags.add(core.USE_TAG)
         for name, why in [("no-such-qube", "no such qube"), ("personal", "does not provide network"),
                           (HUB, "does not provide network"), ("dom0", "no such qube"),
                           ("ai-gw-unbadged", "without qmcp-guarded"),
+                          ("sys-untagged", f"not tagged {core.USE_TAG}"),
                           ("sys-no-marker", "qubes-firewall"), ("sys-marker-off", "qubes-firewall"),
                           ("sys-whonix", "Whonix gateway"),
                           ("sys-hub-tpl-gw", "one the hub manages"),
                           ("disp-gw", "one the hub manages")]:
-            with self.assertRaises(fleet.RoleError, msg=name) as cm:
-                fleet.enroll_gateway(self.app, name)
-            self.assertIn(why, str(cm.exception), name)
-        self.assertEqual(set(gateways.load()), {"ai-net-router"})
+            self.assertIn(why, self.refusal(name) or "", name)
+        # Enrolled is the tag and a network; usable is that and no refusal,
+        # which `qmcp check` and the commands judge.
+        self.assertNotIn("sys-untagged", gateways.load(self.app))
+        self.assertIn("sys-no-marker", gateways.load(self.app))
 
     def test_the_hub_a_drop_box_or_a_project_member_is_never_a_gateway(self):
         a = self.app
@@ -198,16 +212,15 @@ class Enroll(ProjectBase):
         w._props["provides_network"] = True
         w.features["qubes-firewall"] = "1"
         for name, why in ((HUB, "is the hub"), ("ai-sink", "drop box"), ("ai-osint-w1", "member")):
-            with self.assertRaises(fleet.RoleError, msg=name) as cm:
-                fleet.enroll_gateway(self.app, name)
-            self.assertIn(why, str(cm.exception), name)
+            a.domains[name].tags.add(core.USE_TAG)
+            self.assertIn(why, self.refusal(name) or "", name)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
     def test_an_unreadable_hub_file_refuses_a_gateway_rather_than_enrolling_it(self):
         """`read_hub` answers None both for a file that is absent and for one it
         could not read, and `name == None` is false for every qube — so until
-        0.9.25 a hub qube that provides network could be enrolled while the hub
-        file was unreadable. The model-qube refusal beside it always refused.
+        0.9.25 a hub qube that provides network could pass while the hub file
+        was unreadable. The model-qube refusal beside it always refused.
 
         The teeth: the subject here IS the hub qube, with network, so the only
         thing that can refuse it is the hub read. Remove that check and this
@@ -216,85 +229,21 @@ class Enroll(ProjectBase):
         a = self.app
         a.domains[HUB]._props["provides_network"] = True
         a.domains[HUB].features["qubes-firewall"] = "1"
+        a.domains[HUB].tags.add(core.USE_TAG)
         hub_file = pathlib.Path(core.HUB_PATH)
         self.assertEqual(core.read_hub(), HUB)              # readable: refused as the hub
-        with self.assertRaises(fleet.RoleError) as cm:
-            fleet.enroll_gateway(a, HUB)
-        self.assertIn("is the hub", str(cm.exception))
+        self.assertIn("is the hub", self.refusal(HUB) or "")
         os.chmod(hub_file, 0o000)
         try:
             self.assertIsNone(core.read_hub())              # the fail-closed read
-            with self.assertRaises(fleet.RoleError) as cm:
-                fleet.enroll_gateway(a, HUB)
-            self.assertIn("cannot be read", str(cm.exception))
-            self.assertNotIn(HUB, gateways.load())
+            self.assertIn("cannot be read", self.refusal(HUB) or "")
             # The same answer the model-qube refusal gives, so the two agree.
             self.assertIn("cannot be read",
                           fleet.model_qube_refusal({v.name: v for v in a.domains}, HUB) or "")
         finally:
             os.chmod(hub_file, 0o644)
 
-    def test_enroll_set_remove(self):
-        self.assertIn("enrolled", fleet.enroll_gateway(self.app, "sys-ai-tor", True, "Tor, CH"))
-        with self.assertRaises(fleet.RoleError):
-            fleet.enroll_gateway(self.app, "sys-ai-tor")            # once
-        with self.assertRaises(fleet.RoleError):
-            fleet.enroll_gateway(self.app, "sys-ai-net", label="x" * 41)
-        fleet.set_gateway(self.app, "sys-ai-tor", anonymising=False, label="Tor")
-        g = gateways.load()["sys-ai-tor"]
-        self.assertEqual((g.anonymising, g.label), (False, "Tor"))
-        with self.assertRaises(fleet.RoleError):
-            fleet.set_gateway(self.app, "sys-ai-net", anonymising=True)    # not enrolled
-        self.assertIn("no longer enrolled", fleet.remove_gateway(self.app, "sys-ai-tor"))
-        self.assertNotIn("sys-ai-tor", gateways.load())
-
-    def test_a_gateway_in_use_cannot_be_removed(self):
-        # ai-net-router is on osint's list and under three qubes.
-        with self.assertRaises(fleet.RoleError) as cm:
-            fleet.remove_gateway(self.app, "ai-net-router")
-        self.assertIn("osint", str(cm.exception))
-        self.assertIn("ai-osint-w1", str(cm.exception))
-        self.assertIn("ai-net-router", gateways.load())
-
-    def test_removing_waits_for_every_user_one_at_a_time(self):
-        fleet.enroll_gateway(self.app, "sys-ai-net")
-        fleet.edit_project(self.app, "osint", networks=["ai-net-router", "sys-ai-net", "none"])
-        with self.assertRaises(fleet.RoleError) as cm:                # listed, nothing on it
-            fleet.remove_gateway(self.app, "sys-ai-net")
-        self.assertIn("osint", str(cm.exception))
-        fleet.edit_project(self.app, "osint", networks=["ai-net-router", "none"])
-        self.app.domains["ai-osint-w2"].netvm = self.app.domains["sys-ai-net"]
-        with self.assertRaises(fleet.RoleError) as cm:                # on it, listed by none
-            fleet.remove_gateway(self.app, "sys-ai-net")
-        self.assertIn("ai-osint-w2", str(cm.exception))
-        self.app.domains["ai-osint-w2"].netvm = None
-        self.app.fail.add("get.netvm:ai-osint-w2")                    # cannot tell: refused
-        with self.assertRaises(fleet.RoleError) as cm:
-            fleet.remove_gateway(self.app, "sys-ai-net")
-        self.assertIn("ai-osint-w2 (network unreadable)", str(cm.exception))
-        self.app.fail.clear()
-        self.assertIn("no longer enrolled", fleet.remove_gateway(self.app, "sys-ai-net"))
-
-    @unittest.skipIf(os.geteuid() == 0, "the root check only refuses non-root")
-    def test_the_gateway_commands_need_root(self):
-        from contextlib import redirect_stderr, redirect_stdout
-        from qmcp import cli
-        saved = cli._app
-        cli._app = lambda: self.app
-        try:
-            for argv in (["enroll", "sys-ai-net"], ["set", "ai-net-router", "--label", "x"],
-                         ["remove", "ai-net-router"]):
-                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                    with self.assertRaises(SystemExit) as cm:
-                        cli.main(["gateway", *argv])
-                self.assertIn("run as root", str(cm.exception.code), argv)
-        finally:
-            cli._app = saved
-        self.assertEqual(set(gateways.load()), {"ai-net-router"})
-
     def test_rows_show_what_is_wrong_and_the_whonix_mark(self):
-        fleet.enroll_gateway(self.app, "sys-ai-tor", True, "Tor")
-        fleet.enroll_gateway(self.app, "sys-ai-net")
         rows = {r["name"]: r for r in fleet.gateway_rows(self.app)}
         self.assertTrue(rows["sys-ai-tor"]["upstream_ignores_firewall"])      # 185
         self.assertEqual(rows["sys-ai-tor"]["upstream"], "sys-whonix")
@@ -317,27 +266,27 @@ class Check(ProjectBase):
         f = findings(self.app)["AI networks"]
         self.assertEqual(f.status, "fail")
         self.assertIn("ai-work2 on sys-firewall", f.detail)
-        self.assertIn("qmcp gateway enroll", f.detail)
+        self.assertIn(f"qvm-tags NAME add {core.USE_TAG}", f.detail)
 
-    def test_an_empty_registry_fails_every_networked_ai_qube(self):
-        # An upgrade starts with an empty registry.
-        pathlib.Path(gateways.GATEWAYS_PATH).unlink()
+    def test_no_enrolled_gateway_fails_every_networked_ai_qube(self):
+        # As on a fresh install, before the operator tags a router.
+        self.app.domains["ai-net-router"].tags.discard(core.USE_TAG)
         f = findings(self.app)
-        self.assertIn("no gateway enrolled", f["gateway registry"].detail)
+        self.assertIn("no gateway enrolled", f["enrolled gateways"].detail)
         self.assertEqual(f["AI networks"].status, "fail")
         for name in (LEAD, "ai-osint-w1", "ai-work", "ai-hubq"):
             self.assertIn(name, f["AI networks"].detail)
         self.assertNotIn("ai-net-router on", f["AI networks"].detail)    # a gateway's own upstream
 
-    def test_an_unreadable_registry_fails(self):
-        pathlib.Path(gateways.GATEWAYS_PATH).write_text("[]")
+    def test_an_unreadable_enrolment_fails(self):
+        self.app.fail.add("get.provides_network:ai-net-router")
         f = findings(self.app)
-        self.assertEqual(f["gateway registry"].status, "fail")
+        self.assertEqual(f["enrolled gateways"].status, "fail")
         self.assertEqual(fleet.overall(list(f.values())), "FAILED")
 
     def test_an_enrolled_gateway_that_stops_qualifying_fails(self):
         self.app.domains["ai-net-router"].tags.discard("qmcp-guarded")
-        f = findings(self.app)["gateway registry"]
+        f = findings(self.app)["enrolled gateways"]
         self.assertEqual(f.status, "fail")
         self.assertIn("ai-net-router", f.detail)
 
@@ -456,14 +405,12 @@ class Reads(ProjectBase):
         r = self.lcall("qmcp.GetPropertyAIManaged", {"name": "ai-osint-w2", "property": "netvm"})
         self.assertEqual(r["value"], "sys-ai-net")
 
-    def test_the_hub_reads_the_registry_and_a_lead_does_not(self):
-        self.enroll("sys-ai-net", anonymising=False, label="clearnet")
+    def test_the_hub_reads_the_enrolled_gateways_and_a_lead_does_not(self):
+        self.enroll("sys-ai-net")
         r = self.call("qmcp.GetPoolStats")
-        self.assertEqual(r["gateways"], [{"name": "ai-net-router", "anonymising": False, "label": ""},
-                                         {"name": "sys-ai-net", "anonymising": False,
-                                          "label": "clearnet"}])
+        self.assertEqual(r["gateways"], [{"name": "ai-net-router"}, {"name": "sys-ai-net"}])
         self.assertNotIn("gateways", self.lcall("qmcp.GetPoolStats"))
-        pathlib.Path(gateways.GATEWAYS_PATH).write_text("{")
+        self.app.fail.add("get.provides_network:sys-ai-net")
         self.assertIsNone(self.call("qmcp.GetPoolStats")["gateways"])   # never an empty list
 
     def test_a_lead_cannot_use_a_listed_network_that_is_not_enrolled(self):
@@ -497,25 +444,12 @@ class LeadFirewall(ProjectBase):
         self.assertNotIn("other", f["lead firewalls not accepted"].detail)   # no network: no firewall
         self.accept_current()
         self.assertNotIn("lead firewalls not accepted", findings(self.app))
-        self.assertEqual(findings(self.app)["lead firewalls"].status, "pass")
 
-    def test_drift_from_the_accepted_rules_fails(self):
+    def test_setting_the_model_writes_and_records_the_rules(self):
         fleet.set_lead_firewall(self.app, "osint", model="api.anthropic.com:443")
         self.assertEqual(self.rules(), ENDPOINT)
         p = projects.find(self.records(), "osint")
         self.assertEqual((p.model, list(p.lead_firewall)), ("api.anthropic.com:443", ENDPOINT))
-        self.assertEqual(findings(self.app)["lead firewalls"].status, "pass")
-        self.app.domains[LEAD].__dict__["_firewall"] = ["action=accept"]     # by hand in dom0
-        f = findings(self.app)["lead firewalls"]
-        self.assertEqual(f.status, "fail")
-        self.assertIn(LEAD, f.detail)
-
-    def test_an_unreadable_firewall_is_incomplete_never_green(self):
-        self.accept_current()
-        self.app.fail.add("admin.vm.firewall.Get")
-        f = findings(self.app)
-        self.assertEqual(f["lead firewalls"].status, "error")
-        self.assertNotEqual(fleet.overall(list(f.values())), "GREEN")
 
     def test_set_rules_and_refuse_bad_ones_before_writing(self):
         fleet.set_lead_firewall(self.app, "osint", rules=["action=accept proto=tcp dsthost=1.2.3.4 "
@@ -637,14 +571,6 @@ class FirewallProposals(ProjectBase):
         self.assertEqual(list(projects.find(self.records(), "osint").lead_firewall), ENDPOINT)
         self.assertEqual(self.app.domains[LEAD].__dict__["_firewall"], ENDPOINT)
 
-    def test_a_proposal_stored_by_0_9_20_still_reads_back(self):
-        # Fields added in 0.9.21 join the normal form only when given.
-        old = {"type": "project-lead", "title": "t", "project": "osint", "remove": False,
-               "lead": {"from": "template", "qube": "ai-debian-13"}, "lead_netvm": None,
-               "lead_name": "ai-osint-lead2", "keep_old": True}
-        self.assertEqual(proposals.normalise(old), old)
-        self.assertEqual(proposals.normalise(dict(old, add_old_network=False)), old)
-
     def test_rules_from_the_hub_are_checked_before_they_are_stored(self):
         for rules in (["action=accept comment=x"], [], ["action=drop"] * 33, "action=drop"):
             r = self.submit({"type": "project-firewall", "title": "t", "project": "osint",
@@ -655,8 +581,8 @@ class FirewallProposals(ProjectBase):
 # ======================================================================= the pre-commit audit
 
 class AuditFixes(ProjectBase):
-    """Regression tests for the M3a audit (2026-10-04). Each fails on the code as
-    it stood before its fix."""
+    """Regression tests for gateways. Each fails on the code as it stood
+    before its fix."""
 
     def spy_firewall_set(self, name):
         """Record the qube's tags at each admin.vm.firewall.Set dom0 sends it."""
@@ -777,10 +703,12 @@ class AuditFixes(ProjectBase):
     # A record that would not validate is refused before the old lead is touched
     def test_adding_a_ninth_network_is_refused_before_the_old_lead_is_demoted(self):
         for i in range(6):
-            self.app.vm(f"gw{i}", provides_network=True, features={"qubes-firewall": "1"})
+            self.app.vm(f"gw{i}", provides_network=True, features={"qubes-firewall": "1"},
+                        tags={"qmcp-use"})
             self.enroll(f"gw{i}")
         fleet.edit_project(self.app, "osint", networks=["ai-net-router", "none"] + [f"gw{i}" for i in range(6)])
-        self.app.vm("gw-old", provides_network=True, features={"qubes-firewall": "1"})
+        self.app.vm("gw-old", provides_network=True, features={"qubes-firewall": "1"},
+                        tags={"qmcp-use"})
         self.enroll("gw-old")
         self.app.domains[LEAD].netvm = self.app.domains["gw-old"]
         before = self.tags(LEAD)
@@ -792,23 +720,10 @@ class AuditFixes(ProjectBase):
         self.assertEqual(projects.find(self.records(), "osint").lead, LEAD)
 
     # The gateway commands wait for a create in flight
-    def test_gateway_commands_hold_the_create_lock(self):
-        from qmcp import budget
-        held = budget.acquire_create_lock()
-        try:
-            for call in (lambda: fleet.enroll_gateway(self.app, "ai-gw-unbadged"),
-                         lambda: fleet.set_gateway(self.app, "ai-net-router", label="x"),
-                         lambda: fleet.remove_gateway(self.app, "ai-net-router")):
-                with self.assertRaises(fleet.RoleError) as cm:
-                    call()
-                self.assertIn("create is in progress", str(cm.exception))
-        finally:
-            import os
-            os.close(held)
-
     # No network moves, a promoted lead's included
     def test_a_promoted_lead_keeps_its_network_or_loses_it(self):
-        self.app.vm("gw-b", provides_network=True, features={"qubes-firewall": "1"})
+        self.app.vm("gw-b", provides_network=True, features={"qubes-firewall": "1"},
+                        tags={"qmcp-use"})
         self.enroll("gw-b")
         with self.assertRaises(fleet.RoleError) as cm:
             fleet.create_project(self.app, "prom", "promote", "ai-hubq", networks=["none"], quota="1G",
@@ -863,17 +778,6 @@ class AuditFixes(ProjectBase):
             with self.assertRaises(proposals.Invalid, msg=extra):
                 proposals.normalise({"type": "project-firewall", "title": "t", "project": "osint",
                                      **extra})
-
-    def test_a_proposal_stored_by_0_9_20_reads_back_pending(self):
-        # The bytes a 0.9.20 store held for a lead change are what this one
-        # writes for it; its file loads, in normal form, and stays pending.
-        pid, _, _ = proposals.submit(proposals.normalise({
-            "type": "project-lead", "title": "t", "project": "osint", "keep_old": True,
-            "lead": {"from": "template", "qube": "ai-debian-13"}, "lead_name": "ai-osint-lead2"}), HUB)
-        e = [x for x in proposals.entries() if x.id == pid][0]
-        self.assertIsNone(e.problem)
-        self.assertNotIn("model", e.proposal)
-        self.assertEqual(proposals.show(self.app, pid)["state"], "pending")
 
 
 # ======================================================================= the firewall module
@@ -938,23 +842,6 @@ class FirewallWrites(unittest.TestCase):
         firewall.restore_rules(_Qubesd(), "x", ["action=drop"])
         with self.assertRaises(firewall.FirewallError):
             firewall.restore_rules(_Qubesd(other=["action=accept"]), "x", ["action=drop"])
-
-
-class RegistryReadErrors(unittest.TestCase):
-    def test_every_read_or_parse_error_is_unreadable(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as d:
-            path = pathlib.Path(d) / "gateways.json"
-            for data in (b"\xff\xfe not utf-8", b"[" * 100000):
-                path.write_bytes(data)
-                with self.assertRaises(gateways.GatewaysUnreadable, msg=data[:8]):
-                    gateways.load(str(path))
-                self.assertEqual(gateways.enrolled_names(str(path)), frozenset())
-            path.unlink()
-            path.mkdir()                                      # there, and not readable as a file
-            with self.assertRaises(gateways.GatewaysUnreadable):
-                gateways.load(str(path))
-            self.assertEqual(gateways.enrolled_names(str(path)), frozenset())
 
 
 if __name__ == "__main__":

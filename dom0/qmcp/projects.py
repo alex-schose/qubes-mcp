@@ -4,7 +4,7 @@ Sixteen slots, p00 to p15. p00 holds the hub's own working qubes. p01 to p15
 are projects: one lead, its workers, and optionally a dump sink. A slot lives
 in two places, and the two must agree:
 
-- the BADGES dom0 writes on qubes, which the static rulebook matches:
+- the BADGES qmcp-mgmt writes on qubes, which the static rulebook matches:
     qmcp-proj-pNN               a member (a project's worker, or a hub qube in p00)
     qmcp-lead + qmcp-lead-pNN   the project's lead, which wears no member badge
     qmcp-dump-pNN               the slot's dump sink (with ai-dump; never in AI space)
@@ -16,24 +16,17 @@ in two places, and the two must agree:
   templates, the worker networks, the disk quota, the dump sink's name, and,
   once set, the lead's model: a remote endpoint (`model`) or a self-hosted model
   qube (`model_qube`), never both; and the firewall the operator accepted for
-  the lead (`lead_firewall`); and, for an anonymous project (0.9.23), `anonymous`,
-  `hidden` when the hub may not see it, and the operator's private `note`; and
-  `audit`, where the project's audit lines go when not to disk (`ram` or `off`,
-  `qmcp project audit`; 0.9.33). Those keys are written only when set, so a
-  record without them stays in the format of 0.9.18 to 0.9.20.
+  the lead (`lead_firewall`). Those keys are written only when set, so a
+  record without them stays in the older format. A record written by 1.x may
+  still carry `anonymous`, `hidden` and `note` (anonymous and hidden projects,
+  which are gone) and `audit` (a project's own audit mode: an install has one
+  mode now): they are read and dropped, and the next save leaves them out.
 
-Four more badges carry an anonymous project (0.9.23): `qmcp-anon` on its lead
-and every member (the anonymity gate watches it, `qmcp.anon`),
-`qmcp-hubblind` on every qube of a hidden one (the rulebook keeps the hub out,
-and the services leave it out of the hub's reads), `qmcp-blocked`, which the
-gate puts on the lead and members of a project it stopped (the rulebook
-refuses every call into it), and `qmcp-stopped` on each of those it knows to
-be down. An anonymous project's label is random, picked by dom0, so a name an agent
-leaks links to nothing; the operator tells projects apart by the note, which
-only the window and the `qmcp` command show.
+One more badge, `qmcp-blocked`, goes on a qube while it is born and while it
+is revoked: the rulebook refuses every call into a blocked qube.
 
-The record file is root-owned. The operator's `qmcp project` commands write
-it, under a lock and by atomic rename (the installer writes it empty); the
+The record file lives in qmcp-mgmt. The operator's `qmcp project` commands write
+it, under a lock and by atomic rename (qmcp setup writes it empty); the
 services only read it. Every
 reader fails closed: a file that exists but cannot be read or validated means
 that no lead is recognised, so every lead's call is refused (the hub's creates
@@ -44,7 +37,8 @@ A project's name space is the hub's name prefix, its label and a dash
 inside a label, no project's space can contain another's, and the hub is
 refused names inside any of them. A lead therefore collides only with its own
 workers, or with a qube the operator named inside its space or moved out of
-it, which `qmcp check` lists.
+it: an accepted residual, which the operator ends by giving such a qube a
+name outside the space.
 """
 from __future__ import annotations
 
@@ -54,7 +48,7 @@ import os
 import re
 import tempfile
 
-from qmcp import firewall
+from qmcp import firewall, names
 
 SLOTS = tuple(f"p{n:02d}" for n in range(16))
 HUB_SLOT = "p00"
@@ -64,25 +58,21 @@ PROJECTS_PATH = "/etc/qmcp/projects.json"
 LOCK_PATH = "/run/qmcp/projects.lock"
 VERSION = 1
 
-LEAD = "qmcp-lead"
-MEMBER_PREFIX = "qmcp-proj-"
-LEAD_PREFIX = "qmcp-lead-"
-DUMP_PREFIX = "qmcp-dump-"
-MODEL_PREFIX = "qmcp-model-"
-DROP_BOX = "ai-dump"
-#: An anonymous project's lead and members (the gate watches them).
-ANON = "qmcp-anon"
-#: Every qube of a hidden anonymous project: the hub may not reach or see it.
-HUBBLIND = "qmcp-hubblind"
-#: A qube the anonymity gate stopped: the rulebook refuses every call into it.
-BLOCKED = "qmcp-blocked"
-#: A blocked qube the gate stopped for a violation and knew to be down. While
-#: its project is unsound the gate kills it again whenever it finds it running.
-STOPPED = "qmcp-stopped"
+LEAD = names.badge("lead")
+MEMBER_PREFIX = names.badge("proj-")
+LEAD_PREFIX = names.badge("lead-")
+DUMP_PREFIX = names.badge("dump-")
+MODEL_PREFIX = names.badge("model-")
+DROP_BOX = names.DROP_BOX
+#: A qube being born or revoked: the rulebook refuses every call into it.
+BLOCKED = names.badge("blocked")
+#: Record keys a 1.x record may carry for anonymous and hidden projects and
+#: for a project's own audit mode, which are gone: read and dropped.
+LEGACY_KEYS = frozenset({"anonymous", "hidden", "note", "audit"})
 #: The port a lead reaches its slot's model qube on (the rulebook's A6 lines).
 MODEL_PORT = 11434
 
-_SLOT_BADGE_RE = re.compile(r"\Aqmcp-(proj|lead|dump|model)-(p[0-9]{2})\Z")
+_SLOT_BADGE_RE = re.compile(r"\A" + re.escape(names.NS) + r"(proj|lead|dump|model)-(p[0-9]{2})\Z")
 LABEL_RE = re.compile(r"\A[a-z0-9]{1,8}\Z")
 #: Labels a command could not tell from a slot or a keyword.
 _RESERVED_LABEL_RE = re.compile(r"\Ap[0-9]{2}\Z")
@@ -91,14 +81,6 @@ HUB_LABEL = "hub"
 RESERVED_LABELS = frozenset({"none", HUB_LABEL})
 _QUBE_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9_.-]{0,30}\Z")
 
-#: Where a project's audit lines go (`qmcp project audit`): `disk` is never
-#: stored, so a record without the key is a project on disk.
-AUDIT_MODES = ("disk", "ram", "off")
-
-#: A random label is this long: 36^7 names after its first letter.
-RANDOM_LABEL_LEN = 8
-MAX_NOTE = 80
-_NOTE_RE = re.compile(r"\A[\x20-\x7e]{1,%d}\Z" % MAX_NOTE)
 MAX_TEMPLATES = 16
 MAX_NETWORKS = 8
 #: A quota past any disk (1 EiB): bigger numbers would only overflow arithmetic.
@@ -163,38 +145,14 @@ def valid_qube_name(name) -> bool:
     return isinstance(name, str) and _QUBE_RE.match(name) is not None
 
 
-def note_refusal(note) -> str | None:
-    """None if `note` may be an anonymous project's private note, else why not.
-    Printable ASCII, so no line break or bidi control ever reaches the window."""
-    if not isinstance(note, str) or not _NOTE_RE.match(note):
-        return f"a note is 1-{MAX_NOTE} printable ASCII characters"
-    return None
-
-
-def random_label(taken, prefix: str = "ai-") -> str:
-    """A label no project has, for an anonymous project: a letter, then
-    lowercase letters and digits, so its dump sink `<label>-dump` is a qube
-    name, and never one that starts with the reserved name prefix."""
-    import secrets
-    first, rest = "abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz0123456789"
-    while True:
-        label = secrets.choice(first) + "".join(secrets.choice(rest)
-                                                for _ in range(RANDOM_LABEL_LEN - 1))
-        if label not in taken and label_refusal(label) is None \
-                and not f"{label}-dump".startswith(prefix):
-            return label
-
-
 class Project:
     """One slot's record. p00 carries only `dump`."""
 
     __slots__ = ("slot", "label", "lead", "templates", "networks", "quota", "dump",
-                 "model", "lead_firewall", "model_qube", "anonymous", "hidden", "note",
-                 "audit")
+                 "model", "lead_firewall", "model_qube")
 
     def __init__(self, slot, label=None, lead=None, templates=(), networks=(), quota=None,
-                 dump=None, model=None, lead_firewall=None, model_qube=None,
-                 anonymous=False, hidden=False, note=None, audit="disk"):
+                 dump=None, model=None, lead_firewall=None, model_qube=None):
         self.slot, self.label, self.lead = slot, label, lead
         self.templates = tuple(templates)
         self.networks = tuple(networks)
@@ -202,16 +160,6 @@ class Project:
         self.model = model
         self.lead_firewall = None if lead_firewall is None else tuple(lead_firewall)
         self.model_qube = model_qube
-        self.anonymous = bool(anonymous)
-        self.hidden = bool(anonymous and hidden)
-        self.note = note
-        self.audit = audit
-
-    def badges(self) -> set:
-        """The badges every lead and member of this project wears besides its
-        slot badges: `qmcp-anon` for an anonymous one, and `qmcp-hubblind` for
-        a hidden one."""
-        return ({ANON} if self.anonymous else set()) | ({HUBBLIND} if self.hidden else set())
 
     def space(self, prefix: str) -> str:
         """The project's name space, e.g. `ai-osint-`."""
@@ -231,14 +179,6 @@ class Project:
             out["lead_firewall"] = list(self.lead_firewall)
         if self.model_qube is not None:
             out["model_qube"] = self.model_qube
-        if self.anonymous:
-            out["anonymous"] = True
-        if self.hidden:
-            out["hidden"] = True
-        if self.note is not None:
-            out["note"] = self.note
-        if self.audit != "disk":
-            out["audit"] = self.audit
         return out
 
     def __repr__(self):
@@ -261,8 +201,8 @@ def _validate_slot(slot: str, entry) -> Project:
             raise _bad(f"{slot}: bad dump")
         return Project(slot, dump=dump)
     want = {"label", "lead", "templates", "networks", "quota", "dump"}
-    optional = {"model", "lead_firewall", "model_qube", "anonymous", "hidden", "note", "audit"}
-    if not want <= set(entry) <= want | optional:
+    optional = {"model", "lead_firewall", "model_qube"}
+    if not want <= set(entry) - LEGACY_KEYS <= want | optional:
         raise _bad(f"{slot}: keys must be {sorted(want)}, and optionally {sorted(optional)}")
     label = entry["label"]
     if label_refusal(label):
@@ -301,20 +241,8 @@ def _validate_slot(slot: str, entry) -> Project:
         raise _bad(f"{slot}: bad model_qube")
     if model is not None and model_qube is not None:
         raise _bad(f"{slot}: a lead's model is an endpoint or a model qube, not both")
-    # Written only when true, so a present key is never false.
-    anonymous, hidden, note = entry.get("anonymous"), entry.get("hidden"), entry.get("note")
-    if anonymous is not None and anonymous is not True:
-        raise _bad(f"{slot}: anonymous is true, or absent")
-    if hidden is not None and (hidden is not True or anonymous is not True):
-        raise _bad(f"{slot}: hidden is true, and only on an anonymous project")
-    if note is not None and (anonymous is not True or note_refusal(note)):
-        raise _bad(f"{slot}: note is 1-{MAX_NOTE} printable characters, on an anonymous project")
-    # Written only when not disk, so a present key is ram or off.
-    audit = entry.get("audit", "disk")
-    if "audit" in entry and audit not in ("ram", "off"):
-        raise _bad(f"{slot}: audit is ram or off, or absent")
     return Project(slot, label, lead, templates, networks, quota, dump, model, lead_firewall,
-                   model_qube, anonymous is True, hidden is True, note, audit)
+                   model_qube)
 
 
 def parse(text: str) -> dict:
@@ -354,6 +282,24 @@ def load(path: str | None = None) -> dict:
     if len(text) > 1024 * 1024:
         raise _bad("file too large")
     return parse(text)
+
+
+def off_disk_asks(path: str | None = None) -> list:
+    """(slot, label) of every record that still carries 1.x's own audit mode
+    `ram` or `off`, which this release drops: those lines now go wherever the
+    install's mode sends them. Read raw, since a save drops the key; a file
+    that does not read or parse gives [] (the records item reports it)."""
+    path = PROJECTS_PATH if path is None else path
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.loads(fh.read(1024 * 1024 + 1))
+    except (OSError, ValueError, RecursionError):
+        return []
+    slots = data.get("slots") if isinstance(data, dict) else None
+    if not isinstance(slots, dict):
+        return []
+    return [(slot, entry.get("label")) for slot, entry in sorted(slots.items())
+            if isinstance(entry, dict) and entry.get("audit") in ("ram", "off")]
 
 
 def by_lead(projects: dict, name: str):
@@ -417,19 +363,17 @@ class Locked:
         return False
 
 
-def save(projects: dict, path: str | None = None) -> None:
-    """Validate, then replace the file atomically (same directory, fsync, rename)."""
-    path = PROJECTS_PATH if path is None else path
-    text = dump_json(projects)
-    parse(text)
-    directory = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".projects.", dir=directory)
+def write_atomic(path: str, text: str, mode: int = 0o600) -> None:
+    """Replace the file at `path` with `text` in one rename: a temporary file
+    in the same directory, fsync, then the rename. Leaves no temporary file
+    behind when it raises."""
+    fd, tmp = tempfile.mkstemp(prefix=".qmcp-", dir=os.path.dirname(path) or ".")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -437,3 +381,10 @@ def save(projects: dict, path: str | None = None) -> None:
         except OSError:
             pass
         raise
+
+
+def save(projects: dict, path: str | None = None) -> None:
+    """Validate, then replace the file atomically (`write_atomic`)."""
+    text = dump_json(projects)
+    parse(text)
+    write_atomic(PROJECTS_PATH if path is None else path, text)

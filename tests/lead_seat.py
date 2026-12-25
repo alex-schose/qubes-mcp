@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lead seat: projects from inside a project's lead, against a real dom0.
+"""Lead seat: projects from inside a project's lead, against a real qmcp-mgmt.
 
 Run it IN A LEAD, from the public tree (tests/project_suite.py ships it there
 from the hub and starts it):
@@ -19,14 +19,14 @@ lead itself must have no network. `--foreign-model` names another project's
 model qube, which must be refused, from the lead and from inside a worker.
 
 Every call goes through the shipped client and real qrexec, so the chain is
-the lead's own: the client, the lead's slot lines in the policy, the dom0
-library reading the lead's project record, the platform. Then the suite runs
+the lead's own: the client, the lead's slot lines in the policy, the library in
+qmcp-mgmt reading the lead's project record, the platform. Then the suite runs
 probes as root inside its own workers, the way a compromised worker would.
 
 The project should have a quota of 11 GiB plus room for one standalone worker
 (its approved template's root and 2 GiB: 33 GiB for a 20 GiB root), two named
 worker networks, an approved disposable template, and nothing in it yet; the suite
-reads its prefix, templates, networks and dump sink from qubes_get_pool_stats.
+reads its prefix, templates, networks and dump sink from qubes_overview.
 Fixtures are named `<project prefix>st<run id>-*`; the suite refuses to start
 if any such qube exists and removes only what it created.
 
@@ -49,10 +49,13 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from qubes_mcp import tools  # noqa: E402
+from qubes_mcp import qrexec, tools  # noqa: E402
 
 CLIENT = "/usr/lib/qubes/qrexec-client-vm"
+#: The qmcp-mgmt this lead calls (QUBES_MCP_MGMT for instance N), as its server finds it.
+MGMT = qrexec.mgmt()
 GiB = 1024 ** 3
+PRIVATE_CAP_GIB = 10          # the per-qube cap the quota probe sizes under (--private-cap-gib)
 #: The port a lead reaches its model qube on.
 MODEL_PORT = 11434
 RUN = "".join(random.choice(string.ascii_lowercase) for _ in range(3))
@@ -63,6 +66,12 @@ created: list = []
 def call(tool, **args):
     t = tools.TOOLS[tool]
     return t.handler(tools.validate_arguments(t, args))
+
+
+def power(name):
+    """The qube's power state, or None when it does not read."""
+    return call("qubes_props_get", name=name, properties=["power_state"]).get(
+        "values", {}).get("power_state")
 
 
 def check(name, ok, detail=""):
@@ -110,7 +119,7 @@ def refused_by_policy(name, target, service, payload=b""):
 
 def wait_power(name, want, tries=30):
     for _ in range(tries):
-        if call("qubes_state", name=name).get("power_state") == want:
+        if power(name) == want:
             return True
         time.sleep(2)
     return False
@@ -123,15 +132,19 @@ def worker_probes(worker, lead, peer, hub, others, models=()):
     fails too."""
     probes = [
         ("CONTROL: an allowed call from the worker succeeds", "@default", "qubes.GetDate", True),
-        ("worker copies a file to its lead", lead, "qubes.Filecopy", False),
-        ("worker opens a URL in its lead", lead, "qubes.OpenURL", False),
-        ("worker drives exec in its lead", lead, "qmcp.RunInAIManaged", False),
-        ("worker calls a qmcp service", "dom0", "qmcp.ListAIManagedQubes", False),
+        # A copy or an open into the lead or the hub takes the operator's dialog, as in
+        # stock Qubes (an unattended probe would raise it): these are the refused services.
+        ("worker runs a shell in its lead", lead, "qubes.VMShell", False),
+        ("worker opens a TCP connection into its lead", lead, "qubes.ConnectTCP+22", False),
+        ("worker calls a qmcp service", MGMT, "qmcp.ListAIManagedQubes", False),
+        ("worker calls a qmcp service in dom0", "dom0", "qmcp.ListAIManagedQubes", False),
+        ("worker runs a command in qmcp-mgmt", MGMT, "qubes.VMShell", False),
+        ("worker copies a file into qmcp-mgmt", MGMT, "qubes.Filecopy", False),
         ("worker calls the Admin API", "dom0", "admin.vm.List", False),
         ("worker raw @dispvm shell", "@dispvm", "qubes.VMShell", False),
-        ("worker reaches the hub", hub, "qubes.OpenURL", False),
-        ("worker drives exec in a peer", peer, "qmcp.RunInAIManaged", False),
-    ] + [(f"worker drives exec in {o}", o, "qmcp.RunInAIManaged", False) for o in others] \
+        ("worker runs a shell in the hub", hub, "qubes.VMShell", False),
+        ("worker runs a shell in a peer", peer, "qubes.VMShell", False),
+    ] + [(f"worker runs a shell in {o}", o, "qubes.VMShell", False) for o in others] \
       + [(f"worker connects to the model qube {m}", m, f"qubes.ConnectTCP+{MODEL_PORT}", "policy")
          for m in models]
     lines = ["set +e"]
@@ -164,16 +177,21 @@ def main() -> int:
     ap.add_argument("--guarded", default=os.environ.get("QMCP_SEAT_GUARDED", "ai-net-router"))
     ap.add_argument("--hub", default="mcp-control")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--private-cap-gib", type=int,
+                    default=int(os.environ.get("QMCP_SEAT_PRIVATE_CAP_GIB", "10")),
+                    help="the install's per-qube private cap, for the quota probe")
     ap.add_argument("--model-qube", help="the project's self-hosted model qube")
     ap.add_argument("--model", default="qwen2.5:0.5b", help="the model it serves")
     ap.add_argument("--foreign-model", action="append", default=[],
                     help="another project's model qube, which must be refused")
     args = ap.parse_args()
+    global PRIVATE_CAP_GIB
+    PRIVATE_CAP_GIB = args.private_cap_gib
     t0 = time.monotonic()
     lead = os.uname().nodename
 
     # ------------------------------------------------------------ the project
-    stats = call("qubes_get_pool_stats")
+    stats = call("qubes_overview")
     if not check("pool stats answer with the project", stats.get("ok") is True and "project" in stats,
                  json.dumps(stats)[:300]):
         return report(t0, args.keep)
@@ -210,10 +228,6 @@ def main() -> int:
         r = call("qubes_props_get", name=other, properties=["memory"])
         check(f"{other} reads like a name that does not exist", r == missing and r.get("ok") is False,
               f"{r} vs {missing}")
-    # The rulebook has no event line for leads, so the call never reaches dom0.
-    r = call("qubes_events", duration=1)
-    check("no event stream for a lead (refused by the rulebook)",
-          r == {"ok": False, "error": "not found or refused"}, json.dumps(r))
 
     # ------------------------------------------------------------ creates
     r = call("qubes_spawn", name="ai-zz-outside", template=appvm_template)
@@ -275,13 +289,15 @@ def main() -> int:
     # A file that exists: a missing path fails before any copy is attempted.
     src = "/tmp/qmcp-lead-seat.txt"
     call("qubes_run", name=w1, cmd=f"echo lead-seat-{RUN} > {src}", shell=True, timeout=30)
-    r = call("qubes_copy", source=w1, target=w2, path=src, timeout=60)
-    check("copy between the project's workers, no dialog", r.get("ok") is True, json.dumps(r)[:200])
+    r = call("qubes_run", name=w1, cmd=["qvm-copy-to-vm", w2, src], timeout=60)
+    check("copy between the project's workers, no dialog",
+          r.get("ok") is True and r.get("rc") == 0, json.dumps(r)[:200])
     r = call("qubes_run", name=w2, cmd=["cat", f"/home/user/QubesIncoming/{w1}/qmcp-lead-seat.txt"], timeout=30)
     check("the copy arrived", r.get("stdout", "").strip() == f"lead-seat-{RUN}", json.dumps(r)[:200])
     if dump:
-        r = call("qubes_copy", source=w1, target=dump, path=src, timeout=60)
-        check("copy into the project's dump sink, no dialog", r.get("ok") is True, json.dumps(r)[:200])
+        r = call("qubes_run", name=w1, cmd=["qvm-copy-to-vm", dump, src], timeout=60)
+        check("copy into the project's dump sink, no dialog",
+              r.get("ok") is True and r.get("rc") == 0, json.dumps(r)[:200])
     else:
         not_run("copy into the dump sink", "the project has no dump sink")
     for other in args.other:
@@ -301,18 +317,20 @@ def main() -> int:
     model_section(args, stats, w1)
 
     # ------------------------------------------------------------ raw from the lead
-    rc, out = raw("@adminvm", "qmcp.GetPoolStats")
+    rc, out = raw(MGMT, "qmcp.GetPoolStats")
     check("CONTROL: the lead's own call succeeds raw", rc == 0 and b'"ok": true' in out, f"rc={rc}")
     refused_raw("raw admin.vm.List from the lead", "@adminvm", "admin.vm.List")
+    refused_raw("raw qmcp service in dom0 from the lead (1.x's path)", "@adminvm", "qmcp.GetPoolStats", b"{}")
+    refused_raw("raw shell into qmcp-mgmt from the lead", MGMT, "qubes.VMShell", b"true\n")
+    refused_raw("raw Admin API on qmcp-mgmt from the lead", MGMT, "admin.vm.List")
     refused_raw("raw policy.Get from the lead", "@adminvm", "policy.Get")
-    refused_raw("raw event stream from the lead", "@adminvm", "qmcp.AIManagedEvents", b'{"duration": 1}')
-    refused_raw("raw proposal from the lead", "@adminvm", "qmcp.SubmitProposal",
+    refused_raw("raw proposal from the lead", MGMT, "qmcp.SubmitProposal",
                 b'{"type":"project-delete","title":"x","project":"p01"}')
-    refused_raw("raw proposal states from the lead", "@adminvm", "qmcp.ProposalStatus", b"{}")
+    refused_raw("raw proposal states from the lead", MGMT, "qmcp.ProposalStatus", b"{}")
     refused_raw("raw tag.Set on its own worker", w1, "admin.vm.tag.Set+qmcp-lead")
-    refused_raw("raw exec into the hub", args.hub, "qmcp.RunInAIManaged", b'{"cmd":["true"]}')
-    refused_raw("raw exec into a guarded qube", args.guarded, "qmcp.RunInAIManaged", b'{"cmd":["true"]}')
-    rc, out = raw("@adminvm", "qmcp.SetPropertyAIManaged", b'{"name":"' + b"x" * 70000 + b'"}')
+    refused_raw("raw shell into the hub", args.hub, "qubes.VMShell", b"true\n")
+    refused_raw("raw shell into a guarded qube", args.guarded, "qubes.VMShell", b"true\n")
+    rc, out = raw(MGMT, "qmcp.SetPropertyAIManaged", b'{"name":"' + b"x" * 70000 + b'"}')
     check("an oversized request is refused before parsing", b"request too large" in out, f"{out[:120]!r}")
 
     # ------------------------------------------------------------ clone, disposables, quota
@@ -351,16 +369,24 @@ def main() -> int:
         if r.get("ok"):
             created.append(f"{base}-sc")
     if dvmt:
-        r = call("qubes_run_disposable", template=dvmt, cmd=["id", "-u"], timeout=120)
-        check("run in a disposable from an approved disposable template",
-              r.get("ok") and r.get("stdout", "").strip() == "0", json.dumps(r)[:200])
+        r = call("qubes_spawn_disposable", template=dvmt)
+        if check("a disposable from an approved disposable template", r.get("ok") is True,
+                 json.dumps(r)[:200]):
+            dn = r["name"]
+            r = call("qubes_run", name=dn, cmd=["id", "-u"], timeout=120)
+            check("run in a disposable from an approved disposable template",
+                  r.get("ok") and r.get("stdout", "").strip() == "0", json.dumps(r)[:200])
+            r = call("qubes_shutdown", name=dn, force=True)
+            check("the lead kills its disposable", r.get("ok") is True, json.dumps(r)[:200])
     else:
         not_run("disposable from an approved template", "no disposable template on the list")
-    # Sized past the quota but under the per-qube cap (10 GiB by default), so
-    # only the quota can refuse it; with more headroom than that, no probe can.
-    stats = call("qubes_get_pool_stats")
+    # Sized past the quota but under the per-qube cap (10 GiB by default;
+    # --private-cap-gib names the install's), so only the quota can
+    # refuse it; with more headroom than that, no probe can.
+    stats = call("qubes_overview")
     over = stats.get("ai_managed_bytes_headroom", 0) + GiB
-    if over > 8 * GiB:
+    cap = PRIVATE_CAP_GIB
+    if over > (cap - 2) * GiB:
         not_run("a create past the project's quota is refused",
                 f"{over / GiB:.0f} GiB would also pass the per-qube cap; give the project less headroom")
     else:
@@ -468,8 +494,8 @@ def model_section(args, stats, worker):
         except ProcessLookupError:
             pass
     refused_by_policy("raw TCP to the model qube on another port", mq, "qubes.ConnectTCP+22")
-    refused_by_policy("raw exec into the model qube", mq, "qmcp.RunInAIManaged", b'{"cmd":["true"]}')
-    refused_by_policy("raw copy into the model qube", mq, "qubes.Filecopy")
+    refused_by_policy("raw shell into the model qube", mq, "qubes.VMShell", b"true\n")
+    refused_by_policy("raw shell in the model qube", mq, "qubes.VMShell")
     for other in args.foreign_model:
         refused_by_policy(f"raw TCP to {other}, another project's model qube", other,
                           f"qubes.ConnectTCP+{MODEL_PORT}")

@@ -10,12 +10,14 @@ project's lead; an agent reaches it over stdio, often through SSH.
   duplicate of the original stdout. A foreign line on stdout would corrupt the
   client's stream; this makes one impossible rather than unlikely.
 - tools/call runs on worker threads: the tools that may run for a long time
-  (a command or a copy in a qube, a disposable's run, an events window, a
-  create, a start) on a pool of 8, everything else on a pool of its own, so
+  (a command in a qube, a create, a start) on a pool of 8, everything else on a pool of its own, so
   long calls never hold up a list, a state read, a shutdown or a kill here.
-  dom0 still caps the hub at 8 calls of its own at once, so 8 events windows
-  or creates in flight make it refuse a ninth call as busy. Everything else is
+  qmcp-mgmt still caps the hub at 8 calls of its own at once, so 8 long calls
+  in flight make it refuse a ninth call as busy. Everything else is
   answered on the reader thread.
+- initialize answers with `instructions` (tools.INSTRUCTIONS: what qmcp is,
+  what to call first, reach, dialogs, cleaning up), and tools/list gives each
+  tool's annotations to the protocol versions that define them.
 - A tool result with "ok": false is a normal result (isError false): the agent
   has to read the refusal. Only an exception inside a handler gives isError
   true, with the fixed text "internal error"; the traceback goes to stderr.
@@ -25,12 +27,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-import signal
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import BinaryIO, Callable, Optional, Union
+from typing import BinaryIO, Callable, Optional
 
 from qubes_mcp import __version__, tools
 
@@ -41,22 +42,22 @@ SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_VERSION = SUPPORTED_VERSIONS[0]
 # Protocol versions whose tool results may carry structuredContent.
 STRUCTURED_VERSIONS = frozenset({"2025-06-18"})
+# Protocol versions whose Tool has `annotations` (ToolAnnotations: readOnlyHint,
+# destructiveHint, idempotentHint, openWorldHint); 2024-11-05 has none. Every
+# supported version has the initialize result's `instructions`.
+ANNOTATED_VERSIONS = frozenset({"2025-06-18", "2025-03-26"})
 WORKERS = 8
 #: The tools that may run for minutes or hours, on `WORKERS` threads; every
 #: other tool runs on `QUICK_WORKERS` threads of its own.
-LONG_TOOLS = frozenset({"qubes_run", "qubes_copy", "qubes_run_disposable", "qubes_events",
-                        "qubes_spawn", "qubes_clone", "qubes_spawn_disposable", "qubes_start"})
+LONG_TOOLS = frozenset({"qubes_run", "qubes_spawn", "qubes_clone", "qubes_spawn_disposable",
+                        "qubes_start"})
 QUICK_WORKERS = 4
 # How long in-flight calls may run on after stdin closes. Long enough for a
-# create, or a disposable's teardown, to finish rather than be abandoned half
-# way; bounded so a dead session cannot keep the process alive indefinitely.
-# A qubes_run_disposable still running then has its disposable killed by
-# main() before the process leaves (tools.end_abandoned).
+# create to finish rather than be abandoned half way; bounded so a dead
+# session cannot keep the process alive indefinitely. Nothing is torn down
+# when the server leaves: a disposable an agent started runs until it is shut
+# down.
 EOF_GRACE_SECONDS = 600.0
-# On SIGTERM or SIGINT, how long the disposables of calls in flight get to be
-# killed and confirmed before the process leaves. Each kill is sent at once;
-# the rest is the read-back. A second signal leaves at once.
-SIGNAL_TEARDOWN_SECONDS = 30.0
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -64,7 +65,7 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
-Message = Union[dict, list]
+Message = dict
 Sink = Callable[[Optional[Message]], None]
 
 # Returned by _route when a worker thread will answer later.
@@ -77,8 +78,19 @@ def _result(msg_id, result: dict) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
 
+#: The refusal of each request in a JSON-RPC batch.
+BATCH_REFUSED = "invalid request: batches are not supported; send each request on its own line"
+
+
 def _error(msg_id, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+def _unanswered(message) -> bool:
+    """A notification or a response: JSON-RPC answers neither."""
+    return isinstance(message, dict) and (
+        ("method" in message and "id" not in message)
+        or ("method" not in message and ("result" in message or "error" in message)))
 
 
 def _valid_id(value) -> bool:
@@ -96,30 +108,6 @@ def _brief(text: str, limit: int = 64) -> str:
     # Method and tool names come from the client; cap what is echoed back.
     shown = repr(text)
     return shown if len(shown) <= limit + 2 else shown[:limit - 1] + "...'"
-
-
-class _Batch:
-    """Collects the answers to one JSON array of messages and sends them as a
-    single array once the last one is in. Notifications leave no entry, and if
-    nothing is left nothing is sent, as JSON-RPC requires."""
-
-    def __init__(self, size: int, write: Callable[[Message], None]):
-        self._answers: list = [None] * size
-        self._missing = size
-        self._lock = threading.Lock()
-        self._write = write
-
-    def slot(self, index: int) -> Sink:
-        def fill(answer: Optional[Message]) -> None:
-            with self._lock:
-                self._answers[index] = answer
-                self._missing -= 1
-                complete = self._missing == 0
-            if complete:
-                answers = [a for a in self._answers if a is not None]
-                if answers:
-                    self._write(answers)
-        return fill
 
 
 class Server:
@@ -168,15 +156,19 @@ class Server:
             # RecursionError a pathologically nested document.
             self._write(_error(None, PARSE_ERROR, "parse error"))
             return
-        if isinstance(message, list):
-            if not message:
-                self._write(_error(None, INVALID_REQUEST, "invalid request: empty batch"))
-                return
-            batch = _Batch(len(message), self._write)
-            for index, element in enumerate(message):
-                self._dispatch(element, batch.slot(index))
-        else:
-            self._dispatch(message, self._write)
+        if isinstance(message, list) and message:
+            # A JSON-RPC batch: MCP 2025-06-18 removed batching, but 2025-03-26,
+            # which this server still negotiates, has it. Nothing in it runs;
+            # each request in it gets its own refusal, under its own id, so the
+            # client is told which; notifications and responses get none.
+            refusals = [_error(m.get("id") if isinstance(m, dict) and _valid_id(m.get("id"))
+                               else None, INVALID_REQUEST, BATCH_REFUSED)
+                        for m in message if not _unanswered(m)]
+            if refusals:
+                self._write(refusals)
+            return
+        # An empty array, like any other non-object, is "not an object".
+        self._dispatch(message, self._write)
 
     def _dispatch(self, message, sink: Sink) -> None:
         """Answer one message through `sink`, exactly once: a reply, or None
@@ -219,7 +211,7 @@ class Server:
         if not has_id:
             # A notification is never answered. notifications/cancelled drops
             # a call that has not started yet (a running one is not
-            # interrupted: the work is already in a qube or in dom0);
+            # interrupted: the work is already in a qube or in qmcp-mgmt);
             # notifications/initialized needs nothing, unknown ones are
             # ignored, and a request method sent without an id is NOT executed:
             # a tool call whose result nobody can see would be all side effect
@@ -250,11 +242,19 @@ class Server:
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": __version__},
+            "instructions": tools.INSTRUCTIONS,
         }
 
     def _list_tools(self) -> list:
-        return [{"name": t.name, "description": t.description, "inputSchema": t.input_schema}
-                for t in self._registry.values()]
+        # A client that never sent initialize gets the newest shape, as in a call.
+        annotated = (self._version or LATEST_VERSION) in ANNOTATED_VERSIONS
+        listed = []
+        for t in self._registry.values():
+            entry = {"name": t.name, "description": t.description, "inputSchema": t.input_schema}
+            if annotated and t.annotations is not None:
+                entry["annotations"] = dict(t.annotations)
+            listed.append(entry)
+        return listed
 
     def _tools_call(self, msg_id, params, sink: Sink):
         if params is None:
@@ -415,34 +415,11 @@ def _claim_stdout() -> BinaryIO:
     return protocol_out
 
 
-_leaving = False
-
-
-def _on_signal(signum, frame) -> None:
-    """SIGTERM or SIGINT: kill the disposables of calls in flight, bounded,
-    then leave with the shell's status for the signal. A client closing a
-    session often sends SIGTERM shortly after closing stdin, well inside the
-    end-of-input grace, so this is the path that usually runs."""
-    global _leaving
-    if _leaving:
-        os._exit(128 + signum)
-    _leaving = True
-    log.warning("signal %d: ending the disposables of calls in flight, then leaving", signum)
-    try:
-        tools.end_abandoned(SIGNAL_TEARDOWN_SECONDS)
-    except Exception:
-        log.exception("ending the disposables of abandoned calls failed")
-    sys.stderr.flush()
-    os._exit(128 + signum)
-
-
 def main() -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING,
                         format="qubes-mcp: %(levelname)s: %(message)s")
     out = _claim_stdout()
     server = Server(out)
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, _on_signal)
     try:
         # The grace is read here, not bound as serve()'s default, so a test
         # can shorten it.
@@ -450,14 +427,6 @@ def main() -> int:
     except KeyboardInterrupt:
         sys.stderr.flush()
         os._exit(130)
-    if not drained:
-        # A qubes_run_disposable still in flight would leave its disposable
-        # running: end those first, bounded like the call's own teardown. A
-        # failure here must not keep the process from leaving.
-        try:
-            tools.end_abandoned(tools.TEARDOWN_SECONDS)
-        except Exception:
-            log.exception("ending the disposables of abandoned calls failed")
     sys.stderr.flush()
     if not drained:
         # Worker threads are still blocked in qrexec calls, and the

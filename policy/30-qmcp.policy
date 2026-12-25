@@ -1,0 +1,1551 @@
+# /etc/qubes/policy.d/30-qmcp.policy -- qubes-mcp 2.0, the default instance
+#
+# dom0's whole share of qubes-mcp: this file and nothing else. It is static:
+# nothing writes it at runtime. qmcp-mgmt checks it byte for byte through
+# policy.Get and asks qrexec's own answers through policy.EvalSimple.
+#
+# Sources that appear below.
+#   qmcp-mgmt        runs every qmcp service, the operator's command and the
+#                    window. Section M is everything it may do: it runs no
+#                    command in any qube. It is not in AI space. The leads reach it through the qmcp.* services
+#                    in C, the hub in E1; nothing else reaches it (N).
+#   mcp-control      the hub. It is NOT ai-managed. It reaches AI space only
+#                    through E2 and the operator's dialogs (G).
+#   @tag:qmcp-lead   a project's lead, one per slot p01-p15 (qmcp-lead-pNN).
+#                    It is ai-managed, so every AI-space deny applies to it
+#                    unless a line in A6, B or C sorts above that deny.
+#   @tag:qmcp-proj-pNN  a slot's members, in that slot's lines (B).
+#   @tag:ai-managed  AI space.
+#   @tag:qmcp-birth, @tag:qmcp-adopt  a qube qmcp-mgmt is still birthing or
+#                    adopting (A1, D6).
+#   @tag:mcp-ai      a qube that was ever in AI space, or a dump sink (A1, D6).
+#   @tag:qmcp-lead-pNN  one slot's lead, in A6 and B.
+#   @tag:anon-vm     an anonymous (Whonix) workstation, in A3-A5's denies.
+# A few denies also name @anyvm (any source), @tag:ai-dump (the drop boxes),
+# or a held or blocked qube (@tag:qmcp-quarantine, @tag:qmcp-blocked).
+#
+# qmcp-mgmt's scope is three tags: ai-managed, qmcp-birth (qubesd puts it on
+# every qube qmcp-mgmt creates, through its feature tag-created-vm-with) and
+# qmcp-adopt (the operator types it in dom0 to hand a qube over). It reads
+# those and the gateways the operator enrolled with qmcp-use (never a
+# TemplateVM), and nothing else: qubesd filters its lists and events by these lines.
+#
+# Every slot badge and role badge is written by qmcp-mgmt or by the operator
+# in dom0; AI space calls no tag method (D3).
+#
+# First match wins, across every file in /etc/qubes/policy.d/ in name order.
+# Order: M qmcp-mgmt's Admin API (above A, so it can still hold, read and
+# release a held or blocked qube; M1b the dump sinks, M3 its policy reads, M4
+# its boot services),
+# A hard denies, B the project slots, C leads to qmcp-mgmt, D the rest of AI
+# space's denies, E1 the hub to qmcp-mgmt, N nothing else reaches qmcp-mgmt,
+# E2 the hub into AI space, M5 qmcp-mgmt's catch-alls, F copies out of AI
+# space, G the hub's own operator UX, H the hub's catch-alls.
+#
+# Never put a comment on the same line as a rule. Write it on its own line.
+
+# =========================================================================
+# M. QMCP-MGMT
+# =========================================================================
+
+# M1. Reads: only its scope and the gateways the operator gave qmcp-use,
+# never a TemplateVM that wears it (qmcp builds on none of the operator's
+# templates; the deny before each qmcp-use line). The
+# list and the event stream on dom0 are filtered per qube by these lines; the
+# stream takes argument "+" only (with "*" dom0's app-menu events would reach
+# every instance: they carry no qube name but tell the moment an operator qube
+# is created or relabelled). No global property, no pool, no volume
+# contents.
+admin.vm.CurrentState                 *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.CurrentState                 *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.CurrentState                 *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.CurrentState                 *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.CurrentState                 *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.property.Get                 *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Get                 *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Get                 *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Get                 *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.property.Get                 *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.property.GetAll              *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.GetAll              *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.GetAll              *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.GetAll              *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.property.GetAll              *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.property.List                *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.List                *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.List                *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.List                *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.property.List                *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.tag.List                     *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.List                     *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.List                     *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.List                     *                     qmcp-mgmt   @type:TemplateVM        deny  notify=no
+admin.vm.tag.List                     *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.tag.Get                      *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Get                      *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Get                      *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Get                      *                     qmcp-mgmt   @type:TemplateVM        deny  notify=no
+admin.vm.tag.Get                      *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.feature.Get                  *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.feature.Get                  *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.feature.Get                  *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.feature.Get                  *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.feature.Get                  *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.feature.List                 *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.feature.List                 *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.feature.List                 *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.feature.List                 *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.feature.List                 *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.feature.CheckWithTemplate    *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.feature.CheckWithTemplate    *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.feature.CheckWithTemplate    *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.feature.CheckWithTemplate    *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.feature.CheckWithTemplate    *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.volume.List                  *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.volume.List                  *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.volume.List                  *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.volume.List                  *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.volume.List                  *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.volume.Info                  *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.volume.Info                  *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.volume.Info                  *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.volume.Info                  *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.volume.Info                  *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.firewall.Get                 *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.firewall.Get                 *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.firewall.Get                 *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.firewall.Get                 *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.firewall.Get                 *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.notes.Get                    *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.notes.Get                    *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.notes.Get                    *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.device.denied.List           *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.device.denied.List           *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.device.denied.List           *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.List                         *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.List                         *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.List                         *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.List                         *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.vm.List                         *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.Events                          *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.Events                          *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.Events                          *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.Events                          *                     qmcp-mgmt   @type:TemplateVM        deny
+admin.Events                          *                     qmcp-mgmt   @tag:qmcp-use           allow  target=dom0
+admin.vm.List                         *                     qmcp-mgmt   @adminvm                allow  target=dom0
+admin.Events                          +                     qmcp-mgmt   @adminvm                allow  target=dom0
+
+# M1b. A dump sink (ai-dump): seen (M1, by qmcp-birth), never removed, run in
+# or written (the operator's decision). It holds what AI handed the operator.
+# Of the writes, qmcp-mgmt may take off only a slot's dump badge and
+# qmcp-birth (a project delete), and those two lines sit here, above the
+# deny; everything else is refused, whatever else the sink wears: no remove,
+# no start or kill, no tag, feature, property, template or boot change, no
+# volume clone or resize, no disposable of it, no exec. A sink gets ai-dump
+# last, so a failed create is rolled back before it. The operator removes one
+# in dom0. A badge read of a sink out of sight is refused with no notice, as
+# at M5.
+admin.vm.tag.Remove                   +qmcp-dump-p00        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p01        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p02        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p03        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p04        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p05        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p06        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p07        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p08        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p09        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p10        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p11        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p12        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p13        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p14        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p15        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-birth           qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Get                      *                     qmcp-mgmt   @tag:ai-dump            deny  notify=no
+admin.vm.tag.List                     *                     qmcp-mgmt   @tag:ai-dump            deny  notify=no
+*                                     *                     qmcp-mgmt   @tag:ai-dump            deny
+
+# M2. Writes on its scope only. A property is the call's argument, so the
+# list is the properties qmcp-mgmt may set: the ones its services and the
+# operator's commands set, and the ones a copy carries that touch only the
+# qube itself. Never guivm, audiovm or management_dispvm (they point the qube
+# at another qube's service), virt_mode (pv is weaker isolation), kernel,
+# kernelopts, bootmode or appvm_default_bootmode (the kernel command line),
+# mac, ip or ip6, devices_denied, installed_by_rpm or updateable: a clone or a
+# standalone made from a template leaves the others at their defaults, and keeps
+# its source's denied devices through Qubes' own add-only call
+# (admin.vm.device.denied.Add; never Remove, never the property, which could
+# empty the list), so qmcp-mgmt can tighten a qube's list, never loosen it.
+# Features are
+# "*" and bounded by qmcp-mgmt's code alone (boot-mode.kernelopts.*,
+# no-default-kernelopts and gui-* are features), but for whonix-gw and
+# tag-created-vm-with, refused below. Creates are addressed to dom0 and
+# take the template as argument, which changes at runtime: "*". No named
+# DispVM: its argument would be any disposable template, the operator's too.
+# A disposable is CreateDisposable, whose target is the template, in scope;
+# auto_cleanup off keeps it (Qubes names it dispNNNN). What a create
+# is built on, and what netvm and template are set to, only qmcp-mgmt's code
+# keeps inside the operator's choices.
+admin.vm.Start                        *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.Start                        *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.Start                        *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.Shutdown                     *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.Shutdown                     *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.Shutdown                     *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.Kill                         *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.Kill                         *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.Kill                         *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.Pause                        *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.Pause                        *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.Pause                        *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.Unpause                      *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.Unpause                      *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.Unpause                      *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+# A dump sink is never removed by qmcp-mgmt: M1b.
+admin.vm.Remove                       *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.Remove                       *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.Remove                       *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+# Never whonix-gw: Whonix's addon makes a qube with it (or on a template with
+# it) an anon-gateway, which 80-whonix.policy lets stop, restart and read the
+# logs of the operator's Whonix workstations. A gateway stays outside. Nor
+# does it take the feature off: on a Whonix gateway template it would turn the
+# operator's gateways built on it into ordinary qubes under those workstations.
+admin.vm.feature.Set                  +whonix-gw            qmcp-mgmt   @anyvm                  deny
+admin.vm.feature.Remove               +whonix-gw            qmcp-mgmt   @anyvm                  deny
+# Never tag-created-vm-with: qubesd puts its tags on every qube the carrier creates, so on an
+# adopted qube with create rights it would put qmcp-birth on qubes qmcp-mgmt did not create.
+admin.vm.feature.Set                  +tag-created-vm-with  qmcp-mgmt   @anyvm                  deny
+admin.vm.feature.Set                  *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.feature.Set                  *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.feature.Set                  *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.feature.Remove               *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.feature.Remove               *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.feature.Remove               *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+# A tag is the call's argument: tag.Set names every tag qmcp-mgmt puts on a
+# qube, exactly. With "*" it could put on any tag a stock policy file routes
+# on (85-admin-backup-restore.policy's backup-restore-mgmt grants global reads
+# and property writes), or another instance's badges, whose file may sort
+# before this one. A held or blocked qube also wears mcp-held, and every AI qube
+# mcp-ai, the same names in every instance, so every other instance's file
+# keeps its AI space and hub out of a held qube and out of a disposable of an
+# AI template (N).
+# mcp-ai is also qubesd's own stamp on every qube qmcp-mgmt creates
+# (tag-created-vm-with), and tag.Remove never takes it off: a qube that leaves
+# scope keeps it, and with it A1's, D6's and N's denies, until the operator
+# takes it off by hand; a disposable or clone of it inherits it. A dump sink
+# qmcp-mgmt makes or badges wears it too: its bare
+# @dispvm is refused (A1).
+# Whonix's anon-vm and whonix-updatevm are here, as stock Qubes keeps them on a
+# copy (qvm-clone, qvm-create --standalone copy a source's tags): they put a
+# qube under Whonix's own rules and a template's updates through Tor. tag.Remove
+# never takes them off (a template switch or the whonix-ws feature, which
+# Whonix's addon follows, can).
+admin.vm.tag.Set                      +ai-managed           qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +ai-managed           qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +ai-managed           qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +ai-dump              qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-guarded         qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-guarded         qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-guarded         qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-blocked         qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-blocked         qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-blocked         qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-quarantine      qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-quarantine      qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-quarantine      qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +mcp-held             qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +mcp-held             qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +mcp-held             qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +mcp-ai               qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +mcp-ai               qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +mcp-ai               qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +anon-vm              qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +anon-vm              qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +anon-vm              qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+# whonix-updatevm only on a TemplateVM, as Whonix's addon puts it: on any other
+# class stock policy hands the qube Qubes' update proxy through sys-whonix, an
+# HTTP proxy past its own network and firewall.
+admin.vm.tag.Set                      +whonix-updatevm      qmcp-mgmt   @type:AppVM             deny
+admin.vm.tag.Set                      +whonix-updatevm      qmcp-mgmt   @type:StandaloneVM      deny
+admin.vm.tag.Set                      +whonix-updatevm      qmcp-mgmt   @type:DispVM            deny
+admin.vm.tag.Set                      +whonix-updatevm      qmcp-mgmt   @type:RemoteVM          deny
+admin.vm.tag.Set                      +whonix-updatevm      qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +whonix-updatevm      qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +whonix-updatevm      qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proxy           qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proxy           qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proxy           qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead            qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead            qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead            qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p01        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p01        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p01        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p02        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p02        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p02        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p03        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p03        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p03        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p04        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p04        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p04        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p05        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p05        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p05        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p06        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p06        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p06        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p07        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p07        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p07        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p08        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p08        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p08        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p09        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p09        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p09        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p10        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p10        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p10        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p11        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p11        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p11        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p12        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p12        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p12        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p13        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p13        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p13        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p14        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p14        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p14        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p15        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p15        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-lead-p15        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p00        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p00        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p00        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p01        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p01        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p01        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p02        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p02        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p02        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p03        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p03        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p03        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p04        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p04        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p04        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p05        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p05        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p05        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p06        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p06        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p06        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p07        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p07        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p07        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p08        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p08        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p08        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p09        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p09        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p09        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p10        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p10        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p10        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p11        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p11        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p11        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p12        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p12        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p12        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p13        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p13        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p13        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p14        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p14        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p14        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p15        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p15        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-proj-p15        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p00        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p00        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p00        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p01        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p01        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p01        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p02        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p02        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p02        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p03        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p03        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p03        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p04        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p04        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p04        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p05        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p05        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p05        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p06        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p06        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p06        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p07        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p07        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p07        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p08        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p08        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p08        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p09        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p09        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p09        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p10        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p10        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p10        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p11        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p11        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p11        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p12        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p12        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p12        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p13        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p13        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p13        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p14        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p14        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p14        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p15        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p15        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-dump-p15        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p01       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p01       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p01       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p02       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p02       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p02       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p03       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p03       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p03       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p04       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p04       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p04       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p05       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p05       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p05       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p06       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p06       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p06       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p07       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p07       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p07       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p08       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p08       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p08       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p09       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p09       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p09       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p10       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p10       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p10       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p11       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p11       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p11       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p12       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p12       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p12       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p13       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p13       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p13       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p14       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p14       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p14       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p15       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p15       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Set                      +qmcp-model-p15       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+# tag.Remove names every tag it takes off, exactly, too: its own list, the
+# two entry tags, and the fixed-name tags 1.x left that 2.0 drops. With "*"
+# it could take off a tag a stock file routes on: whonix-updatevm sends a
+# template's updates through Tor (without it they go to clearnet), anon-vm
+# holds a Whonix qube's clock and dialogs back; a change the operator's check,
+# which compares networks and templates, cannot see.
+# 1.x's other badges are the operator's to take off in dom0 (README, Coming
+# from 1.2?).
+# Taking off ai-managed lifts AI space's denies (A, D) and gives Qubes' own
+# routes back: that is revoke, which is qmcp-mgmt's to do in its own scope.
+admin.vm.tag.Remove                   +ai-managed           qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +ai-managed           qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +ai-managed           qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-guarded         qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-guarded         qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-guarded         qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-blocked         qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-blocked         qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-blocked         qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-quarantine      qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-quarantine      qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-quarantine      qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +mcp-held             qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +mcp-held             qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +mcp-held             qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proxy           qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proxy           qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proxy           qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead            qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead            qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead            qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p01        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p01        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p01        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p02        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p02        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p02        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p03        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p03        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p03        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p04        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p04        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p04        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p05        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p05        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p05        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p06        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p06        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p06        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p07        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p07        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p07        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p08        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p08        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p08        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p09        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p09        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p09        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p10        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p10        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p10        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p11        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p11        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p11        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p12        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p12        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p12        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p13        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p13        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p13        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p14        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p14        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p14        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p15        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p15        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-lead-p15        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p00        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p00        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p00        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p01        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p01        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p01        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p02        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p02        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p02        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p03        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p03        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p03        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p04        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p04        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p04        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p05        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p05        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p05        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p06        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p06        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p06        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p07        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p07        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p07        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p08        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p08        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p08        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p09        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p09        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p09        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p10        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p10        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p10        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p11        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p11        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p11        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p12        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p12        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p12        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p13        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p13        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p13        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p14        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p14        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p14        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p15        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p15        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-proj-p15        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p00        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p00        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p01        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p01        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p02        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p02        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p03        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p03        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p04        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p04        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p05        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p05        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p06        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p06        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p07        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p07        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p08        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p08        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p09        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p09        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p10        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p10        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p11        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p11        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p12        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p12        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p13        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p13        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p14        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p14        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p15        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-dump-p15        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p01       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p01       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p01       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p02       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p02       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p02       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p03       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p03       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p03       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p04       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p04       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p04       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p05       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p05       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p05       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p06       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p06       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p06       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p07       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p07       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p07       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p08       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p08       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p08       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p09       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p09       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p09       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p10       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p10       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p10       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p11       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p11       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p11       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p12       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p12       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p12       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p13       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p13       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p13       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p14       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p14       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p14       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p15       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p15       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-model-p15       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-birth           qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-birth           qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-adopt           qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-adopt           qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-adopt           qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-stopped         qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-stopped         qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-stopped         qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-hubblind        qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-hubblind        qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-hubblind        qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-anon            qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-anon            qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-anon            qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-open            qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-open            qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-open            qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-open-fw         qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-open-fw         qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +qmcp-open-fw         qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +ai-exec              qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +ai-exec              qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +ai-exec              qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +ai-net               qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +ai-net               qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +ai-net               qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.tag.Remove                   +ai-full              qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.tag.Remove                   +ai-full              qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.tag.Remove                   +ai-full              qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.firewall.Set                 *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.firewall.Set                 *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.firewall.Set                 *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.firewall.Reload              *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.firewall.Reload              *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.firewall.Reload              *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+# A copy keeps its source's notes, as Qubes' own clone does; qubesd sanitises them for display (api/admin.py
+# vm_notes_set) and caps them at 256,000 bytes.
+admin.vm.notes.Set                    *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.notes.Set                    *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.notes.Set                    *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.device.denied.Add            *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.device.denied.Add            *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.device.denied.Add            *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+# A copy writes only into a qube wearing qmcp-birth: qubesd judges CloneTo against the volume
+# it overwrites, and puts qmcp-birth on a qube qmcp-mgmt creates (tag-created-vm-with) and on a
+# disposable of a template qmcp-mgmt created. qmcp-mgmt takes it off as a create's last step,
+# so a qube whose qmcp-birth came off is never overwritten in place; one a hostile qmcp-mgmt
+# leaves it on is (the README's dom0 check lists such qubes). A copy reads from AI space, never
+# a guarded qube's private volume. qubesd checks the source once, when the copy begins.
+admin.vm.volume.CloneFrom             +private              qmcp-mgmt   @tag:qmcp-guarded       deny
+admin.vm.volume.CloneFrom             *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.volume.CloneTo               *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.volume.Resize                *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.volume.Resize                *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.volume.Resize                *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.CreateDisposable             *                     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.CreateDisposable             *                     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.CreateDisposable             *                     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +label                qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +label                qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +label                qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +memory               qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +memory               qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +memory               qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +maxmem               qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +maxmem               qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +maxmem               qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +vcpus                qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +vcpus                qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +vcpus                qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +netvm                qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +netvm                qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +netvm                qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+# A DispVM's template is never switched: qubesd forbids it only while the
+# qube runs, and a halted one pointed at the operator's disposable template
+# would start with a copy of that template's private volume.
+admin.vm.property.Set                 +template             qmcp-mgmt   @type:DispVM            deny
+admin.vm.property.Set                 +template             qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +template             qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +template             qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +default_dispvm       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +default_dispvm       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +default_dispvm       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +template_for_dispvms qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +template_for_dispvms qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +template_for_dispvms qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +auto_cleanup         qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +auto_cleanup         qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +auto_cleanup         qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +provides_network     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +provides_network     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +provides_network     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +autostart            qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +autostart            qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +autostart            qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +include_in_backups   qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +include_in_backups   qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +include_in_backups   qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +default_user         qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +default_user         qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +default_user         qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +qrexec_timeout       qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +qrexec_timeout       qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +qrexec_timeout       qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +shutdown_timeout     qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +shutdown_timeout     qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +shutdown_timeout     qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +debug                qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +debug                qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +debug                qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +keyboard_layout      qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +keyboard_layout      qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +keyboard_layout      qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.property.Set                 +stubdom_mem          qmcp-mgmt   @tag:ai-managed         allow  target=dom0
+admin.vm.property.Set                 +stubdom_mem          qmcp-mgmt   @tag:qmcp-birth         allow  target=dom0
+admin.vm.property.Set                 +stubdom_mem          qmcp-mgmt   @tag:qmcp-adopt         allow  target=dom0
+admin.vm.Create.AppVM                 *                     qmcp-mgmt   @adminvm                allow  target=dom0
+admin.vm.Create.StandaloneVM          *                     qmcp-mgmt   @adminvm                allow  target=dom0
+admin.vm.Create.TemplateVM            *                     qmcp-mgmt   @adminvm                allow  target=dom0
+admin.vm.CreateInPool.AppVM           *                     qmcp-mgmt   @adminvm                allow  target=dom0
+admin.vm.CreateInPool.StandaloneVM    *                     qmcp-mgmt   @adminvm                allow  target=dom0
+admin.vm.CreateInPool.TemplateVM      *                     qmcp-mgmt   @adminvm                allow  target=dom0
+
+# M3. The policy API's two reads: its own file, byte for byte, and live
+# answers. EvalSimple answers for any source and so tells whether a name
+# exists; it is qmcp-mgmt's alone.
+policy.Get                            +30-qmcp              qmcp-mgmt   @adminvm                allow  target=dom0
+policy.EvalSimple                     *                     qmcp-mgmt   @adminvm                allow  target=dom0
+
+# M4. Its own boot services, clock and desktop notifications (the operator's
+# notices come from here, and dom0's notification proxy names the qube), as
+# the hub's in G. The window-icon updater stays denied without a notice.
+qubes.GetDate                         *                     qmcp-mgmt   @default                allow  target=dom0
+qubes.Notifications                   *                     qmcp-mgmt   @default                allow  target=dom0
+qubes.GetDate                         *                     qmcp-mgmt   @adminvm                allow
+qubes.WaitForSession                  *                     qmcp-mgmt   @adminvm                allow
+qubes.SyncAppMenus                    *                     qmcp-mgmt   @adminvm                allow
+qubes.NotifyTools                     *                     qmcp-mgmt   @adminvm                allow
+qubes.NotifyUpdates                   *                     qmcp-mgmt   @adminvm                allow
+qubes.FeaturesRequest                 *                     qmcp-mgmt   @adminvm                allow
+qubes.GetRandomizedTime               *                     qmcp-mgmt   @adminvm                allow
+qubes.WindowIconUpdater               *                     qmcp-mgmt   @adminvm                deny  notify=no
+
+
+
+# =========================================================================
+# A. HARD DENIES, THE DIALOG LINES, AND THE LEADS' MODEL LINES ABOVE THE GUARDED DENY
+# =========================================================================
+
+# A0. A blocked qube (qmcp-blocked, which qmcp-mgmt puts on a qube at birth
+# right after its marker mcp-held, before any badge, and while it moves, revokes
+# or rejects one): nothing reaches it, by any
+# service, so no qrexec call from a qube wakes it; qmcp-mgmt's Start (M2) and
+# the operator in dom0 still can. One started reaches nothing either, by any
+# service, dom0's included (@anyvm does not match @adminvm). These sit above
+# every allow in this file but section M's lines. The first lines refuse the desktop
+# notifications, the clock request (qubes.GetDate) and the window icon
+# (qubes.WindowIconUpdater) of a blocked qube, or of a held one
+# (qmcp-quarantine, below), without the "Denied" notice one started by hand
+# would raise at its start (GetDate and notifications reach dom0 through
+# @default, the window icon direct to @adminvm).
+qubes.Notifications        *  @tag:qmcp-blocked     @anyvm              deny  notify=no
+qubes.Notifications        *  @tag:qmcp-quarantine  @anyvm              deny  notify=no
+qubes.GetDate              *  @tag:qmcp-blocked     @anyvm              deny  notify=no
+qubes.GetDate              *  @tag:qmcp-quarantine  @anyvm              deny  notify=no
+qubes.WindowIconUpdater    *  @tag:qmcp-blocked     @adminvm            deny  notify=no
+qubes.WindowIconUpdater    *  @tag:qmcp-quarantine  @adminvm            deny  notify=no
+*                          *  @anyvm           @tag:qmcp-blocked        deny
+*                          *  @tag:qmcp-blocked  @adminvm               deny
+*                          *  @tag:qmcp-blocked  @anyvm                 deny
+# A qube that came back from a backup, or was copied by hand, wears
+# qmcp-quarantine until the operator reviews it: qmcp-mgmt's label on it no
+# longer matches its UUID. Whatever badges it came back with, nothing reaches it and it
+# reaches nothing, dom0's services included, as for a blocked qube.
+# qmcp-mgmt puts this badge on and takes it off (M2), the second only when
+# the operator accepts or rejects the qube (qmcp restored, or the window).
+*                          *  @anyvm           @tag:qmcp-quarantine     deny
+*                          *  @tag:qmcp-quarantine  @adminvm            deny
+*                          *  @tag:qmcp-quarantine  @anyvm              deny
+# A tag target never matches a @dispvm:<template> request, so these refuse a
+# held or blocked disposable template its disposables, whatever else it
+# wears (one mid-birth or mid-adopt is not yet caught by A1). qmcp-mgmt's
+# CreateDisposable (M2) is no @dispvm request and is unaffected.
+*                          *  @anyvm           @dispvm:@tag:qmcp-blocked     deny
+*                          *  @anyvm           @dispvm:@tag:qmcp-quarantine  deny
+
+# A1. Disposables: Qubes' raw @dispvm shortcut is closed for AI space.
+# A `@dispvm` rule target matches only the bare keyword. The last line works
+# from the template's side: any source, any @dispvm form, any template inside
+# AI space, so it still holds for a qube stripped of ai-managed. A qube
+# qmcp-mgmt is still birthing or adopting is AI's too: its default_dispvm may
+# name the operator's disposable template, which stock @dispvm would allow
+# with no dialog. So is one that left scope and still wears mcp-ai, which
+# only the operator takes off. qmcp's own
+# disposables are qmcp-mgmt's admin.vm.CreateDisposable (M2), which never
+# passes through here.
+*                          *  @tag:ai-managed  @dispvm                  deny
+*                          *  @tag:qmcp-birth  @dispvm                  deny
+*                          *  @tag:qmcp-adopt  @dispvm                  deny
+*                          *  @tag:mcp-ai      @dispvm                  deny
+*                          *  @anyvm           @dispvm:@tag:ai-managed  deny
+
+# A2. No command execution from AI space into another qube, whatever form the
+# target takes, including a named disposable template outside AI space.
+# qubes.VMShell's deny is D1: a lead runs commands in its members with it (B).
+qubes.VMRootShell          *  @tag:ai-managed  @anyvm                   deny
+qubes.VMExec               *  @tag:ai-managed  @anyvm                   deny
+qubes.VMExecGUI            *  @tag:ai-managed  @anyvm                   deny
+
+# A3. AI space reaches the hub only through your dialog, as between any two
+# qubes in stock Qubes: a copy, your clipboard paste (Qubes' GUI daemon makes
+# that call only on your Ctrl+Shift+V), opening a file or URL, starting an
+# app, reading an icon. Everything else is refused. Held and blocked qubes
+# were refused in A0. The hub is named here, never matched through @anyvm,
+# so this cannot swallow anything else.
+# Whonix's own file refuses an anonymous workstation (anon-vm) opening a
+# file or URL, or starting an app, outside anonymous qubes; these lines keep
+# that refusal above the dialog lines (stricter than Whonix only where both
+# ends are anonymous).
+qubes.OpenInVM             *  @tag:anon-vm     mcp-control              deny
+qubes.OpenURL              *  @tag:anon-vm     mcp-control              deny
+qubes.StartApp             *  @tag:anon-vm     mcp-control              deny
+qubes.Filecopy             *  @tag:ai-managed  mcp-control              ask
+qubes.ClipboardPaste       *  @tag:ai-managed  mcp-control              ask
+qubes.OpenInVM             *  @tag:ai-managed  mcp-control              ask
+qubes.OpenURL              *  @tag:ai-managed  mcp-control              ask
+qubes.StartApp             *  @tag:ai-managed  mcp-control              ask
+qubes.GetImageRGBA         *  @tag:ai-managed  mcp-control              ask
+*                          *  @tag:ai-managed  mcp-control              deny
+
+# A4. Nothing in AI space reaches a lead but through your dialog, as in stock
+# Qubes: not its workers, not another project, not another lead. The hub is
+# not in AI space and keeps its own lines in E2 and G.
+qubes.OpenInVM             *  @tag:anon-vm     @tag:qmcp-lead           deny
+qubes.OpenURL              *  @tag:anon-vm     @tag:qmcp-lead           deny
+qubes.StartApp             *  @tag:anon-vm     @tag:qmcp-lead           deny
+qubes.Filecopy             *  @tag:ai-managed  @tag:qmcp-lead           ask
+qubes.ClipboardPaste       *  @tag:ai-managed  @tag:qmcp-lead           ask
+qubes.OpenInVM             *  @tag:ai-managed  @tag:qmcp-lead           ask
+qubes.OpenURL              *  @tag:ai-managed  @tag:qmcp-lead           ask
+qubes.StartApp             *  @tag:ai-managed  @tag:qmcp-lead           ask
+qubes.GetImageRGBA         *  @tag:ai-managed  @tag:qmcp-lead           ask
+*                          *  @tag:ai-managed  @tag:qmcp-lead           deny
+
+# A5. A drop box (ai-dump) reaches back into AI space only through your
+# dialog, as in stock Qubes. It sits here, above the project lines, so no slot
+# line can ever let a dump sink in without one. An anonymous workstation opens
+# nothing and starts no app in AI space, by Whonix's own rule.
+qubes.OpenInVM             *  @tag:anon-vm     @tag:ai-managed          deny
+qubes.OpenURL              *  @tag:anon-vm     @tag:ai-managed          deny
+qubes.StartApp             *  @tag:anon-vm     @tag:ai-managed          deny
+qubes.Filecopy             *  @tag:ai-dump     @tag:ai-managed          ask
+qubes.ClipboardPaste       *  @tag:ai-dump     @tag:ai-managed          ask
+qubes.OpenInVM             *  @tag:ai-dump     @tag:ai-managed          ask
+qubes.OpenURL              *  @tag:ai-dump     @tag:ai-managed          ask
+qubes.StartApp             *  @tag:ai-dump     @tag:ai-managed          ask
+qubes.GetImageRGBA         *  @tag:ai-dump     @tag:ai-managed          ask
+*                          *  @tag:ai-dump     @tag:ai-managed          deny
+# No command reaches into one (a copy-out from one is a command too) and no
+# firewall write, whatever badge a sink wrongly wears; copies and the dialogs
+# keep their own lines (B, D5, F, G).
+qubes.VMShell              *  @anyvm           @tag:ai-dump             deny
+admin.vm.firewall.Set      *  @anyvm           @tag:ai-dump             deny
+admin.vm.firewall.Reload   *  @anyvm           @tag:ai-dump             deny
+# Opening a file or URL there, from AI space or the hub, takes your dialog
+# (D5, G), as in stock Qubes.
+
+# A9. qrexec cannot require two tags at once, so the slot lines (B) and the
+# model lines (A6) route on a badge whatever else the source or target wears.
+# A badge wrongly put on a management qube (every instance's wears mcp-mgmt;
+# this instance's two are also named, in case the tag is missing) or on a held
+# or blocked qube of any instance (mcp-held) opens nothing: no command, copy or
+# TCP connection from any qube, wherever its own badges came from, and no
+# firewall call from AI space or a qube wearing qmcp-lead. These sit above A6
+# and B. The firewall lines do not name every qube: another instance's
+# qmcp-mgmt reads and writes its own held qubes' firewalls by its own file,
+# which may sort after this one. qmcp-mgmt's own lines (M) come first.
+qubes.VMShell              *  @anyvm           @tag:mcp-mgmt            deny
+qubes.VMShell              *  @anyvm           qmcp-mgmt                deny
+qubes.VMShell              *  @anyvm           qmcp-mgmt-tpl            deny
+qubes.VMShell              *  @anyvm           @tag:mcp-held            deny
+qubes.Filecopy             *  @anyvm           @tag:mcp-mgmt            deny
+qubes.Filecopy             *  @anyvm           qmcp-mgmt                deny
+qubes.Filecopy             *  @anyvm           qmcp-mgmt-tpl            deny
+qubes.Filecopy             *  @anyvm           @tag:mcp-held            deny
+qubes.ConnectTCP           *  @anyvm           @tag:mcp-mgmt            deny
+qubes.ConnectTCP           *  @anyvm           qmcp-mgmt                deny
+qubes.ConnectTCP           *  @anyvm           qmcp-mgmt-tpl            deny
+qubes.ConnectTCP           *  @anyvm           @tag:mcp-held            deny
+admin.vm.firewall.Get      *  @tag:ai-managed  @tag:mcp-mgmt            deny
+admin.vm.firewall.Get      *  @tag:ai-managed  qmcp-mgmt                deny
+admin.vm.firewall.Get      *  @tag:ai-managed  qmcp-mgmt-tpl            deny
+admin.vm.firewall.Get      *  @tag:ai-managed  @tag:mcp-held            deny
+admin.vm.firewall.Get      *  @tag:qmcp-lead   @tag:mcp-mgmt            deny
+admin.vm.firewall.Get      *  @tag:qmcp-lead   qmcp-mgmt                deny
+admin.vm.firewall.Get      *  @tag:qmcp-lead   qmcp-mgmt-tpl            deny
+admin.vm.firewall.Get      *  @tag:qmcp-lead   @tag:mcp-held            deny
+admin.vm.firewall.Set      *  @tag:ai-managed  @tag:mcp-mgmt            deny
+admin.vm.firewall.Set      *  @tag:ai-managed  qmcp-mgmt                deny
+admin.vm.firewall.Set      *  @tag:ai-managed  qmcp-mgmt-tpl            deny
+admin.vm.firewall.Set      *  @tag:ai-managed  @tag:mcp-held            deny
+admin.vm.firewall.Set      *  @tag:qmcp-lead   @tag:mcp-mgmt            deny
+admin.vm.firewall.Set      *  @tag:qmcp-lead   qmcp-mgmt                deny
+admin.vm.firewall.Set      *  @tag:qmcp-lead   qmcp-mgmt-tpl            deny
+admin.vm.firewall.Set      *  @tag:qmcp-lead   @tag:mcp-held            deny
+admin.vm.firewall.Reload   *  @tag:ai-managed  @tag:mcp-mgmt            deny
+admin.vm.firewall.Reload   *  @tag:ai-managed  qmcp-mgmt                deny
+admin.vm.firewall.Reload   *  @tag:ai-managed  qmcp-mgmt-tpl            deny
+admin.vm.firewall.Reload   *  @tag:ai-managed  @tag:mcp-held            deny
+admin.vm.firewall.Reload   *  @tag:qmcp-lead   @tag:mcp-mgmt            deny
+admin.vm.firewall.Reload   *  @tag:qmcp-lead   qmcp-mgmt                deny
+admin.vm.firewall.Reload   *  @tag:qmcp-lead   qmcp-mgmt-tpl            deny
+admin.vm.firewall.Reload   *  @tag:qmcp-lead   @tag:mcp-held            deny
+
+# A6. A lead reaches its own slot's self-hosted model qube (qmcp-model-pNN),
+# on port 11434 only, through Qubes' qubes.ConnectTCP; the model qube's own
+# qrexec agent connects the call to its 127.0.0.1:11434. A model qube is
+# guarded, so these lines sit above A7, and below A3 and A4 and the drop-box
+# line just here: a model badge on the hub, a lead or a dump sink still opens
+# nothing. p00 has no lead, so no line.
+# Every other qubes.ConnectTCP call from AI space is refused: to dom0 by D2,
+# to any other target in A or D4.
+qubes.ConnectTCP           *  @tag:ai-managed  @tag:ai-dump             deny
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p01  @tag:qmcp-model-p01  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p02  @tag:qmcp-model-p02  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p03  @tag:qmcp-model-p03  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p04  @tag:qmcp-model-p04  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p05  @tag:qmcp-model-p05  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p06  @tag:qmcp-model-p06  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p07  @tag:qmcp-model-p07  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p08  @tag:qmcp-model-p08  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p09  @tag:qmcp-model-p09  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p10  @tag:qmcp-model-p10  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p11  @tag:qmcp-model-p11  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p12  @tag:qmcp-model-p12  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p13  @tag:qmcp-model-p13  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p14  @tag:qmcp-model-p14  allow
+qubes.ConnectTCP           +11434  @tag:qmcp-lead-p15  @tag:qmcp-model-p15  allow
+
+# A8. A lead's firewall is the operator's. qmcp-mgmt writes it when the lead
+# is created, and again only when the operator changes it, directly or by
+# accepting the hub's proposal. The hub may still read it.
+admin.vm.firewall.Set      *  mcp-control      @tag:qmcp-lead           deny
+admin.vm.firewall.Reload   *  mcp-control      @tag:qmcp-lead           deny
+
+
+# A7. Guarded qubes are read and spawned from, never written by the hub or AI
+# space. The hub cannot
+# run commands (a copy out of one among them) or change firewall rules in one
+# (it may still read its firewall); a copy into one takes your dialog (G). From AI space
+# only your dialog reaches one, as in stock Qubes, but a lead its model qube
+# (A6).
+qubes.VMShell              *  mcp-control      @tag:qmcp-guarded        deny
+admin.vm.firewall.Set      *  mcp-control      @tag:qmcp-guarded        deny
+admin.vm.firewall.Reload   *  mcp-control      @tag:qmcp-guarded        deny
+qubes.Filecopy             *  @tag:ai-managed  @tag:qmcp-guarded        ask
+qubes.ClipboardPaste       *  @tag:ai-managed  @tag:qmcp-guarded        ask
+qubes.OpenInVM             *  @tag:ai-managed  @tag:qmcp-guarded        ask
+qubes.OpenURL              *  @tag:ai-managed  @tag:qmcp-guarded        ask
+qubes.StartApp             *  @tag:ai-managed  @tag:qmcp-guarded        ask
+qubes.GetImageRGBA         *  @tag:ai-managed  @tag:qmcp-guarded        ask
+*                          *  @tag:ai-managed  @tag:qmcp-guarded        deny
+
+# =========================================================================
+# B. PROJECT SLOTS
+# =========================================================================
+
+# One block per slot. A lead runs commands as root (qubes.VMShell; a copy out
+# of a member is one) and reads or writes the firewall in its own project's
+# members, and copies files into them;
+# members copy among themselves and into their slot's dump sink. Nothing here
+# crosses a slot. p00 is the hub's: the hub reaches its qubes through E2, so p00
+# has only its members' copies.
+
+# p00: the hub's own working qubes
+qubes.Filecopy             *  @tag:qmcp-proj-p00  @tag:qmcp-proj-p00  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p00  @tag:qmcp-dump-p00  allow
+
+# p01
+qubes.VMShell              *  @tag:qmcp-lead-p01  @tag:qmcp-proj-p01  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p01  @tag:qmcp-proj-p01  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p01  @tag:qmcp-proj-p01  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p01  @tag:qmcp-proj-p01  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p01  @tag:qmcp-proj-p01  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p01  @tag:qmcp-proj-p01  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p01  @tag:qmcp-dump-p01  allow
+
+# p02
+qubes.VMShell              *  @tag:qmcp-lead-p02  @tag:qmcp-proj-p02  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p02  @tag:qmcp-proj-p02  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p02  @tag:qmcp-proj-p02  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p02  @tag:qmcp-proj-p02  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p02  @tag:qmcp-proj-p02  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p02  @tag:qmcp-proj-p02  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p02  @tag:qmcp-dump-p02  allow
+
+# p03
+qubes.VMShell              *  @tag:qmcp-lead-p03  @tag:qmcp-proj-p03  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p03  @tag:qmcp-proj-p03  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p03  @tag:qmcp-proj-p03  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p03  @tag:qmcp-proj-p03  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p03  @tag:qmcp-proj-p03  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p03  @tag:qmcp-proj-p03  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p03  @tag:qmcp-dump-p03  allow
+
+# p04
+qubes.VMShell              *  @tag:qmcp-lead-p04  @tag:qmcp-proj-p04  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p04  @tag:qmcp-proj-p04  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p04  @tag:qmcp-proj-p04  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p04  @tag:qmcp-proj-p04  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p04  @tag:qmcp-proj-p04  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p04  @tag:qmcp-proj-p04  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p04  @tag:qmcp-dump-p04  allow
+
+# p05
+qubes.VMShell              *  @tag:qmcp-lead-p05  @tag:qmcp-proj-p05  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p05  @tag:qmcp-proj-p05  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p05  @tag:qmcp-proj-p05  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p05  @tag:qmcp-proj-p05  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p05  @tag:qmcp-proj-p05  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p05  @tag:qmcp-proj-p05  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p05  @tag:qmcp-dump-p05  allow
+
+# p06
+qubes.VMShell              *  @tag:qmcp-lead-p06  @tag:qmcp-proj-p06  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p06  @tag:qmcp-proj-p06  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p06  @tag:qmcp-proj-p06  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p06  @tag:qmcp-proj-p06  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p06  @tag:qmcp-proj-p06  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p06  @tag:qmcp-proj-p06  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p06  @tag:qmcp-dump-p06  allow
+
+# p07
+qubes.VMShell              *  @tag:qmcp-lead-p07  @tag:qmcp-proj-p07  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p07  @tag:qmcp-proj-p07  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p07  @tag:qmcp-proj-p07  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p07  @tag:qmcp-proj-p07  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p07  @tag:qmcp-proj-p07  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p07  @tag:qmcp-proj-p07  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p07  @tag:qmcp-dump-p07  allow
+
+# p08
+qubes.VMShell              *  @tag:qmcp-lead-p08  @tag:qmcp-proj-p08  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p08  @tag:qmcp-proj-p08  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p08  @tag:qmcp-proj-p08  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p08  @tag:qmcp-proj-p08  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p08  @tag:qmcp-proj-p08  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p08  @tag:qmcp-proj-p08  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p08  @tag:qmcp-dump-p08  allow
+
+# p09
+qubes.VMShell              *  @tag:qmcp-lead-p09  @tag:qmcp-proj-p09  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p09  @tag:qmcp-proj-p09  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p09  @tag:qmcp-proj-p09  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p09  @tag:qmcp-proj-p09  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p09  @tag:qmcp-proj-p09  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p09  @tag:qmcp-proj-p09  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p09  @tag:qmcp-dump-p09  allow
+
+# p10
+qubes.VMShell              *  @tag:qmcp-lead-p10  @tag:qmcp-proj-p10  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p10  @tag:qmcp-proj-p10  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p10  @tag:qmcp-proj-p10  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p10  @tag:qmcp-proj-p10  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p10  @tag:qmcp-proj-p10  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p10  @tag:qmcp-proj-p10  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p10  @tag:qmcp-dump-p10  allow
+
+# p11
+qubes.VMShell              *  @tag:qmcp-lead-p11  @tag:qmcp-proj-p11  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p11  @tag:qmcp-proj-p11  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p11  @tag:qmcp-proj-p11  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p11  @tag:qmcp-proj-p11  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p11  @tag:qmcp-proj-p11  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p11  @tag:qmcp-proj-p11  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p11  @tag:qmcp-dump-p11  allow
+
+# p12
+qubes.VMShell              *  @tag:qmcp-lead-p12  @tag:qmcp-proj-p12  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p12  @tag:qmcp-proj-p12  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p12  @tag:qmcp-proj-p12  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p12  @tag:qmcp-proj-p12  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p12  @tag:qmcp-proj-p12  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p12  @tag:qmcp-proj-p12  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p12  @tag:qmcp-dump-p12  allow
+
+# p13
+qubes.VMShell              *  @tag:qmcp-lead-p13  @tag:qmcp-proj-p13  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p13  @tag:qmcp-proj-p13  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p13  @tag:qmcp-proj-p13  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p13  @tag:qmcp-proj-p13  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p13  @tag:qmcp-proj-p13  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p13  @tag:qmcp-proj-p13  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p13  @tag:qmcp-dump-p13  allow
+
+# p14
+qubes.VMShell              *  @tag:qmcp-lead-p14  @tag:qmcp-proj-p14  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p14  @tag:qmcp-proj-p14  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p14  @tag:qmcp-proj-p14  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p14  @tag:qmcp-proj-p14  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p14  @tag:qmcp-proj-p14  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p14  @tag:qmcp-proj-p14  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p14  @tag:qmcp-dump-p14  allow
+
+# p15
+qubes.VMShell              *  @tag:qmcp-lead-p15  @tag:qmcp-proj-p15  allow  user=root
+admin.vm.firewall.Get      *  @tag:qmcp-lead-p15  @tag:qmcp-proj-p15  allow  target=@adminvm
+admin.vm.firewall.Set      *  @tag:qmcp-lead-p15  @tag:qmcp-proj-p15  allow  target=@adminvm
+admin.vm.firewall.Reload   *  @tag:qmcp-lead-p15  @tag:qmcp-proj-p15  allow  target=@adminvm
+qubes.Filecopy             *  @tag:qmcp-lead-p15  @tag:qmcp-proj-p15  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p15  @tag:qmcp-proj-p15  allow
+qubes.Filecopy             *  @tag:qmcp-proj-p15  @tag:qmcp-dump-p15  allow
+
+# =========================================================================
+# C. LEADS TO QMCP-MGMT
+# =========================================================================
+
+# The services a lead may call, all answered by qmcp-mgmt. Each one decides
+# everything about the qubes it acts on, from the lead's project record; this
+# file only routes the call. Proposals are the hub's:
+# N refuses a lead every other call into qmcp-mgmt.
+qmcp.ListAIManagedQubes        *  @tag:qmcp-lead  qmcp-mgmt  allow
+qmcp.GetPropertyAIManaged      *  @tag:qmcp-lead  qmcp-mgmt  allow
+qmcp.SetPropertyAIManaged      *  @tag:qmcp-lead  qmcp-mgmt  allow
+qmcp.SetFeatureAIManaged       *  @tag:qmcp-lead  qmcp-mgmt  allow
+qmcp.LifecycleAIManaged        *  @tag:qmcp-lead  qmcp-mgmt  allow
+qmcp.SpawnAIManagedQube        *  @tag:qmcp-lead  qmcp-mgmt  allow
+qmcp.CloneAIManagedQube        *  @tag:qmcp-lead  qmcp-mgmt  allow
+qmcp.SpawnDisposableAIManaged  *  @tag:qmcp-lead  qmcp-mgmt  allow
+qmcp.GetPoolStats              *  @tag:qmcp-lead  qmcp-mgmt  allow
+
+# =========================================================================
+# D. THE REST OF AI SPACE
+# =========================================================================
+
+# D1. No command execution from AI space into another qube by qubes.VMShell
+# (A2 refuses the rest of its family) but a lead's in its own slot (B), whatever
+# form the target takes. The hub's is E2.
+qubes.VMShell              *  @tag:ai-managed  @anyvm                   deny
+
+# D2. AI space talks to dom0 only through the services a qube needs to boot and
+# report itself, its clock and its desktop notifications. These allows are
+# Qubes' own defaults for them, owned here because the deny after them refuses
+# every other service addressed to dom0, including every Admin API call and the
+# policy API. The clock request (qubes.GetDate) is addressed to @default, which
+# that deny does not match: Qubes' own file decides it (and refuses Whonix
+# qubes). qubes.Notifications is redirected from @default to dom0 here. dom0's notification proxy names the sending qube on
+# every notification and shows its body as plain text; it does not limit how
+# many a qube sends (qvm-kill the qube it names). A notification addressed to
+# any other qube is refused. A blocked or held qube's is refused in A0.
+qubes.Notifications        *  @tag:ai-managed  @default                 allow  target=dom0
+qubes.Notifications        *  @tag:ai-managed  @anyvm                   deny
+qubes.FeaturesRequest      *  @tag:ai-managed  @adminvm                 allow
+qubes.NotifyTools          *  @tag:ai-managed  @adminvm                 allow
+qubes.NotifyUpdates        *  @tag:ai-managed  @adminvm                 allow
+qubes.SyncAppMenus         *  @tag:ai-managed  @adminvm                 allow
+qubes.GetRandomizedTime    *  @tag:ai-managed  @adminvm                 allow
+# The window-icon updater stays denied for AI space (nothing in AI space needs
+# to hand dom0's GUI a window icon to parse), but with no "Denied" notice: an
+# AI qube's gui agent calls it several times at every start.
+qubes.WindowIconUpdater    *  @tag:ai-managed  @adminvm                 deny  notify=no
+*                          *  @tag:ai-managed  @adminvm                 deny
+
+# D3. AI space never calls the Admin API on a qube, except a lead's firewall
+# methods on its own members, which B allows above. Qubes leaves
+# these methods to include files that ship empty, so today an AI qube is
+# refused only because nothing allows it. These lines make the refusal ours.
+# D2 covers calls addressed to dom0; these cover calls addressed to a qube.
+# The list is every method qubesd 4.3 registers (qubes/api/admin.py,
+# release4.3; device classes pci, block, usb, mic), the two volume Import
+# services, and the policy API. @anyvm also matches @default and every
+# @dispvm form. tests/test_policy_v2.py checks the list against tests/data/.
+admin.backup.Cancel                           *  @tag:ai-managed  @anyvm  deny
+admin.backup.Execute                          *  @tag:ai-managed  @anyvm  deny
+admin.backup.Info                             *  @tag:ai-managed  @anyvm  deny
+admin.deviceclass.List                        *  @tag:ai-managed  @anyvm  deny
+admin.Events                                  *  @tag:ai-managed  @anyvm  deny
+admin.label.Create                            *  @tag:ai-managed  @anyvm  deny
+admin.label.Get                               *  @tag:ai-managed  @anyvm  deny
+admin.label.Index                             *  @tag:ai-managed  @anyvm  deny
+admin.label.List                              *  @tag:ai-managed  @anyvm  deny
+admin.label.Remove                            *  @tag:ai-managed  @anyvm  deny
+admin.pool.Add                                *  @tag:ai-managed  @anyvm  deny
+admin.pool.Info                               *  @tag:ai-managed  @anyvm  deny
+admin.pool.List                               *  @tag:ai-managed  @anyvm  deny
+admin.pool.ListDrivers                        *  @tag:ai-managed  @anyvm  deny
+admin.pool.Remove                             *  @tag:ai-managed  @anyvm  deny
+admin.pool.Set.ephemeral_volatile             *  @tag:ai-managed  @anyvm  deny
+admin.pool.Set.revisions_to_keep              *  @tag:ai-managed  @anyvm  deny
+admin.pool.UsageDetails                       *  @tag:ai-managed  @anyvm  deny
+admin.pool.volume.List                        *  @tag:ai-managed  @anyvm  deny
+admin.property.Get                            *  @tag:ai-managed  @anyvm  deny
+admin.property.GetAll                         *  @tag:ai-managed  @anyvm  deny
+admin.property.GetDefault                     *  @tag:ai-managed  @anyvm  deny
+admin.property.Help                           *  @tag:ai-managed  @anyvm  deny
+admin.property.List                           *  @tag:ai-managed  @anyvm  deny
+admin.property.Reset                          *  @tag:ai-managed  @anyvm  deny
+admin.property.Set                            *  @tag:ai-managed  @anyvm  deny
+admin.vmclass.List                            *  @tag:ai-managed  @anyvm  deny
+admin.vm.Console                              *  @tag:ai-managed  @anyvm  deny
+admin.vm.Create.AdminVM                       *  @tag:ai-managed  @anyvm  deny
+admin.vm.Create.AppVM                         *  @tag:ai-managed  @anyvm  deny
+admin.vm.CreateDisposable                     *  @tag:ai-managed  @anyvm  deny
+admin.vm.Create.DispVM                        *  @tag:ai-managed  @anyvm  deny
+admin.vm.CreateInPool.AdminVM                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.CreateInPool.AppVM                   *  @tag:ai-managed  @anyvm  deny
+admin.vm.CreateInPool.DispVM                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.CreateInPool.RemoteVM                *  @tag:ai-managed  @anyvm  deny
+admin.vm.CreateInPool.StandaloneVM            *  @tag:ai-managed  @anyvm  deny
+admin.vm.CreateInPool.TemplateVM              *  @tag:ai-managed  @anyvm  deny
+admin.vm.Create.RemoteVM                      *  @tag:ai-managed  @anyvm  deny
+admin.vm.Create.StandaloneVM                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.Create.TemplateVM                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.CurrentState                         *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.block.Assign                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.block.Assigned                *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.block.Attach                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.block.Attached                *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.block.Available               *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.block.Detach                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.block.Set.assignment          *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.block.Unassign                *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.denied.Add                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.denied.List                   *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.denied.Remove                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.mic.Assign                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.mic.Assigned                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.mic.Attach                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.mic.Attached                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.mic.Available                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.mic.Detach                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.mic.Set.assignment            *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.mic.Unassign                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.pci.Assign                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.pci.Assigned                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.pci.Attach                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.pci.Attached                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.pci.Available                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.pci.Detach                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.pci.Set.assignment            *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.pci.Unassign                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.usb.Assign                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.usb.Assigned                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.usb.Attach                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.usb.Attached                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.usb.Available                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.usb.Detach                    *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.usb.Set.assignment            *  @tag:ai-managed  @anyvm  deny
+admin.vm.device.usb.Unassign                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.feature.CheckWithAdminVM             *  @tag:ai-managed  @anyvm  deny
+admin.vm.feature.CheckWithNetvm               *  @tag:ai-managed  @anyvm  deny
+admin.vm.feature.CheckWithTemplate            *  @tag:ai-managed  @anyvm  deny
+admin.vm.feature.CheckWithTemplateAndAdminVM  *  @tag:ai-managed  @anyvm  deny
+admin.vm.feature.Get                          *  @tag:ai-managed  @anyvm  deny
+admin.vm.feature.List                         *  @tag:ai-managed  @anyvm  deny
+admin.vm.feature.Remove                       *  @tag:ai-managed  @anyvm  deny
+admin.vm.feature.Set                          *  @tag:ai-managed  @anyvm  deny
+admin.vm.firewall.Get                         *  @tag:ai-managed  @anyvm  deny
+admin.vm.firewall.Reload                      *  @tag:ai-managed  @anyvm  deny
+admin.vm.firewall.Set                         *  @tag:ai-managed  @anyvm  deny
+admin.vm.Kill                                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.List                                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.notes.Get                            *  @tag:ai-managed  @anyvm  deny
+admin.vm.notes.Set                            *  @tag:ai-managed  @anyvm  deny
+admin.vm.Pause                                *  @tag:ai-managed  @anyvm  deny
+admin.vm.property.Get                         *  @tag:ai-managed  @anyvm  deny
+admin.vm.property.GetAll                      *  @tag:ai-managed  @anyvm  deny
+admin.vm.property.GetDefault                  *  @tag:ai-managed  @anyvm  deny
+admin.vm.property.Help                        *  @tag:ai-managed  @anyvm  deny
+admin.vm.property.List                        *  @tag:ai-managed  @anyvm  deny
+admin.vm.property.Reset                       *  @tag:ai-managed  @anyvm  deny
+admin.vm.property.Set                         *  @tag:ai-managed  @anyvm  deny
+admin.vm.Remove                               *  @tag:ai-managed  @anyvm  deny
+admin.vm.Resume                               *  @tag:ai-managed  @anyvm  deny
+admin.vm.Shutdown                             *  @tag:ai-managed  @anyvm  deny
+admin.vm.Start                                *  @tag:ai-managed  @anyvm  deny
+admin.vm.Stats                                *  @tag:ai-managed  @anyvm  deny
+admin.vm.Suspend                              *  @tag:ai-managed  @anyvm  deny
+admin.vm.tag.Get                              *  @tag:ai-managed  @anyvm  deny
+admin.vm.tag.List                             *  @tag:ai-managed  @anyvm  deny
+admin.vm.tag.Remove                           *  @tag:ai-managed  @anyvm  deny
+admin.vm.tag.Set                              *  @tag:ai-managed  @anyvm  deny
+admin.vm.Unpause                              *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.Clear                         *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.CloneFrom                     *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.CloneTo                       *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.Import                        *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.ImportWithSize                *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.Info                          *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.List                          *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.ListSnapshots                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.Resize                        *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.Revert                        *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.Set.ephemeral                 *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.Set.revisions_to_keep         *  @tag:ai-managed  @anyvm  deny
+admin.vm.volume.Set.rw                        *  @tag:ai-managed  @anyvm  deny
+policy.List                                   *  @tag:ai-managed  @anyvm  deny
+policy.include.List                           *  @tag:ai-managed  @anyvm  deny
+policy.Get                                    *  @tag:ai-managed  @anyvm  deny
+policy.include.Get                            *  @tag:ai-managed  @anyvm  deny
+policy.GetFiles                               *  @tag:ai-managed  @anyvm  deny
+policy.Replace                                *  @tag:ai-managed  @anyvm  deny
+policy.include.Replace                        *  @tag:ai-managed  @anyvm  deny
+policy.Remove                                 *  @tag:ai-managed  @anyvm  deny
+policy.include.Remove                         *  @tag:ai-managed  @anyvm  deny
+policy.RegisterArgument                       *  @tag:ai-managed  @anyvm  deny
+policy.UnregisterArgument                     *  @tag:ai-managed  @anyvm  deny
+policy.EvalSimulate                           *  @tag:ai-managed  @anyvm  deny
+policy.EvalGUI                                *  @tag:ai-managed  @anyvm  deny
+policy.EvalSimple                             *  @tag:ai-managed  @anyvm  deny
+
+# D4. AI space opens no TCP connection into another qube through Qubes'
+# qubes.ConnectTCP: only a lead into its own slot's model qube, which A6
+# allows above. Qubes' own default file refuses it too; this makes the
+# refusal ours. @anyvm also matches @default.
+qubes.ConnectTCP           *  @tag:ai-managed  @anyvm                   deny
+
+# D5. Starting an app in another qube, reading an image from one, opening a
+# file or URL there and a clipboard paste keep Qubes' own dialog (its default
+# file); a disposable of the bare @dispvm stays refused (A1).
+
+# D6. Whonix's gateway side never runs in AI space: Whonix's addon tags a qube
+# anon-gateway from the whonix-gw feature, which a managed template may
+# advertise for itself (qubes.FeaturesRequest), and 80-whonix.policy then lets
+# that qube stop, restart and read the logs of the operator's Whonix
+# workstations, and lets them connect to it. A qube that left scope still
+# wears mcp-ai, which only the operator takes off. A Whonix qube of AI's keeps
+# the workstation side: Whonix's own rules decide it.
+whonix.GatewayCommand      *  @tag:ai-managed  @anyvm                   deny
+whonix.GatewayCommand      *  @tag:qmcp-birth  @anyvm                   deny
+whonix.GatewayCommand      *  @tag:qmcp-adopt  @anyvm                   deny
+whonix.GatewayCommand      *  @tag:mcp-ai      @anyvm                   deny
+whonix.SdwdateStatus       *  @tag:ai-managed  @anyvm                   deny
+whonix.SdwdateStatus       *  @tag:qmcp-birth  @anyvm                   deny
+whonix.SdwdateStatus       *  @tag:qmcp-adopt  @anyvm                   deny
+whonix.SdwdateStatus       *  @tag:mcp-ai      @anyvm                   deny
+whonix.NewStatus           *  @anyvm           @tag:ai-managed          deny
+whonix.NewStatus           *  @anyvm           @tag:qmcp-birth          deny
+whonix.NewStatus           *  @anyvm           @tag:qmcp-adopt          deny
+whonix.NewStatus           *  @anyvm           @tag:mcp-ai              deny
+sdwdate-gui.Connect        *  @anyvm           @tag:ai-managed          deny
+sdwdate-gui.Connect        *  @anyvm           @tag:qmcp-birth          deny
+sdwdate-gui.Connect        *  @anyvm           @tag:qmcp-adopt          deny
+sdwdate-gui.Connect        *  @anyvm           @tag:mcp-ai              deny
+sdwdate-gui.ConnectCheck   *  @anyvm           @tag:ai-managed          deny
+sdwdate-gui.ConnectCheck   *  @anyvm           @tag:qmcp-birth          deny
+sdwdate-gui.ConnectCheck   *  @anyvm           @tag:qmcp-adopt          deny
+sdwdate-gui.ConnectCheck   *  @anyvm           @tag:mcp-ai              deny
+sdwdate.Connect            *  @anyvm           @tag:ai-managed          deny
+sdwdate.Connect            *  @anyvm           @tag:qmcp-birth          deny
+sdwdate.Connect            *  @anyvm           @tag:qmcp-adopt          deny
+sdwdate.Connect            *  @anyvm           @tag:mcp-ai              deny
+sdwdate.ConnectCheck       *  @anyvm           @tag:ai-managed          deny
+sdwdate.ConnectCheck       *  @anyvm           @tag:qmcp-birth          deny
+sdwdate.ConnectCheck       *  @anyvm           @tag:qmcp-adopt          deny
+sdwdate.ConnectCheck       *  @anyvm           @tag:mcp-ai              deny
+
+# =========================================================================
+# E. THE HUB
+# =========================================================================
+
+# E1. The qmcp services, answered by qmcp-mgmt. Each one decides everything
+# about the qubes it acts on; this file only routes the call.
+# SubmitProposal and ProposalStatus touch no qube: the hub submits a proposal for the operator to accept or
+# reject in qmcp-mgmt, and reads what became of its proposals.
+qmcp.ListAIManagedQubes        *  mcp-control  qmcp-mgmt  allow
+qmcp.GetPropertyAIManaged      *  mcp-control  qmcp-mgmt  allow
+qmcp.SetPropertyAIManaged      *  mcp-control  qmcp-mgmt  allow
+qmcp.SetFeatureAIManaged       *  mcp-control  qmcp-mgmt  allow
+qmcp.LifecycleAIManaged        *  mcp-control  qmcp-mgmt  allow
+qmcp.SpawnAIManagedQube        *  mcp-control  qmcp-mgmt  allow
+qmcp.CloneAIManagedQube        *  mcp-control  qmcp-mgmt  allow
+qmcp.SpawnDisposableAIManaged  *  mcp-control  qmcp-mgmt  allow
+qmcp.GetPoolStats              *  mcp-control  qmcp-mgmt  allow
+qmcp.SubmitProposal            *  mcp-control  qmcp-mgmt  allow
+qmcp.ProposalStatus            *  mcp-control  qmcp-mgmt  allow
+
+# N. Nothing else reaches qmcp-mgmt or its template qmcp-mgmt-tpl, from any
+# qube, by any service, dialogs included: no file copy, no clipboard, no file
+# or URL opened there. The
+# operator works in it from dom0, which @anyvm does not match. It sits below C
+# and E1, the only allows into it, and above every ask that names @anyvm.
+*                                     *                     @anyvm      qmcp-mgmt               deny
+*                                     *                     @anyvm      qmcp-mgmt-tpl           deny
+# Every instance's management qube and its template wear the shared tag
+# mcp-mgmt (the install puts it there). Another instance's file may sort before this one, and its asks
+# would then meet our qmcp-mgmt before the line above; these two lines keep
+# this instance's AI space and hub out of every management qube, so no
+# file has to name another instance and the answer does not depend on which
+# file sorts first. Its own qmcp-mgmt has no ask to stop: M5 ends it.
+*                                     *                     @tag:ai-managed @tag:mcp-mgmt       deny
+*                                     *                     mcp-control @tag:mcp-mgmt           deny
+# The same for another instance's held or blocked qubes: each wears mcp-held
+# beside its own instance's badge. Only this instance's own sources are named,
+# so no file refuses another instance's qmcp-mgmt its calls on its own qubes.
+*                                     *                     @tag:ai-managed @tag:mcp-held       deny
+*                                     *                     mcp-control @tag:mcp-held           deny
+# And for a disposable of another instance's AI template, or of its held or
+# blocked disposable template: A1 and A0 refuse every source that @dispvm:
+# form, but another instance's file may sort first and its asks match it. Every
+# AI qube of every instance also wears mcp-ai, and a held one mcp-held.
+*                                     *                     @tag:ai-managed @dispvm:@tag:mcp-ai deny
+*                                     *                     mcp-control @dispvm:@tag:mcp-ai     deny
+*                                     *                     @tag:ai-managed @dispvm:@tag:mcp-held deny
+*                                     *                     mcp-control @dispvm:@tag:mcp-held   deny
+
+# E2. Command execution as root (qubes.VMShell; a copy-out is a command that
+# runs qvm-copy-to-vm in the source) and firewall on AI space. Blocked and held
+# targets were refused in A0, sinks in A5, badged management or held qubes in
+# A9, guarded targets in A7, firewall writes to a lead in A8.
+qubes.VMShell              *  mcp-control  @tag:ai-managed  allow  user=root
+admin.vm.firewall.Get      *  mcp-control  @tag:ai-managed  allow  target=@adminvm
+admin.vm.firewall.Set      *  mcp-control  @tag:ai-managed  allow  target=@adminvm
+admin.vm.firewall.Reload   *  mcp-control  @tag:ai-managed  allow  target=@adminvm
+
+# M5. qmcp-mgmt's catch-alls: nothing else, to dom0 or to any qube. No
+# qubes.VMShell or other command service into any qube: qmcp-mgmt runs nothing
+# in a qube.
+# Its by-name badge reads first, without Qubes' "Denied" notice: every hub or
+# lead request naming a qube outside the scope, or none, ends in one of them
+# (qrexec turns a missing name into @default), so a principal could raise
+# the notice at will and bury the ones that matter. Every other refused call
+# of qmcp-mgmt's keeps its notice.
+admin.vm.tag.Get                      *                     qmcp-mgmt   @anyvm                  deny  notify=no
+admin.vm.tag.List                     *                     qmcp-mgmt   @anyvm                  deny  notify=no
+*                                     *                     qmcp-mgmt   @adminvm                deny
+*                                     *                     qmcp-mgmt   @anyvm                  deny
+
+# =========================================================================
+# F. COPIES FROM AI SPACE: the operator dialog
+# =========================================================================
+
+# Every qubes.Filecopy from AI space that A did not decide (refused into or
+# out of a blocked or held qube, into @dispvm or a new disposable of an
+# AI-space template; the operator's dialog into a guarded qube, the hub or a
+# lead), D2 did not refuse (into
+# dom0), N did not refuse (into qmcp-mgmt or its template), B did not allow
+# (inside one slot, or into its dump sink) gets
+# the normal Qubes dialog, where the operator picks or confirms the
+# destination. That covers every other copy across projects.
+# qrexec turns a target that does not exist into @default, so the ask reveals
+# no qube names.
+qubes.Filecopy             *  @tag:ai-managed  @anyvm                   ask
+
+# =========================================================================
+# G. THE HUB'S OWN OPERATOR UX
+# =========================================================================
+
+# Background services the hub qube needs, and the dialogs the operator uses
+# from a terminal in it. An agent cannot reach these through any qmcp tool.
+# The hub's desktop notifications go to dom0 as AI space's do (D2). USB
+# attach, detach and listing for itself go through dialogs, sys-usb included.
+qubes.GetDate                  *  mcp-control  @default     allow  target=dom0
+qubes.Notifications            *  mcp-control  @default     allow  target=dom0
+qubes.GetDate                  *  mcp-control  @adminvm     allow
+qubes.GetImageRGBA             *  mcp-control  @adminvm     allow
+qubes.WaitForSession           *  mcp-control  @adminvm     allow
+qubes.SyncAppMenus             *  mcp-control  @adminvm     allow
+qubes.NotifyTools              *  mcp-control  @adminvm     allow
+qubes.NotifyUpdates            *  mcp-control  @adminvm     allow
+qubes.FeaturesRequest          *  mcp-control  @adminvm     allow
+qubes.GetRandomizedTime        *  mcp-control  @adminvm     allow
+qubes.Filecopy                 *  mcp-control  @anyvm       ask
+qubes.OpenInVM                 *  mcp-control  @anyvm       ask
+qubes.OpenURL                  *  mcp-control  @anyvm       ask
+qubes.ClipboardCopy            *  mcp-control  @anyvm       ask
+qubes.ClipboardPaste           *  mcp-control  @anyvm       ask
+qubes.StartApp                 *  mcp-control  @anyvm       ask
+qubes.GetImageRGBA             *  mcp-control  @anyvm       ask
+admin.vm.device.usb.Attach     *  mcp-control  mcp-control  ask  target=@adminvm
+admin.vm.device.usb.Detach     *  mcp-control  mcp-control  ask  target=@adminvm
+admin.vm.device.usb.Available  *  mcp-control  @adminvm     ask  target=@adminvm
+qubes.USB                      *  mcp-control  sys-usb      ask
+# The hub's gui agent calls the window-icon updater at every start; it stays
+# denied, with no "Denied" notice (as for AI space, D2).
+qubes.WindowIconUpdater        *  mcp-control  @adminvm     deny  notify=no
+
+# =========================================================================
+# H. THE HUB'S CATCH-ALLS: everything not allowed above is refused
+# =========================================================================
+
+*                          *  mcp-control      @adminvm                 deny
+*                          *  mcp-control      @anyvm                   deny

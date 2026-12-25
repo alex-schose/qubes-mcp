@@ -120,7 +120,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
     command, rest = args[0], args[1:]
     if command in ("-h", "--help", "help"):
-        _write_out(USAGE)
+        # The same orientation an MCP client gets at initialize.
+        _write_out(USAGE + "\n" + tools.INSTRUCTIONS + "\n")
         return EXIT_OK
     if command == "list-tools":
         if rest:

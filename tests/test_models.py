@@ -1,4 +1,4 @@
-"""Offline suite for M3b: self-hosted model qubes and the leads' model endpoints,
+"""Offline suite for self-hosted model qubes and the leads' model endpoints,
 against tests/fakequbes.py.
 
 Each expectation below is the design's, written down before the code was read
@@ -37,25 +37,13 @@ MODEL = "ai-hub-model"
 BADGE1, BADGE2 = projects.model_badge("p01"), projects.model_badge("p02")
 
 
-def findings(app, extra_policy="", **kw):
-    """`qmcp check` with dom0's policy as the daemon sees it (upstream 4.3,
-    Whonix's update lines, our rulebook), so the model-qube item can ask where
-    a model qube's updates go."""
-    import shutil
-    import tempfile
-    from test_anon import UPSTREAM, WHONIX_LINES, policy_view
-    pdir = tempfile.mkdtemp(prefix="qmcp-models-policy-")
-    try:
-        shutil.copytree(UPSTREAM, pdir, dirs_exist_ok=True)
-        pathlib.Path(pdir, "README.md").unlink(missing_ok=True)
-        shutil.copyfile(HERE.parent / "policy" / "30-mcp-control.policy",
-                        pathlib.Path(pdir, "30-mcp-control.policy"))
-        pathlib.Path(pdir, "50-config-updates.policy").write_text(WHONIX_LINES + extra_policy)
-        kw.setdefault("system_info", policy_view(app)[1])
-        kw.setdefault("policy_dir", pdir)
-        return {f"{f.status}:{f.check}": f for f in fleet.check(app, legacy_paths=(), **kw)}
-    finally:
-        shutil.rmtree(pdir)
+def findings(app, extra_policy="", answers=None, **kw):
+    """`qmcp check` with dom0's policy as qrexec would answer qmcp-mgmt
+    (upstream 4.3, Whonix's update lines plus `extra_policy`, our rulebook),
+    so the model-qube item can ask whether a model qube gets the update proxy."""
+    from policyview import Qrexec
+    kw.setdefault("policy_run", Qrexec(app, extra=extra_policy, answers=answers))
+    return {f"{f.status}:{f.check}": f for f in fleet.check(app, **kw)}
 
 
 class ModelBase(ProjectBase):
@@ -66,7 +54,7 @@ class ModelBase(ProjectBase):
         super().setUp()
         a = self.app
         a.vm(MODEL, template=a.domains["debian-13"], netvm=a.domains["ai-net-router"],
-             power="Running", tags={"ai-managed", "qmcp-proj-p00", "qmcp-owner_mcp-control"})
+             power="Running", tags={"ai-managed", "qmcp-proj-p00"})
 
     def raw(self, name):
         return self.app.domains[name].tags.raw()
@@ -107,7 +95,6 @@ class EndpointRules(ModelBase):
                                 "action=drop"])
         self.assertEqual(list(self.record().lead_firewall), live)
         self.assertIn("192.0.2.5:443", report[-1])
-        self.assertNotIn("lead DNS", " ".join(findings(self.app)))
 
     def test_a_create_says_what_the_lead_may_reach(self):
         report = fleet.create_project(self.app, "addr", "template", "ai-debian-13", (),
@@ -119,37 +106,6 @@ class EndpointRules(ModelBase):
                                       "api.anthropic.com:443")
         self.assertIn("firewall: api.anthropic.com:443 and DNS only", report[0])
 
-    def old_dns_rules(self, model="192.0.2.5:443"):
-        """The rules 0.9.21 wrote and accepted for an address endpoint."""
-        old = ["action=accept dst4=192.0.2.5/32 proto=tcp dstports=443-443",
-               "action=accept specialtarget=dns", "action=drop"]
-        self.app.domains[LEAD].__dict__["_firewall"] = list(old)
-        doc = json.loads(pathlib.Path(projects.PROJECTS_PATH).read_text())
-        doc["slots"]["p01"].update(model=model, lead_firewall=old)
-        self.write_records(doc)
-
-    def test_a_lead_set_before_keeps_its_dns_rule_and_is_warned_until_its_model_is_set_again(self):
-        self.old_dns_rules()
-        f = findings(self.app)
-        self.assertEqual(f["pass:lead firewalls"].status, "pass")      # what you accepted holds
-        warn = f["warn:lead DNS"].detail
-        self.assertIn(LEAD, warn)
-        self.assertIn("qmcp project firewall osint --model 192.0.2.5:443", warn)
-        self.assertEqual(len(self.app.domains[LEAD].__dict__["_firewall"]), 3)   # nothing changed
-        fleet.set_lead_firewall(self.app, "osint", model="192.0.2.5:443")
-        self.assertNotIn("warn:lead DNS", findings(self.app))
-
-    def test_rules_the_operator_chose_are_not_second_guessed(self):
-        self.old_dns_rules()
-        fleet.set_lead_firewall(self.app, "osint", rules=["action=accept proto=tcp dsthost=192.0.2.5 "
-                                                          "dstports=443", "action=accept specialtarget=dns",
-                                                          "action=accept proto=tcp dsthost=192.0.2.6 "
-                                                          "dstports=443", "action=drop"])
-        self.assertNotIn("warn:lead DNS", findings(self.app))
-
-    def test_a_name_endpoint_with_dns_is_no_warning(self):
-        fleet.set_lead_firewall(self.app, "osint", model="api.anthropic.com:443")
-        self.assertNotIn("warn:lead DNS", findings(self.app))
 
 
 # ======================================================================= 194: one command, in order
@@ -157,7 +113,7 @@ class EndpointRules(ModelBase):
 class MakeModelQube(ModelBase):
     def test_the_whole_workflow_in_one_command(self):
         report = fleet.set_lead_firewall(self.app, "osint", model_qube=MODEL)
-        self.assertEqual(self.raw(MODEL), {"ai-managed", "qmcp-guarded", BADGE1, "qmcp-owner_mcp-control"})
+        self.assertEqual(self.raw(MODEL), {"ai-managed", "qmcp-guarded", BADGE1})
         self.assertIsNone(self.netvm(MODEL))
         self.assertIsNone(self.netvm(LEAD))                 # a lead whose model is a qube: none
         p = self.record()
@@ -276,7 +232,7 @@ class MakeModelQube(ModelBase):
         self.assertEqual(self.raw("ollama"), before)
         fleet.guard(self.app, "ollama")
         fleet.set_lead_firewall(self.app, "osint", model_qube="ollama")
-        self.assertEqual(self.raw("ollama"), {"ai-managed", "qmcp-guarded", BADGE1})
+        self.assertEqual(self.raw("ollama"), {"ai-managed", "mcp-ai", "qmcp-guarded", BADGE1})
 
     def test_a_hub_file_that_cannot_be_read_refuses(self):
         pathlib.Path(core.HUB_PATH).unlink()
@@ -841,19 +797,21 @@ class Check(ModelBase):
         a.vm("sys-whonix", provides_network=True, netvm=a.domains["sys-net"],
              tags={"anon-gateway"})
         self.fails_on(lambda a: a.domains[MODEL].tags.add("whonix-updatevm"),
-                      f"{MODEL}: dom0's policy gives it the update proxy (sys-whonix)")
+                      f"{MODEL}: dom0's policy gives it the update proxy")
         self.app.domains[MODEL].tags.discard("whonix-updatevm")
         self.assertEqual(list(self.model_findings()), ["pass:model qubes"])
         rule = f"qubes.UpdatesProxy * {MODEL} @default allow target=sys-net\n"
         got = findings(self.app, extra_policy=rule)
-        self.assertIn(f"{MODEL}: dom0's policy gives it the update proxy (sys-net)",
+        self.assertIn(f"{MODEL}: dom0's policy gives it the update proxy",
                       got["fail:model qubes"].detail)
 
     def test_a_policy_that_does_not_load_is_incomplete_never_green(self):
-        got = {k: v for k, v in findings(self.app, extra_policy="not a rule\n").items()
+        from policyview import offline
+        got = {k: v for k, v in findings(self.app, policy_run=offline).items()
                if k.endswith(":model qubes")}
         self.assertEqual(list(got), ["error:model qubes"])
-        self.assertIn(f"where dom0's policy sends the updates of {MODEL}", got["error:model qubes"].detail)
+        self.assertIn(f"whether dom0's policy gives {MODEL} the update proxy",
+                      got["error:model qubes"].detail)
 
     def test_each_badge_out_of_place_fails(self):
         a = self.app
@@ -918,7 +876,6 @@ class Check(ModelBase):
         f = findings(self.app)
         self.app.fail.clear()
         self.assertIn("error:lead firewalls", f)
-        self.assertNotIn("pass:lead firewalls", f)
 
     def test_a_recorded_model_qube_gone_is_a_warning(self):
         self.app.domains._drop(MODEL)
@@ -931,25 +888,18 @@ class Check(ModelBase):
         self.assertIn("error:model qubes", f)
         self.assertNotIn("pass:model qubes", f)
 
-    def test_the_policy_claims_are_ours(self):
-        from test_dom0 import PolicyFacts
-        facts = PolicyFacts("test_precedence_is_clean_on_upstream_defaults")
-        facts.tmp, facts.app = self.tmp, self.app
-        clean = fleet.precedence(facts._policy(), {"domains": {}}, HUB)
-        self.assertEqual(clean, [])
-        # The ports, not `*`: a claim that lost its argument would match `*` too.
-        policy = facts._policy({"20-operator.policy": "qubes.ConnectTCP +11434 @anyvm @anyvm allow\n"
-                                                      "qubes.ConnectTCP +22 @anyvm @anyvm allow\n"})
-        self.assertIn("a TCP connection from AI space through @default",
-                      " ".join(fleet.precedence(facts._policy({"20-operator.policy":
-                               "qubes.ConnectTCP +11434 @anyvm @default allow target=sys-net\n"}),
-                               {"domains": {}}, HUB)))
-        problems = " ".join(fleet.precedence(policy, {"domains": {}}, HUB))
-        for label in ("a lead's connection to its model qube",
-                      "a worker's connection to its slot's model qube",
-                      "the hub's connection to a model qube",
-                      "a TCP connection from AI space into another qube"):
-            self.assertIn(label, problems)
+    def test_the_model_lines_are_asked_of_qrexec(self):
+        from qmcp import policyread
+        labels = {c[0] for c in policyread.CLAIMS}
+        self.assertIn("a lead's connection to its slot's model qube", labels)
+        self.assertIn("a TCP connection from AI space into another qube", labels)
+        # An earlier file that lets AI space connect anywhere is a wrong answer.
+        tags_by = {vm.name: set(vm.tags) for vm in self.app.domains}
+        r = policyread.roles(HUB, "qmcp-mgmt", tags_by)
+        f = findings(self.app, answers={("qubes.ConnectTCP+22", r["ai"], r["peer"]): "allow"})
+        self.assertIn("fail:policy behaviour", f)
+        self.assertIn("a TCP connection from AI space into another qube",
+                      f["fail:policy behaviour"].detail)
 
 
 # ======================================================================= what the lead and the hub are told
@@ -1004,7 +954,7 @@ class Command(ModelBase):
         from contextlib import redirect_stderr, redirect_stdout
         from qmcp import cli
         saved = cli._app, os.geteuid
-        cli._app, os.geteuid = (lambda: self.app), (lambda: 0)
+        cli._app, os.geteuid = (lambda: self.app), (lambda: 1000)
         out, err = io.StringIO(), io.StringIO()
         try:
             with redirect_stdout(out), redirect_stderr(err):

@@ -1,0 +1,22 @@
+# /usr/lib/systemd/system/qmcp-events.service -- qubes-mcp, in qmcp-mgmt
+#
+# qmcp-mgmt's one event daemon: listens on qubesd's admin.Events (the events
+# of the qubes it may see) and runs the restore check as soon as a qube
+# appears, a tag changes or its qmcp-id label is set or removed.
+# qmcp-pass.timer stays as the floor.
+
+[Unit]
+# Never in qmcp-mgmt-tpl itself: its root is what every qmcp-mgmt starts from.
+ConditionPathExists=!/run/qubes/this-is-templatevm
+Description=qubes-mcp: the restore check on qubesd's events
+After=qubes-qrexec-agent.service
+
+[Service]
+User=user
+ExecStart=/usr/bin/qmcp-events
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

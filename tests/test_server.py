@@ -19,7 +19,7 @@ import os
 import queue
 import re
 import shlex
-import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,35 +37,35 @@ if str(PUBLIC_DIR) not in sys.path:
 
 import qubes_mcp  # noqa: E402
 from qubes_mcp import qrexec, server, tools  # noqa: E402
+# This host's own name never decides which qmcp-mgmt the tests call.
+qrexec._own_name_cache[:] = [""]
 
 REFUSED = {"ok": False, "error": "not found or refused"}
-A = "@adminvm"
+#: The trailer the wrapper line ends a command's stdout with: exit 0, no timeout.
+END = "\n__qmcp_end 0 0\n"
+A = "qmcp-mgmt"
 LIFE = "qmcp.LifecycleAIManaged"
 PROP = "qmcp.GetPropertyAIManaged"
 RECV_TIMEOUT = 20.0
 
 EXPECTED_TOOLS = [
-    "qubes_list", "qubes_spawn", "qubes_state", "qubes_props_get", "qubes_props_set",
-    "qubes_start", "qubes_shutdown", "qubes_remove", "qubes_run", "qubes_copy",
+    "qubes_list", "qubes_spawn", "qubes_props_get", "qubes_props_set",
+    "qubes_start", "qubes_shutdown", "qubes_remove", "qubes_run",
     "qubes_firewall_get", "qubes_firewall_set", "qubes_clone", "qubes_spawn_disposable",
-    "qubes_run_disposable", "qubes_feature_set", "qubes_events", "qubes_get_pool_stats",
-    "qubes_propose_project", "qubes_propose_project_edit", "qubes_propose_dump",
+    "qubes_feature_set", "qubes_overview",
+    "qubes_propose_project", "qubes_propose_project_edit",
     "qubes_propose_lead", "qubes_propose_lead_firewall", "qubes_propose_project_delete",
-    "qubes_propose_open", "qubes_propose_manage", "qubes_propose_revoke",
-    "qubes_propose_packages", "qubes_proposals",
+    "qubes_propose_manage", "qubes_propose_revoke", "qubes_proposals",
 ]
 # Each proposal tool and the dom0 proposal type it submits.
 PROPOSAL_TYPES = {
     "qubes_propose_project": "project-create",
     "qubes_propose_project_edit": "project-edit",
-    "qubes_propose_dump": "project-dump",
     "qubes_propose_lead": "project-lead",
     "qubes_propose_lead_firewall": "project-firewall",
     "qubes_propose_project_delete": "project-delete",
-    "qubes_propose_open": "qube-open",
     "qubes_propose_manage": "qube-manage",
     "qubes_propose_revoke": "qube-revoke",
-    "qubes_propose_packages": "template-install",
 }
 SUBMIT = "qmcp.SubmitProposal"
 STATUS = "qmcp.ProposalStatus"
@@ -75,20 +75,16 @@ MINIMAL_PROPOSALS = {
     "qubes_propose_project": {"title": "OSINT", "label": "osint", "networks": ["ai-gw"],
                               "quota": 1, "lead": {"from": "template", "qube": "debian-12-xfce"}},
     "qubes_propose_project_edit": {"title": "More disk", "project": "osint", "quota": 1},
-    "qubes_propose_dump": {"title": "A sink", "project": "osint"},
     "qubes_propose_lead": {"title": "No lead", "project": "osint", "remove": True},
     "qubes_propose_lead_firewall": {"title": "New model", "project": "osint",
                                     "model": "api.anthropic.com:443"},
     "qubes_propose_project_delete": {"title": "Done", "project": "osint"},
-    "qubes_propose_open": {"title": "Install curl in the reference template",
-                           "qube": "ai-tpl-g", "for": "2h"},
     "qubes_propose_manage": {"title": "Adopt the scratch qube", "qube": "scratch"},
     "qubes_propose_revoke": {"title": "Hand the report qube back", "qube": "ai-hub-report"},
-    "qubes_propose_packages": {"title": "curl for the scrapers", "template": "ai-tpl-g",
-                               "packages": ["curl"]},
 }
 REMOVED_TOOLS = ["qubes_device_list", "qubes_device_attach", "qubes_device_detach",
-                 "qubes_install_pkg"]
+                 "qubes_install_pkg", "qubes_propose_packages", "qubes_propose_dump",
+                 "qubes_run_disposable"]
 VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 
@@ -156,9 +152,16 @@ class FakeQrexec:
 _EOF = object()
 
 
+def call_tool(name: str, arguments) -> dict:
+    """Validate and run one tool, as the CLI does."""
+    tool = tools.get_tool(name)
+    return tool.handler(tools.validate_arguments(tool, arguments))
+
+
 def _is_reply(message) -> bool:
-    if isinstance(message, list):        # a batch reply: a non-empty array of replies
-        return bool(message) and all(isinstance(m, dict) and _is_reply(m) for m in message)
+    """One JSON-RPC reply, or a batch reply: a non-empty array of them."""
+    if isinstance(message, list):
+        return bool(message) and all(map(_is_reply, message))
     return (isinstance(message, dict) and message.get("jsonrpc") == "2.0"
             and "id" in message and (("result" in message) != ("error" in message)))
 
@@ -391,7 +394,14 @@ class VersionTests(unittest.TestCase):
 
 
 class RegistryTests(unittest.TestCase):
-    def test_exactly_the_29_tools(self):
+    def test_every_tool_that_may_wait_long_runs_on_the_long_pool(self):
+        # A tool that takes a timeout, or waits for a create or a start, must
+        # never hold one of the few quick workers that serve list and kill.
+        for name in EXPECTED_TOOLS:
+            if "timeout" in tools.get_tool(name).input_schema.get("properties", {}):
+                self.assertIn(name, server.LONG_TOOLS, name)
+
+    def test_exactly_the_27_tools(self):
         self.assertEqual(list(tools.TOOLS), EXPECTED_TOOLS)
         for name in REMOVED_TOOLS:
             self.assertNotIn(name, tools.TOOLS)
@@ -438,6 +448,8 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse({"properties", "required", "additionalProperties"} & set(prop),
                              where)
 
+    @unittest.skipIf(os.environ.get("QMCP_INSTANCE"),
+                     "the prose names the qmcp-mgmt role, not this instance's qube")
     def test_proposal_descriptions_say_how_proposals_work(self):
         # What the operator asked every proposal tool to tell the model,
         # checked on the text with its line breaks folded.
@@ -448,13 +460,13 @@ class RegistryTests(unittest.TestCase):
         for name in PROPOSAL_TYPES:
             with self.subTest(tool=name):
                 text = flat(name)
-                for phrase in ("Nothing changes until the operator accepts the proposal in dom0",
+                for phrase in ("Nothing changes until the operator accepts the proposal in "
+                               "qmcp-mgmt",
                                "Only the hub can propose; a project's lead is refused.",
                                'closes as "failed"', "submit it again", "qubes_proposals",
                                "written by AI"):
                     self.assertIn(phrase, text)
-                # A dump sink removes nothing and adds no network: no second tick.
-                self.assertEqual("second tick" in text, name != "qubes_propose_dump")
+                self.assertIn("second tick", text)
         for phrase in ("keep_old, which has no default", "true keeps the old lead as a worker",
                        "false removes it with everything in it"):
             self.assertIn(phrase, flat("qubes_propose_lead"))
@@ -463,12 +475,12 @@ class RegistryTests(unittest.TestCase):
                        "a project's lead is refused", "never a reason"):
             self.assertIn(phrase, flat("qubes_proposals"))
         for phrase in ('"projects"', "has_dump", '"projects" is null when'):
-            self.assertIn(phrase, flat("qubes_get_pool_stats"))
+            self.assertIn(phrase, flat("qubes_overview"))
         # A lead read "pool cap exceeded" beside its own quota's headroom and
         # asked for more quota three times: the refusal it gets is dom0's own.
         for phrase in ('"project quota exceeded" is the quota',
                        '"pool cap exceeded" is the pool cap', "more quota does not help"):
-            self.assertIn(phrase, flat("qubes_get_pool_stats"))
+            self.assertIn(phrase, flat("qubes_overview"))
 
     def test_descriptions_speak_the_two_state_model(self):
         for tool in tools.TOOLS.values():
@@ -498,11 +510,11 @@ class ValidatorTests(unittest.TestCase):
                              "argument 'timeout': expected integer, got boolean")
         self.assert_rejected("qubes_spawn", {"name": "ai-a", "template": "t", "private_size": False},
                              "expected integer or null, got boolean")
-        self.assert_rejected("qubes_events", {"duration": True}, "got boolean")
 
     def test_a_float_is_not_an_integer(self):
         for value in (1.5, 5.0):
-            self.assert_rejected("qubes_events", {"duration": value}, "got number")
+            self.assert_rejected("qubes_run", {"name": "ai-a", "cmd": ["id"], "timeout": value},
+                                 "got number")
 
     def test_unknown_argument(self):
         self.assert_rejected("qubes_list", {"verbose": True}, "unknown argument 'verbose'")
@@ -516,8 +528,8 @@ class ValidatorTests(unittest.TestCase):
     def test_array_items_are_checked(self):
         self.assert_rejected("qubes_run", {"name": "ai-a", "cmd": ["id", 1]},
                              "argument 'cmd'[1]: expected string, got integer")
-        self.assert_rejected("qubes_events", {"duration": 1, "events": "domain-start"},
-                             "expected array or null, got string")
+        self.assert_rejected("qubes_props_get", {"name": "ai-a", "properties": "memory"},
+                             "expected array, got string")
 
     def test_enum(self):
         self.assert_rejected("qubes_spawn", {"name": "ai-a", "template": "t",
@@ -530,18 +542,24 @@ class ValidatorTests(unittest.TestCase):
                                                  "value": [1]}, "got array")
         self.validate("qubes_props_set", {"name": "ai-a", "property": "netvm", "value": None})
 
+    def test_a_command_that_cannot_be_sent_is_refused_before_anything_starts(self):
+        for tool, extra in (("qubes_run", {"name": "ai-a"}),):
+            for args, fragment in (({"cmd": "ls"}, "must be a list of strings"),
+                                   ({"cmd": []}, "an empty command"),
+                                   ({"cmd": ["ls"], "shell": True}, "must be a string"),
+                                   ({"cmd": ["a\0b"]}, "NUL"),
+                                   ({"cmd": "a\0b", "shell": True}, "NUL")):
+                with self.subTest(tool=tool, args=args):
+                    self.assert_rejected(tool, {**extra, **args}, fragment)
+
     def test_arguments_must_be_an_object(self):
         with self.assertRaises(tools.ArgumentError):
             self.validate("qubes_list", [])
         self.assertEqual(self.validate("qubes_list", None), {})
 
     def test_defaults_are_applied(self):
-        self.assertEqual(self.validate("qubes_run", {"name": "ai-a", "cmd": "ls"}),
-                         {"name": "ai-a", "cmd": "ls", "shell": False, "timeout": 60, "stdin": ""})
-        self.assertEqual(self.validate("qubes_events", {"duration": 3}),
-                         {"duration": 3, "qube": None, "events": None})
-        self.assertEqual(self.validate("qubes_copy", {"source": "a", "target": "b", "path": "p"})
-                         ["timeout"], 300)
+        self.assertEqual(self.validate("qubes_run", {"name": "ai-a", "cmd": ["ls"]}),
+                         {"name": "ai-a", "cmd": ["ls"], "shell": False, "timeout": 60, "stdin": ""})
 
     def test_omitted_netvm_and_explicit_null_stay_different(self):
         omitted = self.validate("qubes_spawn", {"name": "ai-a", "template": "t"})
@@ -582,7 +600,7 @@ class ValidatorTests(unittest.TestCase):
 
     def test_unknown_tool(self):
         with self.assertRaises(tools.UnknownTool):
-            tools.call_tool("qubes_device_list", {})
+            call_tool("qubes_device_list", {})
 
     def test_proposal_arguments_are_checked_at_every_depth(self):
         lead = {"from": "template", "qube": "debian-12-xfce"}
@@ -621,7 +639,7 @@ class ValidatorTests(unittest.TestCase):
         self.assert_rejected("qubes_propose_project_edit",
                              {"title": "t", "project": "osint", "add_networks": [True]},
                              "argument 'add_networks'[0]: expected string or null, got boolean")
-        self.assert_rejected("qubes_propose_dump", {"title": "t", "project": 3},
+        self.assert_rejected("qubes_propose_project_delete", {"title": "t", "project": 3},
                              "argument 'project': expected string, got integer")
         self.assert_rejected("qubes_proposals", {"id": "3"},
                              "argument 'id': expected integer or null, got string")
@@ -736,14 +754,218 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(converted["quota"], 40 * GiB)
         self.assertEqual(arguments["quota"], "40G")
 
-    def test_only_the_tools_with_a_quota_convert(self):
-        converting = {name for name, tool in tools.TOOLS.items() if tool.prepare is not None}
-        self.assertEqual(converting, {"qubes_propose_project", "qubes_propose_project_edit"})
+    def test_only_the_tools_with_a_quota_or_a_command_have_a_prepare_hook(self):
+        prepared = {name: tool.prepare for name, tool in tools.TOOLS.items()
+                    if tool.prepare is not None}
+        self.assertEqual(prepared, {"qubes_propose_project": tools._quota_in_bytes,
+                                    "qubes_propose_project_edit": tools._quota_in_bytes,
+                                    "qubes_run": tools._command_shape})
 
 
 # --------------------------------------------------------------------------
 # qrexec transport (in process, against the fake client)
 # --------------------------------------------------------------------------
+
+class ShellLineTests(unittest.TestCase):
+    """The wrapper line the hub sends through qubes.VMShell, run by a real
+    bash the way qubes.VMShell runs it (`exec bash`, the line and the
+    command's stdin on one stream)."""
+
+    def run_line(self, argv, seconds=10, stdin=b""):
+        start = time.monotonic()
+        proc = subprocess.run(["/bin/bash"], input=qrexec.shell_line(argv, seconds) + stdin,
+                              capture_output=True, timeout=seconds + 30)
+        took = time.monotonic() - start
+        match = qrexec._TRAILER_RE.search(proc.stdout)
+        self.assertIsNotNone(match, proc.stdout[-200:])
+        return (int(match.group(1)), match.group(2) == b"1", proc.stdout[:match.start()],
+                proc.stderr, proc.returncode, took)
+
+    def test_the_argv_arrives_exactly_and_nothing_in_it_is_shell(self):
+        marker = Path(tempfile.mkdtemp()) / "pwn"
+        self.addCleanup(shutil.rmtree, marker.parent)
+        argv = ["printf", "[%s]", "a b", "'q'", '"d"', "$(id)", f";touch {marker}", "", "x\ny", "-e"]
+        rc, killed, out, err, status, _ = self.run_line(argv)
+        self.assertEqual((rc, killed, status, err), (0, False, 0, b""))
+        self.assertEqual(out, b"[a b]['q'][\"d\"][$(id)][;touch " + str(marker).encode()
+                         + b"][][x\ny][-e]")
+        self.assertFalse(marker.exists())
+
+    def test_stdin_reaches_the_command_and_is_never_run(self):
+        marker = Path(tempfile.mkdtemp()) / "pwn"
+        self.addCleanup(shutil.rmtree, marker.parent)
+        rc, _, out, _, _, _ = self.run_line(["cat"], stdin=f"touch {marker}\nline2\n".encode())
+        self.assertEqual((rc, out), (0, f"touch {marker}\nline2\n".encode()))
+        self.assertFalse(marker.exists())
+
+    def test_the_exit_status_and_stderr_are_the_commands(self):
+        rc, killed, out, err, status, _ = self.run_line(
+            ["/bin/sh", "-c", "echo out; echo err >&2; exit 42"])
+        self.assertEqual((rc, killed, out, err, status), (42, False, b"out\n", b"err\n", 42))
+        rc, killed, _, err, _, _ = self.run_line(["qmcp-no-such-command"])
+        self.assertEqual((rc, killed), (127, False))
+        self.assertIn(b"qmcp-no-such-command", err)
+
+    def test_a_timeout_is_marked_and_a_kill_of_its_own_is_not(self):
+        rc, killed, _, _, _, took = self.run_line(["sleep", "30"], seconds=1)
+        self.assertEqual((rc, killed), (137, True))
+        self.assertLess(took, 10)
+        rc, killed, _, _, _, _ = self.run_line(["/bin/sh", "-c", "kill -9 $$"], seconds=5)
+        self.assertEqual((rc, killed), (137, False))
+
+    def test_a_descendant_that_escapes_does_not_hold_the_call_open(self):
+        # Its output goes to a file the line reads once the command ends, so a
+        # setsid child keeping a copy of stdout open cannot stall the reply.
+        _, _, _, _, _, took = self.run_line(
+            ["/bin/sh", "-c", "setsid sleep 20 >/dev/null 2>&1 </dev/null & echo started"], seconds=3)
+        self.assertLess(took, 10)
+
+    def test_an_empty_argv_is_never_sent(self):
+        with self.assertRaises(ValueError):
+            qrexec.shell_line([], 5)
+
+    def test_an_argv_the_exec_cannot_take_is_never_sent_and_one_it_can_runs(self):
+        # The kernel's per-word limit counts the NUL: 131071 bytes run, 131072
+        # fail the exec with E2BIG and no trailer (measured here), so the line
+        # is never built for one.
+        rc, _, out, _, _, _ = self.run_line(["printf", "%.3s", "x" * qrexec.MAX_WORD])
+        self.assertEqual((rc, out), (0, b"xxx"))
+        for argv in (["echo", "x" * 200000], ["echo", "x" * (qrexec.MAX_WORD + 1)],
+                     ["echo"] + ["y" * 100000] * 11):
+            with self.subTest(len(argv)), self.assertRaisesRegex(ValueError, "too large"):
+                qrexec.shell_line(argv, 5)
+        # Under the total, many large words still run.
+        rc, _, out, _, _, _ = self.run_line(["/bin/sh", "-c", 'echo $#', "s"] + ["y" * 100000] * 9)
+        self.assertEqual((rc, out), (0, b"9\n"))
+
+    def test_a_137_with_no_clock_is_unknown_not_a_timeout_or_its_own_exit(self):
+        # With /proc/uptime unreadable the line cannot tell the limit's kill
+        # from the command's own; it says `?`, and a plain exit stays `0`.
+        with mock.patch.object(qrexec, "UPTIME", "/nonexistent/qmcp-uptime"):
+            for argv, seconds in ((["sleep", "30"], 1), (["/bin/sh", "-c", "kill -9 $$"], 5)):
+                with self.subTest(argv):
+                    proc = subprocess.run(["/bin/bash"], input=qrexec.shell_line(argv, seconds),
+                                          capture_output=True, timeout=40)
+                    self.assertTrue(proc.stdout.endswith(b"\n__qmcp_end 137 ?\n"), proc.stdout)
+            proc = subprocess.run(["/bin/bash"], input=qrexec.shell_line(["true"], 5),
+                                  capture_output=True, timeout=40)
+            self.assertTrue(proc.stdout.endswith(b"\n__qmcp_end 0 0\n"), proc.stdout)
+
+
+class ShellLineUserlandTests(unittest.TestCase):
+    """The wrapper line in a qube whose userland is not GNU coreutils: a real
+    bash, with shims ahead of the real tools on PATH. Whatever the shims do,
+    the stdin that follows the line is never run as shell, and the reply ends
+    in a trailer (a `n` one when the command was never started)."""
+
+    def setUp(self):
+        self.bin = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.bin)
+        self.marker = self.bin / "pwn"
+
+    def shim(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o700)
+
+    def run_line(self, argv, seconds=5):
+        stdin = f"touch {self.marker}\necho INJECTED-$((6*7))\n".encode()
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+        proc = subprocess.run(["/bin/bash"], input=qrexec.shell_line(argv, seconds) + stdin,
+                              capture_output=True, timeout=seconds + 30, env=env)
+        self.assertNotIn(b"INJECTED-42", proc.stdout + proc.stderr)
+        self.assertFalse(self.marker.exists(), "the stdin after the line ran as shell")
+        match = qrexec._TRAILER_RE.search(proc.stdout)
+        self.assertIsNotNone(match, proc.stdout[-200:])
+        return int(match.group(1)), match.group(2), proc.stdout[:match.start()]
+
+    def test_a_date_and_a_timeout_that_print_non_digits_still_end_in_a_trailer(self):
+        # A busybox `date +%s%N` prints `1798072723%N`; the line no longer
+        # reads `date`, and the timeout's own chatter goes to the command's output.
+        self.shim("date", "echo 1798072723%N")
+        real = shutil.which("timeout")
+        self.shim("timeout", f'echo "x%N"; exec {real} "$@"')
+        rc, k, out = self.run_line(["cat"])
+        self.assertEqual((rc, k), (0, b"0"))
+        self.assertEqual(out, b"x%N\n" + f"touch {self.marker}\necho INJECTED-$((6*7))\n".encode())
+
+    def test_a_timeout_without_kill_after_is_named_and_nothing_starts(self):
+        self.shim("timeout", 'echo "timeout: unrecognized option: kill-after=1x"; exit 1')
+        self.assertEqual(self.run_line(["touch", str(self.marker)])[:2], (126, b"n"))
+        self.shim("timeout", "echo 17N; exit 0")      # a probe that "passes", then runs nothing
+        rc, k, _ = self.run_line(["true"])
+        self.assertEqual(k, b"0")
+
+    @unittest.skipUnless(shutil.which("busybox"), "no busybox here")
+    def test_busybox_date_and_timeout(self):
+        self.shim("date", 'exec busybox date "$@"')
+        self.shim("timeout", 'exec busybox timeout "$@"')
+        self.assertEqual(self.run_line(["touch", str(self.marker)])[:2], (126, b"n"))
+
+    def test_no_temporary_directory_is_named_and_nothing_starts(self):
+        self.shim("mktemp", "echo not-a-dir; exit 1")
+        self.assertEqual(self.run_line(["touch", str(self.marker)])[:2], (125, b"n"))
+
+    def test_a_wrapper_killed_part_way_hands_the_stream_to_no_shell(self):
+        # The shell that read the line was replaced by `exec`, so the bash
+        # running the wrapper dying mid-way leaves no reader of the stream.
+        self.shim("timeout", 'case "$*" in *"9 true"*) exit 0;; esac; kill -9 $PPID')
+        stdin = f"touch {self.marker}\n".encode()
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+        proc = subprocess.run(["/bin/bash"], input=qrexec.shell_line(["true"], 5) + stdin,
+                              capture_output=True, timeout=30, env=env)
+        self.assertIsNone(qrexec._TRAILER_RE.search(proc.stdout))
+        self.assertFalse(self.marker.exists())
+
+    def test_the_line_starts_with_exec_and_keeps_argv_out_of_the_script(self):
+        line = qrexec.shell_line(["printf", "%s", "a'b"], 5)
+        self.assertTrue(line.startswith(b"exec /bin/bash -c '"))
+        self.assertTrue(line.endswith(b"\n"))
+        self.assertEqual(line.count(b"\n"), 1)
+        script = shlex.split(line.decode())[3]
+        self.assertNotIn("printf %s", script)
+        self.assertEqual(script, shlex.split(qrexec.shell_line(["id"], 5).decode())[3])
+
+
+class ProjectSuiteStart(unittest.TestCase):
+    """tests/project_suite.py starts the lead seat with qubes_run, and the
+    reply must come back while the seat runs on and writes its status, under
+    every /bin/sh a lead may have."""
+
+    SHELLS = [sh for sh in ("bash", "dash") if shutil.which(sh)]
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="qmcp-seat start-"))   # a space: the paths are quoted
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / "tests").mkdir()
+        (self.dir / "tests" / "lead_seat.py").write_text(
+            "import sys, time\nprint(sys.argv[1:], flush=True)\ntime.sleep(5)\nsys.exit(7)\n")
+        self.out, self.rc = self.dir / "seat.out", self.dir / "seat.rc"
+
+    def wait_for(self, path, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not path.exists():
+            time.sleep(0.1)
+        return path.exists()
+
+    def test_the_start_answers_at_once_and_the_seat_writes_its_status(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import project_suite
+        self.assertIn("bash", self.SHELLS)
+        cmd = project_suite.start_command(str(self.dir), ["--other", "a b"], str(self.out),
+                                          str(self.rc))
+        for sh in self.SHELLS:
+            with self.subTest(shell=sh):
+                for f in (self.out, self.rc):
+                    f.unlink(missing_ok=True)
+                rc, killed, out, _, _, took = ShellLineTests.run_line(self, [sh, "-c", cmd], 10)
+                self.assertEqual((rc, killed, out), (0, False, b"started\n"))
+                self.assertLess(took, 3)                        # the seat sleeps 5 s
+                self.assertTrue(self.wait_for(self.rc, 15))
+                time.sleep(0.2)
+                self.assertEqual(self.rc.read_text().strip(), "7")
+                self.assertIn("['--other', 'a b']", self.out.read_text())
+
 
 class QrexecTests(InProcessFakeCase):
     def test_target_shape(self):
@@ -762,17 +984,129 @@ class QrexecTests(InProcessFakeCase):
             del os.environ[qrexec.CLIENT_ENV]
             self.assertEqual(qrexec.client_path(), "/usr/lib/qubes/qrexec-client-vm")
 
-    def test_dom0_replies_pass_through(self):
+    def test_the_services_go_to_qmcp_mgmt_by_name(self):
+        self.fake.answer({"qmcp.GetPoolStats": {"json": {"ok": True}}})
+        qrexec.call_qmcp("qmcp.GetPoolStats")
+        self.assertEqual(self.fake.calls()[-1][:2], ("qmcp-mgmt", "qmcp.GetPoolStats"))
+        # Another instance's server is started with its own qmcp-mgmt.
+        with mock.patch.dict(os.environ, {qrexec.MGMT_ENV: "qmcp-mgmt-lab"}):
+            qrexec.call_qmcp("qmcp.GetPoolStats")
+        self.assertEqual(self.fake.calls()[-1][:2], ("qmcp-mgmt-lab", "qmcp.GetPoolStats"))
+        # A setting that is no qube name (dom0, an @-token) starts nothing.
+        before = len(self.fake.calls())
+        for bad in ("dom0", "@adminvm", "@tag:ai-managed", "a b"):
+            with mock.patch.dict(os.environ, {qrexec.MGMT_ENV: bad}):
+                self.assertEqual(qrexec.call_qmcp("qmcp.GetPoolStats"), REFUSED, bad)
+        self.assertEqual(len(self.fake.calls()), before)
+
+    def test_instance_ns_hub_finds_its_qmcp_mgmt_from_its_own_name(self):
+        self.fake.answer({"qmcp.GetPoolStats": {"json": {"ok": True}}})
+        env = {k: v for k, v in os.environ.items() if k != qrexec.MGMT_ENV}
+        # Every name that is no instance hub's falls back to the default
+        # instance's qmcp-mgmt, whatever instance the suite runs as
+        # (`tests/instance_run.py` rewrites the literal, not the constant).
+        default = qrexec.DEFAULT_MGMT
+        cases = {"mcp-control-lab": "qmcp-mgmt-lab", "mcp-control": "qmcp-mgmt",
+                 "ai-osint-lead": default, "": default,
+                 # Not an instance name: the default, which N's policy refuses.
+                 "mcp-control-Lab": default, "mcp-control-1ab": default,
+                 "mcp-control-abcdefghi": default}
+        for own, want in cases.items():
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(qrexec, "_own_name_cache", [own]):
+                qrexec.call_qmcp("qmcp.GetPoolStats")
+                self.assertEqual(self.fake.calls()[-1][0], want, own)
+                # The setting wins over the name: a lead of instance N sets it.
+                with mock.patch.dict(os.environ, {qrexec.MGMT_ENV: "qmcp-mgmt-x"}):
+                    qrexec.call_qmcp("qmcp.GetPoolStats")
+                self.assertEqual(self.fake.calls()[-1][0], "qmcp-mgmt-x", own)
+
+    def test_the_instance_rule_is_qmcp_mgmts(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dom0"))
+        from qmcp import names
+        self.assertEqual(qrexec._INSTANCE_RE.pattern, names.NAME_RE.pattern)
+        self.assertEqual(qrexec._INSTANCE_RESERVED, names.RESERVED)
+        env = {k: v for k, v in os.environ.items() if k != qrexec.MGMT_ENV}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(qrexec, "_own_name_cache", ["mcp-control-tpl"]):
+            self.assertEqual(qrexec.mgmt(), qrexec.DEFAULT_MGMT)
+
+    def test_the_own_name_is_read_from_qubesdb_and_a_failure_is_not_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "qubesdb-read"
+
+            def answer(body):
+                fake.write_text("#!/bin/sh\n" + body + "\n")
+                fake.chmod(0o755)
+            cache, warned = [], []
+            with mock.patch.object(qrexec, "QUBESDB_READ", str(fake)), \
+                    mock.patch.object(qrexec, "_own_name_cache", cache), \
+                    mock.patch.object(qrexec, "_own_name_warned", warned):
+                with self.assertLogs("qubes_mcp.qrexec", "WARNING") as logs:
+                    self.assertEqual(qrexec._own_name(), "")    # no such program yet
+                    answer("exit 1")
+                    self.assertEqual(qrexec._own_name(), "")    # rc != 0
+                self.assertEqual(len(logs.records), 1)          # said once
+                self.assertEqual(cache, [])                     # a failure is not kept
+                answer('[ "$1" = /name ] && printf "mcp-control-lab\\n"')
+                self.assertEqual(qrexec._own_name(), "mcp-control-lab")
+                answer("printf other")
+                self.assertEqual(qrexec._own_name(), "mcp-control-lab")   # kept once read
+
+    def shell(self, response, **kw):
+        self.fake.answer({"ai-a qubes.VMShell": response})
+        return qrexec.call_shell("ai-a", ["id"], 5, timeout=30, **kw)
+
+    def test_a_command_that_ran_is_its_status_output_and_stderr(self):
+        got = self.shell({"ran": {"stdout": "o\n__qmcp_end 1 1\nmore", "stderr": "e", "rc": 3}})
+        self.assertEqual(got, qrexec.ShellRun(3, False, b"o\n__qmcp_end 1 1\nmore", b"e"))
+        self.assertEqual(self.shell({"ran": {"rc": 137, "killed": True}}),
+                         qrexec.ShellRun(137, True, b"", b""))
+        [(target, service, payload)] = self.fake.calls()[-1:]
+        self.assertEqual((target, service, payload["cmd"], payload["timeout"]),
+                         ("ai-a", "qubes.VMShell", ["id"], 5))
+
+    def test_a_reply_without_the_trailer_is_the_refusal_whatever_its_status(self):
+        # A policy denial (exit 126), a qube that does not exist, a wrapper cut
+        # short: none reached the trailer, and none is told apart.
+        with self.assertLogs("qubes_mcp.qrexec", level="INFO"):
+            for response in ({"raw": "", "rc": 126}, {"raw": "", "rc": 127},
+                             {"raw": "out", "rc": 0}, {"raw": "\n__qmcp_end 0 0\nx", "rc": 0},
+                             {"raw": "\n__qmcp_end 0 2\n", "rc": 0},
+                             {"raw": "", "stderr": "Request refused", "rc": 1}):
+                with self.subTest(response):
+                    self.assertEqual(self.shell(response), REFUSED)
+
+    def test_an_argv_too_large_is_named_and_no_call_is_made(self):
+        before = len(self.fake.calls())
+        self.assertEqual(qrexec.call_shell("ai-a", ["echo", "x" * 200000], 5, timeout=30),
+                         {"ok": False, "error": qrexec.TOO_BIG})
+        self.assertEqual(len(self.fake.calls()), before)
+        self.assertIn("128 KiB", qrexec.TOO_BIG)
+        self.assertIn("stdin", qrexec.TOO_BIG)
+
+    def test_an_end_whose_cause_is_unknown_says_so(self):
+        got = self.shell({"raw": "out\n__qmcp_end 137 ?\n", "rc": 137})
+        self.assertEqual(got["ok"], False)
+        self.assertIn("ended with 137; whether by the time limit is unknown", got["error"])
+
+    def test_a_command_never_started_is_named_and_an_unknown_reason_is_the_refusal(self):
+        for rc in (125, 126):
+            with self.subTest(rc=rc):
+                self.assertEqual(self.shell({"raw": f"\n__qmcp_end {rc} n\n", "rc": rc}),
+                                 {"ok": False, "error": qrexec.NOT_STARTED[rc]})
+        with self.assertLogs("qubes_mcp.qrexec", level="INFO"):
+            self.assertEqual(self.shell({"raw": "\n__qmcp_end 1 n\n", "rc": 1}), REFUSED)
+
+    def test_mgmt_replies_pass_through(self):
         self.fake.answer({"qmcp.GetPoolStats": {"json": {"ok": True, "n": 1}}})
         self.assertEqual(qrexec.call_qmcp("qmcp.GetPoolStats"), {"ok": True, "n": 1})
 
-    def test_a_dom0_refusal_passes_through_unchanged(self):
-        # The dom0 services exit 1 after printing a refusal; it must still arrive.
+    def test_a_mgmt_refusal_passes_through_unchanged(self):
+        # qmcp-mgmt's services exit 1 after printing a refusal; it must still arrive.
         refusal = {"ok": False, "error": "pool cap exceeded", "detail": [1, 2]}
         self.fake.answer({"qmcp.GetPoolStats": {"json": refusal}})
         self.assertEqual(qrexec.call_qmcp("qmcp.GetPoolStats"), refusal)
-        self.fake.answer({"ai-a qmcp.RunInAIManaged": {"json": refusal}})
-        self.assertEqual(qrexec.call_service("ai-a", "qmcp.RunInAIManaged", {}), refusal)
 
     def test_every_transport_failure_is_the_same_refusal(self):
         cases = {
@@ -791,10 +1125,9 @@ class QrexecTests(InProcessFakeCase):
             for label, response in cases.items():
                 with self.subTest(label):
                     self.fake.answer({"qmcp.GetPoolStats": response,
-                                      "qmcp.RunInAIManaged": response})
+                                      "qubes.VMShell": response})
                     self.assertEqual(qrexec.call_qmcp("qmcp.GetPoolStats"), REFUSED)
-                    self.assertEqual(qrexec.call_service("ai-a", "qmcp.RunInAIManaged", {}),
-                                     REFUSED)
+                    self.assertEqual(qrexec.call_shell("ai-a", ["id"], 5, timeout=30), REFUSED)
 
     def test_a_timeout_is_the_same_refusal(self):
         self.fake.answer({"qmcp.GetPoolStats": {"sleep": 5, "json": {"ok": True}}})
@@ -816,12 +1149,12 @@ class QrexecTests(InProcessFakeCase):
                     mock.patch.dict(os.environ, {qrexec.CLIENT_ENV: str(client)}), \
                     self.assertLogs("qubes_mcp.qrexec", level="WARNING"):
                 self.assertEqual(qrexec.call_qmcp("qmcp.GetPoolStats"), REFUSED)
-                self.assertEqual(qrexec.call_service("ai-a", "qmcp.RunInAIManaged", {}), REFUSED)
+                self.assertEqual(qrexec.call_shell("ai-a", ["id"], 5, timeout=30), REFUSED)
                 self.assertEqual(qrexec.call_admin("admin.vm.firewall.Get", "ai-a"), REFUSED)
 
     def test_invalid_targets_never_start_a_process(self):
         for name in ("dom0", "@adminvm", "a\n"):
-            self.assertEqual(qrexec.call_service(name, "qmcp.RunInAIManaged", {}), REFUSED)
+            self.assertEqual(qrexec.call_shell(name, ["id"], 5, timeout=30), REFUSED)
             self.assertEqual(qrexec.call_admin("admin.vm.firewall.Get", name), REFUSED)
         self.assertEqual(self.fake.calls(), [])
 
@@ -855,7 +1188,7 @@ class ClientTimeoutTests(unittest.TestCase):
     def calls_made(self, name: str, arguments: dict) -> list:
         seen = []
 
-        def fake_run(target, service, stdin, timeout):
+        def fake_run(target, service, stdin, timeout, with_stderr=False):
             seen.append((target, service, timeout))
             killed = any(s == LIFE and b'"kill"' in i for _, s, i in requests)
             requests.append((target, service, stdin))
@@ -866,20 +1199,21 @@ class ClientTimeoutTests(unittest.TestCase):
             elif service == PROP:
                 # A killed qube reads Halted, as dom0 reads it back.
                 out = b'{"ok": true, "value": "%s"}' % (b"Halted" if killed else b"Running")
+            elif service == "qubes.VMShell":
+                out = b"\n__qmcp_end 0 0\n"
             else:
                 out = b'{"ok": true}'
             return subprocess.CompletedProcess([target, service], 0, out, b"")
 
         requests: list = []
         with mock.patch.object(qrexec, "_run", fake_run):
-            tools.call_tool(name, arguments)
+            call_tool(name, arguments)
         return seen
 
     def test_timeouts(self):
         cases = [
             ("qubes_list", {}, [(A, "qmcp.ListAIManagedQubes", 60)]),
-            ("qubes_get_pool_stats", {}, [(A, "qmcp.GetPoolStats", 60)]),
-            ("qubes_state", {"name": "ai-a"}, [(A, PROP, 60)] * 4),
+            ("qubes_overview", {}, [(A, "qmcp.GetPoolStats", 60)]),
             ("qubes_props_get", {"name": "ai-a", "properties": ["memory"]}, [(A, PROP, 60)]),
             ("qubes_props_set", {"name": "ai-a", "property": "vcpus", "value": 2},
              [(A, "qmcp.SetPropertyAIManaged", 60)]),
@@ -894,22 +1228,12 @@ class ClientTimeoutTests(unittest.TestCase):
             ("qubes_start", {"name": "ai-a"}, [(A, LIFE, 120)]),
             ("qubes_shutdown", {"name": "ai-a"}, [(A, LIFE, 120)]),
             ("qubes_remove", {"name": "ai-a"}, [(A, LIFE, 120)]),
-            ("qubes_events", {"duration": 45}, [(A, "qmcp.AIManagedEvents", 55)]),
-            ("qubes_events", {"duration": 0}, [(A, "qmcp.AIManagedEvents", 11)]),
-            ("qubes_events", {"duration": -7}, [(A, "qmcp.AIManagedEvents", 11)]),
-            ("qubes_run", {"name": "ai-a", "cmd": "true"}, [("ai-a", "qmcp.RunInAIManaged", 90)]),
-            ("qubes_run", {"name": "ai-a", "cmd": "true", "timeout": 7},
-             [("ai-a", "qmcp.RunInAIManaged", 37)]),
-            ("qubes_copy", {"source": "ai-a", "target": "ai-b", "path": "/x"},
-             [("ai-a", "qmcp.CopyToAIManaged", 330)]),
-            ("qubes_copy", {"source": "ai-a", "target": "ai-b", "path": "/x", "timeout": 10},
-             [("ai-a", "qmcp.CopyToAIManaged", 40)]),
+            ("qubes_run", {"name": "ai-a", "cmd": ["true"]}, [("ai-a", "qubes.VMShell", 90)]),
+            ("qubes_run", {"name": "ai-a", "cmd": ["true"], "timeout": 7},
+             [("ai-a", "qubes.VMShell", 37)]),
             ("qubes_firewall_get", {"name": "ai-a"}, [("ai-a", "admin.vm.firewall.Get", 60)]),
             ("qubes_firewall_set", {"name": "ai-a", "rules": "action=drop"},
              [("ai-a", "admin.vm.firewall.Set", 60), ("ai-a", "admin.vm.firewall.Reload", 60)]),
-            ("qubes_run_disposable", {"template": "ai-dvm", "cmd": ["id"], "timeout": 5},
-             [(A, "qmcp.SpawnDisposableAIManaged", 300), (A, LIFE, 120), (A, PROP, 60),
-              ("disp7", "qmcp.RunInAIManaged", 35), (A, LIFE, 120), (A, PROP, 60)]),
             ("qubes_proposals", {}, [(A, STATUS, 60)]),
             ("qubes_proposals", {"id": 4}, [(A, STATUS, 60)]),
         ] + [(name, arguments, [(A, SUBMIT, 60)])
@@ -921,42 +1245,12 @@ class ClientTimeoutTests(unittest.TestCase):
                 self.assertEqual(self.calls_made(name, arguments), expected)
 
 
-class RunDisposableWaitTests(InProcessFakeCase):
-    def test_a_disposable_that_never_runs_is_killed(self):
-        self.fake.answer({PROP: {"json": {"ok": True, "value": "Halted"}}})
-        with mock.patch.object(tools, "_START_POLL_ATTEMPTS", 3), \
-                mock.patch.object(tools, "_START_POLL_INTERVAL_SECONDS", 0.01):
-            result = tools.call_tool("qubes_run_disposable", {"template": "ai-dvm", "cmd": ["id"]})
-        self.assertEqual(result, {"ok": False, "name": "disp1234", "stage": "wait",
-                                  "error": "disposable did not reach Running state in time",
-                                  "teardown": "killed"})
-        poll = (A, PROP, {"name": "disp1234", "property": "power_state"})
-        self.assertEqual(self.fake.calls(), [
-            (A, "qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm"}),
-            (A, LIFE, {"name": "disp1234", "action": "start"}),
-            poll, poll, poll,
-            (A, LIFE, {"name": "disp1234", "action": "kill"}),
-            poll,
-        ])
-
-
 # --------------------------------------------------------------------------
 # The server in process: failure paths that need a custom registry
 # --------------------------------------------------------------------------
 
-# What the agent reads when the teardown could not be confirmed, and when the
-# spawn's reply never came: fixed text, never dom0's.
-TEARDOWN_FAILED = "the disposable could not be confirmed killed; it may still be running"
+# What the agent reads when the spawn's reply never came: fixed text, never dom0's.
 SPAWN_LOST = "no reply to the spawn in time: a disposable may exist; check qubes_list"
-OUT_OF_REACH = ("the disposable left the caller's reach before its kill was confirmed; "
-                "it may still be running")
-GONE = {"ok": False, "error": "not found"}
-BUSY = {"ok": False, "error": "busy: the qube is being changed; try again"}
-SLOTS = {"ok": False, "error": "too many concurrent calls"}
-# The teardown's waits, shortened so a test takes seconds, not minutes.
-FAST = {"TEARDOWN_SECONDS": 3.0, "_KILL_RETRY_FIRST_SECONDS": 0.05,
-        "_KILL_RETRY_MAX_SECONDS": 0.2, "_START_SETTLE_SECONDS": 0.6,
-        "_START_POLL_INTERVAL_SECONDS": 0.05}
 
 
 @contextlib.contextmanager
@@ -973,260 +1267,21 @@ def _quiet():
         logger.removeHandler(handler)
 
 
-class DisposableTeardownTests(InProcessFakeCase):
-    """qubes_run_disposable ends its disposable, or says it could not.
-
-    The fake models what the teardown has to get past: dom0's qube lock (a
-    kill while dom0 still runs the start is refused as busy), Qubes' pre-start
-    (a kill then returns success and changes nothing, and the qube reads
-    Halted), and a kill on a halted qube failing "action failed"."""
-
-    def run_disposable(self, args=None, **patch):
-        patches = dict(FAST, **patch)
-        with mock.patch.multiple(tools, **{k: v for k, v in patches.items()
-                                           if hasattr(tools, k)}), \
-                self._missing(patches):
-            return tools.call_tool("qubes_run_disposable",
-                                   args or {"template": "ai-dvm", "cmd": ["id"]})
-
-    @staticmethod
-    def _missing(patches):
-        # Constants the code under test may not have yet: created for the
-        # test, so a missing fix fails an assertion rather than erroring.
-        stack = contextlib.ExitStack()
-        for key, value in patches.items():
-            if not hasattr(tools, key):
-                stack.enter_context(mock.patch.object(tools, key, value, create=True))
-        return stack
-
-    def power(self) -> str:
-        """The disposable's power state as the fake's dom0 reads it now (not logged)."""
-        log = self.fake.log_path.read_text()
-        try:
-            return qrexec.call_qmcp(PROP, {"name": D, "property": "power_state"})["value"]
-        finally:
-            self.fake.log_path.write_text(log)
-
-    def test_a_kill_refused_as_busy_is_tried_again_until_it_is_confirmed(self):
-        self.fake.answer({LIFE: [{"match": {"action": "kill"},
-                                  "sequence": [{"json": BUSY}, {"json": SLOTS},
-                                               {"json": {"ok": True}}]}]})
-        self.assertEqual(self.run_disposable(),
-                         {"ok": True, "name": D, "rc": 0, "stdout": "out\n", "stderr": ""})
-        poll = POLL
-        run = (D, "qmcp.RunInAIManaged", {"cmd": ["id"], "shell": False, "timeout": 60,
-                                          "stdin": ""})
-        self.assertEqual(self.fake.calls(), [SPAWN, START, poll, run, KILL, KILL, KILL, poll])
-        self.assertEqual(self.power(), "Halted")
-
-    def test_a_kill_never_confirmed_says_so_within_one_deadline(self):
-        self.fake.answer({LIFE: [{"match": {"action": "kill"}, "json": BUSY}]})
-        began = time.monotonic()
-        with self.assertLogs("qubes_mcp.tools", level="WARNING"):
-            result = self.run_disposable(TEARDOWN_SECONDS=1.0)
-        self.assertLess(time.monotonic() - began, 4)
-        self.assertEqual(result, {"ok": False, "name": D, "stage": "kill",
-                                  "error": TEARDOWN_FAILED, "teardown": "failed",
-                                  "rc": 0, "stdout": "out\n", "stderr": ""})
-        kills = [c for c in self.fake.calls() if c == KILL]
-        self.assertGreater(len(kills), 2)
-        self.assertNotIn(POLL, self.fake.calls()[4:])   # a busy kill is never read back
-
-    def test_a_hung_kill_is_cut_to_the_deadline(self):
-        # One kill that never answers must not outlast the teardown's deadline.
-        self.fake.answer({LIFE: [{"match": {"action": "kill"}, "sleep": 10,
-                                  "json": {"ok": True}}]})
-        began = time.monotonic()
-        with _quiet():
-            result = self.run_disposable(TEARDOWN_SECONDS=1.0)
-        self.assertLess(time.monotonic() - began, 4)
-        self.assertEqual(result["teardown"], "failed", result)
-
-    def test_a_start_refused_before_acting_is_not_started_and_never_killed(self):
-        # The texts are dom0's: pinned to its source, so a reworded refusal
-        # there cannot quietly fall back to a kill here.
-        import re
-        source = (PUBLIC_DIR / "dom0" / "qmcp" / "services.py").read_text()
-        dom0s = set(re.findall(r'^NO_AUDIT_[A-Z]+ = "([^"]+)"$', source, re.M))
-        self.assertEqual(len(dom0s), 3)
-        self.assertEqual(tools.NOT_ACTED, dom0s)
-        for text in sorted(dom0s):
-            with self.subTest(text):
-                self.fake.reset()
-                self.fake.answer({LIFE: [{"match": {"action": "start"},
-                                          "json": {"ok": False, "error": text}}],
-                                  PROP: [{"match": {"property": "power_state"},
-                                          "json": {"ok": True, "value": "Halted"}}]})
-                self.assertEqual(self.run_disposable(),
-                                 {"ok": False, "name": D, "stage": "start", "error": text,
-                                  "teardown": "not started"})
-                self.assertNotIn(KILL, self.fake.calls())
-
-    def test_a_disposable_that_reads_halted_once_then_runs_is_killed(self):
-        # Qubes' pre-start reads halted: one read is not enough to leave it.
-        self.fake.answer({LIFE: [{"match": {"action": "start"},
-                                  "json": {"ok": False, "error": sorted(tools.NOT_ACTED)[0]}}],
-                          PROP: [{"match": {"property": "power_state"},
-                                  "sequence": [{"json": {"ok": True, "value": "Halted"}},
-                                               {"json": {"ok": True, "value": "Running"}},
-                                               {"json": {"ok": True, "value": "Halted"}}]}]})
-        result = self.run_disposable()
-        self.assertEqual(result["teardown"], "killed", result)
-
-    def test_a_preloaded_disposable_whose_start_was_refused_is_killed(self):
-        # It arrives running: a start refused before acting leaves it running.
-        self.fake.answer({LIFE: [{"match": {"action": "start"},
-                                  "json": {"ok": False, "error": sorted(tools.NOT_ACTED)[0]}}],
-                          PROP: [{"match": {"property": "power_state"},
-                                  "sequence": [{"json": {"ok": True, "value": "Running"}},
-                                               {"json": {"ok": True, "value": "Halted"}}]}]})
-        result = self.run_disposable()
-        self.assertEqual((result["stage"], result["teardown"]), ("start", "killed"), result)
-        self.assertIn(KILL, self.fake.calls())
-
-    def test_a_failed_run_says_whether_its_disposable_was_killed(self):
-        failed = {"json": {"ok": False, "error": "no such file"}}
-        self.fake.answer({"qmcp.RunInAIManaged": failed})
-        self.assertEqual(self.run_disposable(),
-                         {"ok": False, "name": D, "stage": "run", "error": "no such file",
-                          "teardown": "killed"})
-        self.fake.reset()
-        self.fake.answer({"qmcp.RunInAIManaged": failed,
-                          LIFE: [{"match": {"action": "kill"}, "json": BUSY}]})
-        with self.assertLogs("qubes_mcp.tools", level="WARNING"):
-            self.assertEqual(self.run_disposable(TEARDOWN_SECONDS=0.5),
-                             {"ok": False, "name": D, "stage": "run",
-                              "error": "no such file", "teardown": "failed"})
-
-    def test_a_start_whose_reply_was_lost_is_killed_once_dom0_has_started_it(self):
-        # The client gives up on a start dom0 goes on with. dom0's qube
-        # lock refuses the kill as busy until the start is done; then it runs.
-        self.fake.answer({LIFE: [{"match": {"action": "start"}, "sleep": 1.5,
-                                  "json": {"ok": True}}]})
-        with self.assertLogs("qubes_mcp.qrexec", level="WARNING"):
-            result = self.run_disposable(LIFECYCLE_TIMEOUT=0.5, TEARDOWN_SECONDS=6.0)
-        self.assertEqual(result, {"ok": False, "name": D, "stage": "start",
-                                  "error": "not found or refused", "teardown": "killed"})
-        time.sleep(0.2)
-        self.assertEqual(self.power(), "Halted")
-
-    def test_a_kill_during_pre_start_is_read_back_and_made_again(self):
-        # Measured on hardware: a kill while Qubes is still starting the qube
-        # returns success, the qube reads Halted, and it comes up afterwards.
-        # A start outside dom0's qube lock (qrexec's own) meets it that way.
-        self.fake.answer({LIFE: [{"match": {"action": "start"}, "sleep": 1.0,
-                                  "unlocked": True, "json": {"ok": True}}]})
-        with self.assertLogs("qubes_mcp.qrexec", level="WARNING"):
-            result = self.run_disposable(LIFECYCLE_TIMEOUT=0.3, TEARDOWN_SECONDS=8.0,
-                                         _START_SETTLE_SECONDS=1.5)
-        self.assertEqual(result["teardown"], "killed", result)
-        time.sleep(0.2)
-        self.assertEqual(self.power(), "Halted")
-        kills = [c for c in self.fake.calls() if c == KILL]
-        self.assertGreaterEqual(len(kills), 2)
-
-    def test_an_accepted_kill_during_a_pre_start_is_no_sign_it_was_down(self):
-        # The start's reply was lost and the kill came back ok, which in a
-        # pre-start changes nothing; a "not found" then may be the operator
-        # taking a qube that is coming up out of reach.
-        self.fake.answer({LIFE: [{"match": {"action": "start"}, "sleep": 1.0,
-                                  "unlocked": True, "json": {"ok": True}}],
-                          PROP: {"json": GONE}})
-        with _quiet():
-            result = self.run_disposable(LIFECYCLE_TIMEOUT=0.3)
-        self.assertEqual(result, {"ok": False, "name": D, "stage": "start",
-                                  "error": "not found or refused", "teardown": "out of reach"})
-
-    def test_gone_is_confirmed_but_an_opaque_read_is_not(self):
-        gone = GONE
-        cases = [
-            # dom0 says "not found" for a qube that left the caller's scope too
-            # (revoked, moved): with no sign it was ever down, it is not "killed".
-            ("the kill finds it gone", {LIFE: [{"match": {"action": "kill"}, "json": gone}]},
-             "out of reach"),
-            # "action failed" may be a kill that failed on a running qube: no sign it was down.
-            ("gone after a failed kill", {
-                LIFE: [{"match": {"action": "kill"},
-                        "json": {"ok": False, "error": "action failed"}}],
-                PROP: {"sequence": [{"json": {"ok": True, "value": "Running"}}, {"json": gone}]}},
-             "out of reach"),
-            # An accepted kill, then a read that it is up again, then gone: not "killed".
-            ("up after an accepted kill, then gone", {
-                LIFE: [{"match": {"action": "kill"},
-                        "sequence": [{"json": {"ok": True}}, {"json": gone}]}],
-                PROP: {"json": {"ok": True, "value": "Running"}}},
-             "out of reach"),
-            ("gone after a kill that was refused", {LIFE: [{"match": {"action": "kill"},
-                                                            "sequence": [{"json": BUSY},
-                                                                         {"json": gone}]}]},
-             "out of reach"),
-            ("the read-back finds it gone", {PROP: {"sequence": [
-                {"json": {"ok": True, "value": "Running"}}, {"json": gone}]}}, "killed"),
-            # The transport's refusal is no answer about the qube: never "gone".
-            ("the read-back is refused", {PROP: {"sequence": [
-                {"json": {"ok": True, "value": "Running"}}, {"raw": ""}]}}, "failed"),
-        ]
-        for label, answers, teardown in cases:
-            with self.subTest(label):
-                self.fake.reset()
-                self.fake.answer(answers)
-                with _quiet():
-                    result = self.run_disposable(TEARDOWN_SECONDS=0.6)
-                self.assertEqual(result.get("teardown", "killed"), teardown, result)
-                self.assertEqual(result["ok"], teardown == "killed", result)
-                if teardown == "out of reach":
-                    self.assertEqual(result["error"], OUT_OF_REACH)
-
-    def test_a_failed_run_whose_disposable_left_reach_says_so(self):
-        self.fake.answer({"qmcp.RunInAIManaged": {"json": {"ok": False, "error": "no such file"}},
-                          LIFE: [{"match": {"action": "kill"}, "json": GONE}]})
-        self.assertEqual(self.run_disposable(),
-                         {"ok": False, "name": D, "stage": "run", "error": "no such file",
-                          "teardown": "out of reach"})
-
-    def test_a_lost_spawn_reply_says_a_disposable_may_exist(self):
-        self.fake.answer({"qmcp.SpawnDisposableAIManaged": {
-            "sleep": 1.5, "json": {"ok": True, "name": D}}})
-        with self.assertLogs("qubes_mcp.qrexec", level="WARNING"):
-            self.assertEqual(self.run_disposable(CREATE_TIMEOUT=0.5),
-                             {"ok": False, "stage": "spawn", "error": SPAWN_LOST})
-        # A refusal, a policy denial among them, stays the opaque one.
-        self.fake.reset()
-        self.fake.answer({"qmcp.SpawnDisposableAIManaged": {"raw": "", "rc": 126}})
-        self.assertEqual(self.run_disposable(),
-                         {"ok": False, "stage": "spawn", "error": "not found or refused"})
-
-    def test_a_disposable_is_registered_only_while_its_call_runs(self):
-        seen = []
-        real = tools._lifecycle
-
-        def spy(name, action, *args, **kwargs):
-            seen.append(sorted(getattr(tools, "_live", ())))
-            return real(name, action, *args, **kwargs)
-
-        with mock.patch.object(tools, "_lifecycle", spy):
-            self.run_disposable()
-        self.assertEqual(seen[0], [D])
-        self.assertEqual(sorted(getattr(tools, "_live", ())), [])
-
-
 class LostInQubeCallTests(InProcessFakeCase):
     """An in-qube call whose reply never came reached its qube (a refusal is
     answered at once), so the tool says the work may have run."""
 
     CASES = [
-        ("qubes_run", {"name": "ai-a", "cmd": ["true"], "timeout": 1}, "qmcp.RunInAIManaged"),
-        ("qubes_copy", {"source": "ai-a", "target": "ai-b", "path": "/x", "timeout": 1},
-         "qmcp.CopyToAIManaged"),
+        ("qubes_run", {"name": "ai-a", "cmd": ["true"], "timeout": 1}, "qubes.VMShell"),
     ]
 
     def test_no_answer_in_time_says_the_work_may_have_run(self):
         for tool, arguments, service in self.CASES:
             with self.subTest(tool):
-                self.fake.answer({service: {"sleep": 1.5, "json": {"ok": True}}})
+                self.fake.answer({service: {"sleep": 1.5, "ran": {}}})
                 with mock.patch.object(tools, "EXEC_MARGIN", -0.5), \
                         self.assertLogs("qubes_mcp.qrexec", level="WARNING"):
-                    reply = tools.call_tool(tool, arguments)
+                    reply = call_tool(tool, arguments)
                 self.assertFalse(reply["ok"])
                 self.assertIn("may have run, or may still be running", reply["error"])
 
@@ -1235,7 +1290,7 @@ class LostInQubeCallTests(InProcessFakeCase):
             with self.subTest(tool):
                 self.fake.answer({service: {"raw": "", "rc": 126}})
                 with _quiet():
-                    self.assertEqual(tools.call_tool(tool, arguments), REFUSED)
+                    self.assertEqual(call_tool(tool, arguments), REFUSED)
 
 
 class LostCreateTests(InProcessFakeCase):
@@ -1257,14 +1312,14 @@ class LostCreateTests(InProcessFakeCase):
                 self.fake.answer({service: {"sleep": 1.5, "json": {"ok": True, "name": "x"}}})
                 with mock.patch.object(tools, "CREATE_TIMEOUT", 0.5), \
                         self.assertLogs("qubes_mcp.qrexec", level="WARNING"):
-                    self.assertEqual(tools.call_tool(tool, arguments),
+                    self.assertEqual(call_tool(tool, arguments),
                                      {"ok": False, "error": text})
 
     def test_a_proposal_whose_reply_never_came_says_it_may_be_stored(self):
         self.fake.answer({"qmcp.SubmitProposal": {"sleep": 1.5, "json": {"ok": True, "id": 1}}})
-        with mock.patch.object(tools, "DOM0_TIMEOUT", 0.5), \
+        with mock.patch.object(tools, "MGMT_TIMEOUT", 0.5), \
                 self.assertLogs("qubes_mcp.qrexec", level="WARNING"):
-            r = tools.call_tool("qubes_propose_dump", {"title": "a sink", "project": "osint"})
+            r = call_tool("qubes_propose_project_delete", {"title": "done", "project": "osint"})
         self.assertEqual(r, {"ok": False, "error": tools.PROPOSAL_LOST})
 
     def test_an_ordinary_refusal_stays_opaque(self):
@@ -1274,31 +1329,31 @@ class LostCreateTests(InProcessFakeCase):
                 with self.subTest(tool=tool, case=label):
                     self.fake.answer({service: response})
                     with _quiet():
-                        self.assertEqual(tools.call_tool(tool, arguments), REFUSED)
+                        self.assertEqual(call_tool(tool, arguments), REFUSED)
             with self.subTest(tool=tool, case="client cannot start"), \
                     mock.patch.dict(os.environ, {qrexec.CLIENT_ENV: str(self.fake.root / "absent")}), \
                     _quiet():
-                self.assertEqual(tools.call_tool(tool, arguments), REFUSED)
+                self.assertEqual(call_tool(tool, arguments), REFUSED)
             with self.subTest(tool=tool, case="dom0's own refusal"):
                 refusal = {"ok": False, "error": "pool cap exceeded"}
                 self.fake.answer({service: {"json": refusal}})
-                self.assertEqual(tools.call_tool(tool, arguments), refusal)
+                self.assertEqual(call_tool(tool, arguments), refusal)
 
 
 class ServerExitTests(FakeCase):
-    """The server ends the disposables of calls it abandons at exit."""
+    """A call still running when stdin closes is abandoned after the grace:
+    the server leaves, and stops nothing in a qube on its way out."""
 
     CHILD = ("import sys\n"
-             "from qubes_mcp import server, tools\n"
+             "from qubes_mcp import server\n"
              "server.EOF_GRACE_SECONDS = 1.0\n"
-             "tools._START_SETTLE_SECONDS = 0.5\n"
              "sys.exit(server.main())\n")
 
-    def test_an_abandoned_run_disposable_is_killed_before_the_server_exits(self):
-        self.fake.answer({"qmcp.RunInAIManaged": {"sleep": 8, "json": {"ok": True, "rc": 0}}})
+    def test_an_abandoned_call_is_left_and_the_server_exits(self):
+        self.fake.answer({"qubes.VMShell": {"sleep": 8, "ran": {}}})
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "qubes_run_disposable",
-                           "arguments": {"template": "ai-dvm", "cmd": ["make"], "timeout": 900}}}
+                "params": {"name": "qubes_run",
+                           "arguments": {"name": D, "cmd": ["make"], "timeout": 900}}}
         out_path, err_path = self.fake.root / "out", self.fake.root / "err"
         with open(out_path, "wb") as out, open(err_path, "wb") as err:
             proc = subprocess.Popen([sys.executable, "-W", "error::DeprecationWarning", "-c",
@@ -1307,7 +1362,7 @@ class ServerExitTests(FakeCase):
         proc.stdin.write(json.dumps(call).encode() + b"\n")
         proc.stdin.flush()
         deadline = time.monotonic() + 10
-        while (D, "qmcp.RunInAIManaged") not in [c[:2] for c in self.fake.calls()]:
+        while (D, "qubes.VMShell") not in [c[:2] for c in self.fake.calls()]:
             self.assertLess(time.monotonic(), deadline, "the run never started")
             time.sleep(0.05)
         proc.stdin.close()
@@ -1321,59 +1376,8 @@ class ServerExitTests(FakeCase):
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual(out, b"")          # the abandoned call's reply never left
         calls = self.fake.calls()
-        ran = [c[:2] for c in calls].index((D, "qmcp.RunInAIManaged"))
-        self.assertIn(KILL, calls[ran:])
-        self.assertIn(b"still running", err)
-        with mock.patch.dict(os.environ, self.fake.overrides()):
-            power = qrexec.call_qmcp(PROP, {"name": D, "property": "power_state"})
-        self.assertEqual(power, {"ok": True, "value": "Halted"})
-
-
-class ServerSignalTests(FakeCase):
-    """A client that ends the server with SIGTERM or SIGINT: the disposable of
-    a qubes_run_disposable in flight is killed before the process leaves."""
-
-    CHILD = ("import sys\n"
-             "from qubes_mcp import tools, server\n"
-             "tools._START_SETTLE_SECONDS = 0.5\n"
-             "sys.exit(server.main())\n")
-
-    def test_a_signal_ends_the_disposables_in_flight(self):
-        for signum, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
-            with self.subTest(signal=signum.name):
-                self.fake.reset()
-                # Still running when the signal comes; the orphaned client ends by itself.
-                self.fake.answer({"qmcp.RunInAIManaged": {"sleep": 10,
-                                                          "json": {"ok": True, "rc": 0}}})
-                err_path = self.fake.root / "err"
-                with open(err_path, "wb") as err:
-                    proc = subprocess.Popen(
-                        [sys.executable, "-W", "error::DeprecationWarning", "-c", self.CHILD],
-                        cwd=str(PUBLIC_DIR), env=self.fake.env(), stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL, stderr=err)
-                self.addCleanup(proc.kill)
-                call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {"name": "qubes_run_disposable",
-                                   "arguments": {"template": "ai-dvm", "cmd": ["make"]}}}
-                proc.stdin.write(json.dumps(call).encode() + b"\n")
-                proc.stdin.flush()
-                deadline = time.monotonic() + 10
-                while (D, "qmcp.RunInAIManaged") not in [c[:2] for c in self.fake.calls()]:
-                    self.assertLess(time.monotonic(), deadline, "the run never started")
-                    time.sleep(0.05)
-                proc.send_signal(signum)
-                try:
-                    proc.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    self.fail("the server did not leave after the signal")
-                proc.stdin.close()
-                self.assertEqual(proc.returncode, code, err_path.read_bytes())
-                calls = self.fake.calls()
-                ran = [c[:2] for c in calls].index((D, "qmcp.RunInAIManaged"))
-                self.assertIn(KILL, calls[ran:])
-                with mock.patch.dict(os.environ, self.fake.overrides()):
-                    power = qrexec.call_qmcp(PROP, {"name": D, "property": "power_state"})
-                self.assertEqual(power, {"ok": True, "value": "Halted"})
+        ran = [c[:2] for c in calls].index((D, "qubes.VMShell"))
+        self.assertEqual([c for c in calls[ran + 1:] if c[1] == LIFE], [])   # nothing killed
 
 
 class ReplyCapTests(InProcessFakeCase):
@@ -1385,20 +1389,22 @@ class ReplyCapTests(InProcessFakeCase):
     def big(self, fill: str, size: int) -> dict:
         return {"big": {"head": self.HEAD, "fill": fill, "size": size, "tail": self.TAIL}}
 
+    def shell_big(self, fill: str, size: int) -> dict:
+        return {"big": {"fill": fill, "size": size, "tail": END}}
+
     def test_the_cap_is_16_mib(self):
         self.assertEqual(getattr(qrexec, "MAX_REPLY", None), 16 * 1024 * 1024)
 
     def test_a_reply_past_the_cap_is_refused_and_its_client_killed(self):
         too_large = {"ok": False, "error": "reply too large"}
         # 64 MiB: a client left running would block on its full pipe until the timeout.
-        self.fake.answer({"qmcp.RunInAIManaged": self.big("é", 64 * 1024 * 1024),
+        self.fake.answer({"qubes.VMShell": self.shell_big("é", 64 * 1024 * 1024),
                           "qmcp.GetPoolStats": self.big("A", 17 * 1024 * 1024),
                           "admin.vm.firewall.Get": {"big": {"head": "0\x00", "fill": "A",
                                                             "size": 17 * 1024 * 1024}}})
         began = time.monotonic()
         with self.assertLogs("qubes_mcp.qrexec", level="WARNING") as logs:
-            self.assertEqual(qrexec.call_service("ai-a", "qmcp.RunInAIManaged", {},
-                                                 timeout=30), too_large)
+            self.assertEqual(qrexec.call_shell("ai-a", ["id"], 5, timeout=30), too_large)
             self.assertEqual(qrexec.call_qmcp("qmcp.GetPoolStats", timeout=30), too_large)
             self.assertEqual(qrexec.call_admin("admin.vm.firewall.Get", "ai-a", timeout=30),
                              too_large)
@@ -1406,19 +1412,28 @@ class ReplyCapTests(InProcessFakeCase):
         self.assertIn("too large", "\n".join(logs.output))
 
     def test_a_reply_up_to_the_cap_arrives_whole(self):
-        size = 16 * 1024 * 1024 - len(self.HEAD) - len(self.TAIL)
-        self.fake.answer({"qmcp.RunInAIManaged": self.big("A", size)})
-        reply = qrexec.call_service("ai-a", "qmcp.RunInAIManaged", {}, timeout=30)
-        self.assertEqual(len(reply["stdout"]), size)
+        size = 16 * 1024 * 1024 - len(END)
+        self.fake.answer({"qubes.VMShell": self.shell_big("A", size)})
+        reply = qrexec.call_shell("ai-a", ["id"], 5, timeout=30)
+        self.assertEqual(len(reply.stdout), size)
+
+    def test_stdout_and_stderr_count_together_against_the_cap(self):
+        half = 9 * 1024 * 1024
+        self.fake.answer({"qubes.VMShell": dict(self.shell_big("A", half), stderr_size=half)})
+        with self.assertLogs("qubes_mcp.qrexec", level="WARNING"):
+            self.assertEqual(qrexec.call_shell("ai-a", ["id"], 5, timeout=30),
+                             {"ok": False, "error": "reply too large"})
+        self.fake.answer({"qubes.VMShell": dict(self.shell_big("A", 1024), stderr_size=half)})
+        reply = qrexec.call_shell("ai-a", ["id"], 5, timeout=30)
+        self.assertEqual((len(reply.stdout), len(reply.stderr)), (1024, half))
 
     def test_a_large_request_and_a_large_early_reply_do_not_deadlock(self):
         # The client answers before it reads its request; both outgrow a pipe.
-        rule = self.big("A", 4 * 1024 * 1024)
+        rule = self.shell_big("A", 4 * 1024 * 1024)
         rule["reply_first"] = True
-        self.fake.answer({"qmcp.RunInAIManaged": rule})
-        reply = qrexec.call_service("ai-a", "qmcp.RunInAIManaged",
-                                    {"stdin": "x" * (4 * 1024 * 1024)}, timeout=10)
-        self.assertEqual(len(reply.get("stdout", "")), 4 * 1024 * 1024, reply)
+        self.fake.answer({"qubes.VMShell": rule})
+        reply = qrexec.call_shell("ai-a", ["cat"], 5, b"x" * (4 * 1024 * 1024), timeout=10)
+        self.assertEqual(len(getattr(reply, "stdout", b"")), 4 * 1024 * 1024, reply)
         [entry] = self.fake.log_path.read_text().splitlines()
         self.assertEqual(len(json.loads(json.loads(entry)["stdin"])["stdin"]), 4 * 1024 * 1024)
 
@@ -1466,18 +1481,14 @@ class ServerMemoryTests(FakeCase):
         # (text and structuredContent), a 96 MiB line. Measured growth: 312 MiB
         # as 0.9.30 read and wrote it; 215 with the reply read without copies
         # but the line encoded whole; about 170 written in pieces.
-        head = '{"ok": true, "rc": 0, "stdout": "'
-        tail = '", "stderr": ""}\n'
-        base, peak = self.peak_mib({"qmcp.RunInAIManaged": {
-            "big": {"head": head, "fill": "é", "size": 16 * 1024 * 1024 - 64, "tail": tail}}})
+        base, peak = self.peak_mib({"qubes.VMShell": {
+            "big": {"fill": "é", "size": 16 * 1024 * 1024 - 64, "tail": END}}})
         self.assertLess(peak - base, 200, f"{base} MiB before, {peak} MiB after")
 
     def test_a_reply_flood_and_a_stderr_flood_cost_a_bounded_amount(self):
-        head = '{"ok": true, "rc": 0, "stdout": "'
-        base, peak = self.peak_mib({"qmcp.RunInAIManaged": {
+        base, peak = self.peak_mib({"qubes.VMShell": {
             "stderr_size": 24 * 1024 * 1024,
-            "big": {"head": head, "fill": "A", "size": 24 * 1024 * 1024,
-                    "tail": '", "stderr": ""}\n'}}})
+            "big": {"fill": "A", "size": 24 * 1024 * 1024, "tail": END}}})
         self.assertLess(peak - base, 48, f"{base} MiB before, {peak} MiB after")
 
 
@@ -1648,6 +1659,7 @@ class ProtocolTests(ServerCase):
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "qubes-mcp", "version": qubes_mcp.__version__},
+                    "instructions": tools.INSTRUCTIONS,
                 })
                 self.assertEqual(proc.close(), 0)
 
@@ -1663,7 +1675,7 @@ class ProtocolTests(ServerCase):
         for version in VERSIONS:
             with self.subTest(version=version):
                 proc = self.start_server(version=version)
-                result = proc.call("qubes_get_pool_stats")["result"]
+                result = proc.call("qubes_overview")["result"]
                 self.assertEqual(self.result_of({"result": result}),
                                  {"ok": True, "ai_managed_bytes_used": 5})
                 if version == "2025-06-18":
@@ -1678,12 +1690,26 @@ class ProtocolTests(ServerCase):
         self.assertEqual([t["name"] for t in listed], EXPECTED_TOOLS)
         for entry in listed:
             with self.subTest(tool=entry["name"]):
-                self.assertEqual(set(entry), {"name", "description", "inputSchema"})
+                self.assertEqual(set(entry), {"name", "description", "inputSchema",
+                                              "annotations"})
+                self.assertEqual(entry["annotations"], tools.TOOLS[entry["name"]].annotations)
                 self.assertTrue(entry["description"].strip())
                 schema = entry["inputSchema"]
                 self.assertEqual(schema["type"], "object")
                 self.assertIs(schema["additionalProperties"], False)
                 self.assertLessEqual(set(schema.get("required", [])), set(schema["properties"]))
+
+    def test_annotations_only_where_the_protocol_has_them(self):
+        # ToolAnnotations came with 2025-03-26; a 2024-11-05 client gets the
+        # Tool shape its schema defines.
+        for version, annotated in (("2025-06-18", True), ("2025-03-26", True),
+                                   ("2024-11-05", False)):
+            with self.subTest(version=version):
+                proc = self.start_server(version=version)
+                listed = proc.request("tools/list")["result"]["tools"]
+                self.assertEqual(all("annotations" in t for t in listed), annotated)
+                self.assertEqual(any("annotations" in t for t in listed), annotated)
+                self.assertEqual(proc.close(), 0)
 
     def test_ping(self):
         proc = self.start_server(version=None)
@@ -1779,7 +1805,7 @@ class ProtocolTests(ServerCase):
              "argument 'timeout': expected integer, got boolean"),
             ("qubes_spawn", {"name": "ai-a", "template": "ai-t", "private_size": True},
              "got boolean"),
-            ("qubes_events", {"duration": 1.5}, "got number"),
+            ("qubes_run", {"name": "ai-a", "cmd": ["id"], "timeout": 1.5}, "got number"),
             ("qubes_list", {"verbose": True}, "unknown argument 'verbose'"),
             ("qubes_start", {}, "missing required argument 'name'"),
             ("qubes_spawn", {"name": "ai-a", "template": "ai-t", "klass": "TemplateVM"},
@@ -1809,41 +1835,36 @@ class ProtocolTests(ServerCase):
                     f"invalid arguments for {tool}: "), reply)
         self.assertEqual(self.fake.calls(), [])
 
-    def test_batch(self):
+    def test_a_batch_is_refused_and_nothing_in_it_runs(self):
+        # MCP 2025-06-18 removed JSON-RPC batching; 2025-03-26, still
+        # negotiated, has it. Each request in it is refused under its own id,
+        # in one array; a notification or response in it gets nothing; an
+        # empty array is one invalid request.
         proc = self.start_server()
-        proc.send([
-            {"jsonrpc": "2.0", "id": "a", "method": "ping"},
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": "b", "method": "tools/call", "params": {"name": "qubes_list"}},
-            {"jsonrpc": "2.0", "id": "c", "method": "no/such/method"},
-            5,
-        ])
+        proc.send([{"jsonrpc": "2.0", "id": "a", "method": "ping"},
+                   {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {"name": "qubes_list"}},
+                   {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                   {"jsonrpc": "2.0", "id": "r", "result": {}},
+                   "junk"])
         replies = proc.recv()
-        self.assertIsInstance(replies, list)
-        self.assertEqual([r["id"] for r in replies], ["a", "b", "c", None])
-        self.assertEqual(replies[0]["result"], {})
-        self.assertEqual(self.result_of(replies[1]), {"ok": True, "qubes": []})
-        self.assertEqual(replies[2]["error"]["code"], server.METHOD_NOT_FOUND)
-        self.assertEqual(replies[3]["error"]["code"], server.INVALID_REQUEST)
-
-    def test_empty_batch(self):
-        proc = self.start_server()
+        self.assertEqual([(r["id"], r["error"]["code"]) for r in replies],
+                         [("a", server.INVALID_REQUEST), (7, server.INVALID_REQUEST),
+                          (None, server.INVALID_REQUEST)])
+        self.assertTrue(all(r["error"]["message"] == server.BATCH_REFUSED for r in replies))
+        proc.send([{"jsonrpc": "2.0", "method": "notifications/initialized"}])   # no reply
         proc.send([])
-        self.assert_error(proc.recv(), server.INVALID_REQUEST, None, "empty batch")
-
-    def test_a_batch_of_notifications_gets_no_reply(self):
-        proc = self.start_server()
-        proc.send([{"jsonrpc": "2.0", "method": "notifications/initialized"},
-                   {"jsonrpc": "2.0", "method": "notifications/cancelled"}])
+        self.assert_error(proc.recv(), server.INVALID_REQUEST, None, "not an object")
         proc.send({"jsonrpc": "2.0", "id": "after", "method": "ping"})
         self.assertEqual(proc.recv()["id"], "after")
+        self.assertEqual(self.fake.calls(), [])
 
-    def test_a_slow_events_call_does_not_block_a_fast_call(self):
-        self.fake.answer({"qmcp.AIManagedEvents": {"sleep": 2.5, "json": {"ok": True, "events": []}}})
+    def test_a_slow_long_call_does_not_block_a_fast_call(self):
+        self.fake.answer({LIFE: {"sleep": 2.5, "json": {"ok": True}}})
         proc = self.start_server()
         start = time.monotonic()
         proc.send({"jsonrpc": "2.0", "id": "slow", "method": "tools/call",
-                   "params": {"name": "qubes_events", "arguments": {"duration": 2}}})
+                   "params": {"name": "qubes_start", "arguments": {"name": "ai-a"}}})
         proc.send({"jsonrpc": "2.0", "id": "fast", "method": "tools/call",
                    "params": {"name": "qubes_list"}})
         first = proc.recv()
@@ -1851,7 +1872,7 @@ class ProtocolTests(ServerCase):
         self.assertLess(time.monotonic() - start, 2.0)
         second = proc.recv()
         self.assertEqual(second["id"], "slow")
-        self.assertEqual(self.result_of(second), {"ok": True, "events": []})
+        self.assertEqual(self.result_of(second), {"ok": True})
 
     def test_clean_exit_on_eof(self):
         proc = self.start_server()
@@ -1861,23 +1882,22 @@ class ProtocolTests(ServerCase):
         self.assertEqual(quiet.stdout_lines, [])
 
     def test_an_in_flight_call_is_answered_after_eof(self):
-        self.fake.answer({"qmcp.RunInAIManaged": {"sleep": 1, "json": {"ok": True, "rc": 0}}})
+        self.fake.answer({"qubes.VMShell": {"sleep": 1, "ran": {}}})
         proc = self.start_server()
         proc.send({"jsonrpc": "2.0", "id": "last", "method": "tools/call",
                    "params": {"name": "qubes_run", "arguments": {"name": "ai-a", "cmd": ["true"]}}})
         proc.proc.stdin.close()
         reply = proc.recv()
         self.assertEqual(reply["id"], "last")
-        self.assertEqual(self.result_of(reply), {"ok": True, "rc": 0})
+        self.assertEqual(self.result_of(reply), {"ok": True, "rc": 0, "stdout": "", "stderr": ""})
         self.assertEqual(proc.close(timeout=10), 0)
 
     def test_stdout_carries_only_replies_while_logs_go_to_stderr(self):
         # A non-JSON reply from dom0 makes the transport log a warning.
         self.fake.answer({"qmcp.GetPoolStats": {"raw": "<html>not json</html>"},
-                          "qmcp.RunInAIManaged": {"json": {"ok": True, "rc": 0,
-                                                           "stdout": "café \u0085\nend"}}})
+                          "qubes.VMShell": {"ran": {"stdout": "café \u0085\nend"}}})
         proc = self.start_server()
-        self.assertEqual(self.result_of(proc.call("qubes_get_pool_stats")), REFUSED)
+        self.assertEqual(self.result_of(proc.call("qubes_overview")), REFUSED)
         result = self.result_of(proc.call("qubes_run", {"name": "ai-a", "cmd": ["cat"]}))
         self.assertEqual(result["stdout"], "café \u0085\nend")
         self.assertEqual(proc.close(), 0)
@@ -1891,14 +1911,6 @@ class ProtocolTests(ServerCase):
 # --------------------------------------------------------------------------
 
 D = "disp1234"
-RUN_ARGS = {"template": "ai-dvm", "cmd": ["make", "test"], "timeout": 20, "stdin": "in"}
-RUN_PAYLOAD = {"cmd": ["make", "test"], "shell": False, "timeout": 20, "stdin": "in"}
-SPAWN = (A, "qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm"})
-START = (A, LIFE, {"name": D, "action": "start"})
-POLL = (A, PROP, {"name": D, "property": "power_state"})
-RUN = (D, "qmcp.RunInAIManaged", RUN_PAYLOAD)
-SHUTDOWN = (A, LIFE, {"name": D, "action": "shutdown"})
-KILL = (A, LIFE, {"name": D, "action": "kill"})
 
 _SPAWN_BASE = {"name": "ai-new", "template": "ai-tpl", "klass": "AppVM", "label": "gray"}
 _RULES = "action=accept proto=tcp dstports=443\naction=drop\n"
@@ -1911,14 +1923,12 @@ PAYLOAD_CASES = [
      [(A, "qmcp.SpawnAIManagedQube", _SPAWN_BASE)]),
     ("qubes_spawn", {"name": "ai-new", "template": "ai-tpl", "netvm": None},
      [(A, "qmcp.SpawnAIManagedQube", {**_SPAWN_BASE, "netvm": None})]),
-    ("qubes_spawn", {"name": "ai-d", "template": "ai-dvm", "klass": "DispVM", "label": "red",
-                     "netvm": "ai-gw", "private_size": 4294967296},
-     [(A, "qmcp.SpawnAIManagedQube", {"name": "ai-d", "template": "ai-dvm", "klass": "DispVM",
+    ("qubes_spawn", {"name": "ai-d", "template": "ai-tpl", "klass": "DispVMTemplate",
+                     "label": "red", "netvm": "ai-gw", "private_size": 4294967296},
+     [(A, "qmcp.SpawnAIManagedQube", {"name": "ai-d", "template": "ai-tpl",
+                                      "klass": "DispVMTemplate",
                                       "label": "red", "netvm": "ai-gw",
                                       "private_size": 4294967296})]),
-    ("qubes_state", {"name": "ai-a"},
-     [(A, PROP, {"name": "ai-a", "property": p})
-      for p in ("power_state", "netvm", "template", "provides_network")]),
     ("qubes_props_get", {"name": "ai-a", "properties": ["memory", "vcpus"]},
      [(A, PROP, {"name": "ai-a", "property": "memory"}),
       (A, PROP, {"name": "ai-a", "property": "vcpus"})]),
@@ -1932,15 +1942,14 @@ PAYLOAD_CASES = [
      [(A, LIFE, {"name": "ai-a", "action": "kill"})]),
     ("qubes_remove", {"name": "ai-a"}, [(A, LIFE, {"name": "ai-a", "action": "remove"})]),
     ("qubes_run", {"name": "ai-a", "cmd": ["id", "-u"]},
-     [("ai-a", "qmcp.RunInAIManaged", {"cmd": ["id", "-u"], "shell": False, "timeout": 60,
-                                        "stdin": ""})]),
+     [("ai-a", "qubes.VMShell", {"cmd": ["id", "-u"], "timeout": 60, "stdin": ""})]),
     ("qubes_run", {"name": "ai-a", "cmd": "echo hi | wc -c", "shell": True, "timeout": 5,
                    "stdin": "x\n"},
-     [("ai-a", "qmcp.RunInAIManaged", {"cmd": "echo hi | wc -c", "shell": True, "timeout": 5,
-                                        "stdin": "x\n"})]),
-    ("qubes_copy", {"source": "ai-a", "target": "ai-b", "path": "/srv/out.txt"},
-     [("ai-a", "qmcp.CopyToAIManaged",
-       {"target": "ai-b", "path": "/srv/out.txt", "timeout": 300})]),
+     [("ai-a", "qubes.VMShell", {"cmd": ["/bin/sh", "-c", "echo hi | wc -c"], "timeout": 5,
+                                 "stdin": "x\n"})]),
+    ("qubes_run", {"name": "ai-a", "cmd": ["qvm-copy-to-vm", "ai-b", "/srv/out.txt"]},
+     [("ai-a", "qubes.VMShell",
+       {"cmd": ["qvm-copy-to-vm", "ai-b", "/srv/out.txt"], "timeout": 60, "stdin": ""})]),
     ("qubes_firewall_get", {"name": "ai-a"}, [("ai-a", "admin.vm.firewall.Get", "")]),
     ("qubes_firewall_set", {"name": "ai-a", "rules": _RULES},
      [("ai-a", "admin.vm.firewall.Set", _RULES), ("ai-a", "admin.vm.firewall.Reload", "")]),
@@ -1950,28 +1959,19 @@ PAYLOAD_CASES = [
      [(A, "qmcp.CloneAIManagedQube", {"source": "ai-a", "name": "ai-a2"})]),
     ("qubes_spawn_disposable", {"template": "ai-dvm"},
      [(A, "qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm"})]),
-    ("qubes_run_disposable", RUN_ARGS, [SPAWN, START, POLL, RUN, KILL, POLL]),
+    ("qubes_spawn_disposable", {"template": "ai-dvm", "keep": True},
+     [(A, "qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm", "keep": True})]),
     ("qubes_feature_set", {"name": "ai-a", "feature": "service.cups", "value": True},
      [(A, "qmcp.SetFeatureAIManaged", {"name": "ai-a", "feature": "service.cups", "value": True})]),
     ("qubes_feature_set", {"name": "ai-a", "feature": "vm-config.x", "value": 3},
      [(A, "qmcp.SetFeatureAIManaged", {"name": "ai-a", "feature": "vm-config.x", "value": 3})]),
-    ("qubes_events", {"duration": 1},
-     [(A, "qmcp.AIManagedEvents", {"duration": 1, "qube": None, "events": None})]),
-    ("qubes_events", {"duration": 2, "qube": "ai-a", "events": ["domain-start", "property-set"]},
-     [(A, "qmcp.AIManagedEvents", {"duration": 2, "qube": "ai-a",
-                                   "events": ["domain-start", "property-set"]})]),
-    ("qubes_get_pool_stats", {}, [(A, "qmcp.GetPoolStats", None)]),
+    ("qubes_overview", {}, [(A, "qmcp.GetPoolStats", None)]),
 ] + [(name, arguments, [(A, SUBMIT, {"type": kind, **arguments})])
      for name, kind, arguments in (
         # Every field each proposal type takes, sent as given under its type,
         # with a quota in bytes. ProposalContractTests runs each of these
         # through dom0's own normalise().
         ("qubes_propose_project", "project-create", MINIMAL_PROPOSALS["qubes_propose_project"]),
-        # An anonymous one: no label, a lead from a template; dom0 picks the label.
-        ("qubes_propose_project", "project-create", {
-            "title": "Anonymous research", "anonymous": True, "hub_sees": True,
-            "lead": {"from": "template", "qube": "ai-tpl-g"}, "lead_netvm": "ai-tor",
-            "model": "api.example.org:443", "networks": ["ai-tor"], "quota": 1024 ** 3}),
         ("qubes_propose_project", "project-create", {
             "title": "OSINT scraping", "label": "osint",
             "lead": {"from": "clone", "qube": "ai-agent"}, "lead_name": "ai-osint-boss",
@@ -2000,10 +2000,6 @@ PAYLOAD_CASES = [
         ("qubes_propose_project_edit", "project-edit", {
             "title": "Templates only", "project": "osint", "add_templates": ["ai-deb"],
             "default_network": None, "quota": None}),
-        ("qubes_propose_dump", "project-dump", MINIMAL_PROPOSALS["qubes_propose_dump"]),
-        ("qubes_propose_dump", "project-dump", {"title": "Hub sink", "project": "p00",
-                                                "name": "hub-out"}),
-        ("qubes_propose_dump", "project-dump", {"title": "Sink", "project": "p00", "name": None}),
         ("qubes_propose_lead", "project-lead", MINIMAL_PROPOSALS["qubes_propose_lead"]),
         ("qubes_propose_lead", "project-lead", {
             "title": "No lead", "project": "osint", "remove": True, "lead": None,
@@ -2043,10 +2039,6 @@ PAYLOAD_CASES = [
             "title": "No model qube", "project": "osint", "model_qube": "none"}),
         ("qubes_propose_project_delete", "project-delete",
          MINIMAL_PROPOSALS["qubes_propose_project_delete"]),
-        ("qubes_propose_open", "qube-open", MINIMAL_PROPOSALS["qubes_propose_open"]),
-        ("qubes_propose_open", "qube-open", {
-            "title": "Update the model qube", "qube": "ai-hub-model", "for": "30m",
-            "firewall": True}),
         ("qubes_propose_manage", "qube-manage", MINIMAL_PROPOSALS["qubes_propose_manage"]),
         ("qubes_propose_manage", "qube-manage", {
             "title": "Keep the model qube for good", "qube": "ai-hub-model"}),
@@ -2059,17 +2051,6 @@ PAYLOAD_CASES = [
         # null is "not given", as everywhere: stored as leaving it out is.
         ("qubes_propose_revoke", "qube-revoke", {
             "title": "Hand it back", "qube": "ai-osint-w2", "shutdown": None}),
-        # remove true joins the normal form; false and null are left out, so
-        # a proposal stored before 0.9.36 reads back as itself.
-        ("qubes_propose_revoke", "qube-revoke", {
-            "title": "Remove the qube I adopted", "qube": "ai-osint-w2", "remove": True}),
-        ("qubes_propose_revoke", "qube-revoke", {
-            "title": "Hand it back", "qube": "ai-osint-w2", "remove": False}),
-        ("qubes_propose_packages", "template-install",
-         MINIMAL_PROPOSALS["qubes_propose_packages"]),
-        ("qubes_propose_packages", "template-install", {
-            "title": "GTK and a compiler", "template": "ai-tpl-g",
-            "packages": ["gir1.2-gtk-3.0", "g++", "python3-requests", "libc6-dev"]}),
      )
 ] + [
     ("qubes_proposals", {}, [(A, STATUS, {})]),
@@ -2118,12 +2099,10 @@ class ToolCallTests(ServerCase):
                                 "not an object": {"raw": "[]"}}.items():
             with self.subTest(label):
                 self.fake.answer({"qmcp.GetPoolStats": response})
-                self.assertEqual(self.call("qubes_get_pool_stats"), REFUSED)
+                self.assertEqual(self.call("qubes_overview"), REFUSED)
 
     def test_a_timeout_out_of_range_is_refused_before_any_call(self):
-        for tool, arguments in (("qubes_run", {"name": "ai-a", "cmd": ["true"]}),
-                                ("qubes_copy", {"source": "ai-a", "target": "ai-b", "path": "/x"}),
-                                ("qubes_run_disposable", {"template": "ai-dvm", "cmd": ["true"]})):
+        for tool, arguments in (("qubes_run", {"name": "ai-a", "cmd": ["true"]}),):
             for bad in (0, -29, 86401):
                 with self.subTest(tool=tool, timeout=bad):
                     error = self.proc.call(tool, dict(arguments, timeout=bad))["error"]
@@ -2134,8 +2113,6 @@ class ToolCallTests(ServerCase):
     def test_invalid_target_names_never_reach_qrexec(self):
         for bad in ("dom0", "@adminvm", "a\n", "DOM0", "@dispvm", "@default", "", "-x", "a" * 32):
             for tool, arguments in (("qubes_run", {"name": bad, "cmd": ["id"]}),
-                                    ("qubes_copy", {"source": bad, "target": "ai-b", "path": "/x"}),
-                                    ("qubes_copy", {"source": "ai-a", "target": bad, "path": "/x"}),
                                     ("qubes_firewall_get", {"name": bad}),
                                     ("qubes_firewall_set", {"name": bad, "rules": "action=drop"})):
                 with self.subTest(tool=tool, name=bad):
@@ -2160,72 +2137,6 @@ class ToolCallTests(ServerCase):
         self.fake.answer({PROP: {"raw": ""}})
         self.assertEqual(self.call("qubes_props_get", {"name": "ai-x",
                                                        "properties": ["memory"]}), REFUSED)
-
-    def test_state_reports_per_property_errors(self):
-        missing = {"ok": False, "error": "property 'template' does not exist"}
-        self.fake.answer({PROP: [{"match": {"property": "template"}, "json": missing}]})
-        self.assertEqual(self.call("qubes_state", {"name": "ai-tpl"}), {
-            "ok": True, "name": "ai-tpl", "power_state": "Running", "netvm": "netvm-value",
-            "provides_network": "provides_network-value",
-            "errors": {"template": "property 'template' does not exist"}})
-
-    def test_state_returns_the_first_error_when_nothing_reads(self):
-        self.fake.answer({PROP: {"json": {"ok": False, "error": "not found"}}})
-        self.assertEqual(self.call("qubes_state", {"name": "ai-x"}),
-                         {"ok": False, "error": "not found"})
-
-    def test_run_disposable_success(self):
-        self.fake.answer({"qmcp.RunInAIManaged": {"json": {"ok": True, "rc": 3, "stdout": "o",
-                                                           "stderr": "e"}}})
-        self.assertEqual(self.call("qubes_run_disposable", RUN_ARGS),
-                         {"ok": True, "name": D, "rc": 3, "stdout": "o", "stderr": "e"})
-        # The kill is read back: ok:true only once the disposable reads Halted.
-        self.assertEqual(self.fake.calls(), [SPAWN, START, POLL, RUN, KILL, POLL])
-        self.assertNotIn(SHUTDOWN, self.fake.calls())       # a request the guest may ignore
-
-    def test_run_disposable_failed_run_is_killed(self):
-        self.fake.answer({"qmcp.RunInAIManaged": {"json": {"ok": False, "error": "no such file"}}})
-        self.assertEqual(self.call("qubes_run_disposable", RUN_ARGS),
-                         {"ok": False, "name": D, "stage": "run", "error": "no such file",
-                          "teardown": "killed"})
-        self.assertEqual(self.fake.calls(), [SPAWN, START, POLL, RUN, KILL, POLL])
-
-    # A kill that dom0 keeps refusing is tried again for up to TEARDOWN_SECONDS;
-    # those cases run in process with the waits shortened (DisposableTeardownTests).
-
-    def test_run_disposable_failed_start_is_killed(self):
-        self.fake.answer({LIFE: [{"match": {"action": "start"},
-                                  "json": {"ok": False, "error": "out of memory"}}]})
-        self.assertEqual(self.call("qubes_run_disposable", RUN_ARGS),
-                         {"ok": False, "name": D, "stage": "start", "error": "out of memory",
-                          "teardown": "killed"})
-        self.assertEqual(self.fake.calls(), [SPAWN, START, KILL, POLL])
-
-    def test_run_disposable_failed_spawn_stops_there(self):
-        self.fake.answer({"qmcp.SpawnDisposableAIManaged": {"json": {"ok": False,
-                                                                     "error": "not found"}}})
-        self.assertEqual(self.call("qubes_run_disposable", RUN_ARGS),
-                         {"ok": False, "stage": "spawn", "error": "not found"})
-        self.assertEqual(self.fake.calls(), [SPAWN])
-
-    def test_run_disposable_waits_until_running(self):
-        self.fake.answer({PROP: {"sequence": [{"json": {"ok": True, "value": "Halted"}},
-                                              {"json": {"ok": True, "value": "Running"}},
-                                              {"json": {"ok": True, "value": "Halted"}}]}})
-        self.assertTrue(self.call("qubes_run_disposable", RUN_ARGS)["ok"])
-        self.assertEqual(self.fake.calls(), [SPAWN, START, POLL, POLL, RUN, KILL, POLL])
-
-    def test_run_disposable_never_targets_a_bad_name_from_dom0(self):
-        # dom0 answers every call about "dom0", a name outside AI space, "not found".
-        self.fake.answer({"qmcp.SpawnDisposableAIManaged": {"json": {"ok": True, "name": "dom0"}},
-                          LIFE: [{"match": {"name": "dom0"}, "json": GONE}],
-                          PROP: [{"match": {"name": "dom0"}, "json": GONE}]})
-        result = self.call("qubes_run_disposable", RUN_ARGS)
-        self.assertEqual(result, {"ok": False, "name": "dom0", "stage": "start",
-                                  "error": "not found", "teardown": "out of reach"})
-        calls = self.fake.calls()
-        self.assertNotIn("dom0", [target for target, _, _ in calls])
-        self.assertEqual(calls[-1], (A, LIFE, {"name": "dom0", "action": "kill"}))
 
     def test_firewall_set_reload_failure(self):
         self.fake.answer({"admin.vm.firewall.Reload": {"raw": "", "rc": 1}})
@@ -2277,7 +2188,7 @@ class ToolCallTests(ServerCase):
             "lead": {"from": "template", "qube": "debian-12-xfce"}}), refusal)
 
     def test_a_lead_proposing_gets_the_opaque_refusal(self):
-        # The policy refuses a lead's call before dom0 runs: an empty reply.
+        # The policy refuses a lead's call before qmcp-mgmt runs anything: an empty reply.
         self.fake.answer({SUBMIT: {"raw": "", "stderr": "Request refused", "rc": 126},
                           STATUS: {"raw": "", "stderr": "Request refused", "rc": 126}})
         self.assertEqual(self.call("qubes_propose_project_delete",
@@ -2339,7 +2250,7 @@ class ProposalContractTests(unittest.TestCase):
                     elif key in normal:
                         self.assertEqual(normal[key], value, key)
                     else:
-                        # A field added in 0.9.21 is stored only when given:
+                        # An optional field is stored only when given:
                         # null (or a false tick) is "not given".
                         self.assertIn(key, optional)
                         self.assertIn(value, (None, False), key)
@@ -2426,24 +2337,22 @@ class CliTests(FakeCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout),
                          {"ok": True, "rc": 0, "stdout": "out\n", "stderr": ""})
-        self.assertEqual(self.fake.calls(), [("ai-a", "qmcp.RunInAIManaged",
-                                              {"cmd": ["ls", "-l"], "shell": False, "timeout": 5,
+        self.assertEqual(self.fake.calls(), [("ai-a", "qubes.VMShell",
+                                              {"cmd": ["ls", "-l"], "timeout": 5,
                                                "stdin": "hello world"})])
 
     def test_a_lone_surrogate_in_a_result_is_printed_escaped(self):
         # The call has run; its result must reach the caller, not a traceback.
-        self.fake.answer({"qmcp.RunInAIManaged": {"raw": '{"ok": true, "rc": 0, '
-                                                         '"stdout": "a\\ud800b", "stderr": ""}'}})
-        done = self.cli("qubes_run", "name=ai-a", 'cmd=["id"]')
+        self.fake.answer({"qmcp.GetPoolStats": {"raw": '{"ok": true, "n": "a\\ud800b"}'}})
+        done = self.cli("qubes_overview")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn(b'"stdout": "a\\ud800b"', done.stdout)
+        self.assertIn(b'"n": "a\\ud800b"', done.stdout)
 
     def test_terminal_controls_in_a_result_are_printed_escaped(self):
         # C1 controls (U+009B is CSI), DEL, bidi overrides and line separators
         # from a qube's output never reach the terminal raw.
         out = "a\u009b2Jb\u007fc\u202ed\u2028e\u0085f"
-        self.fake.answer({"qmcp.RunInAIManaged": {"raw": json.dumps(
-            {"ok": True, "rc": 0, "stdout": out, "stderr": ""})}})
+        self.fake.answer({"qubes.VMShell": {"ran": {"stdout": out}}})
         done = self.cli("qubes_run", "name=ai-a", 'cmd=["id"]')
         self.assertEqual(done.returncode, 0, done.stderr)
         raw = done.stdout
@@ -2470,7 +2379,7 @@ class CliTests(FakeCase):
 
     def test_output_is_indented_json(self):
         self.fake.answer({"qmcp.GetPoolStats": {"json": {"ok": True, "ai_managed_bytes_used": 1}}})
-        done = self.cli("qubes_get_pool_stats")
+        done = self.cli("qubes_overview")
         self.assertEqual(done.stdout.decode(),
                          json.dumps({"ok": True, "ai_managed_bytes_used": 1}, indent=2) + "\n")
 
@@ -2480,7 +2389,7 @@ class CliTests(FakeCase):
         self.assertEqual(done.returncode, 1)
         self.assertEqual(json.loads(done.stdout), {"ok": False, "error": "busy"})
         self.fake.answer({"qmcp.GetPoolStats": {"raw": ""}})
-        done = self.cli("qubes_get_pool_stats")
+        done = self.cli("qubes_overview")
         self.assertEqual(done.returncode, 1)
         self.assertEqual(json.loads(done.stdout), REFUSED)
 
@@ -2489,7 +2398,7 @@ class CliTests(FakeCase):
                 (("qubes_run", "name=ai-a", "cmd=ls", "timeout=true"), "got boolean"),
                 (("qubes_start", "name=ai-a", "colour=red"), "unknown argument 'colour'"),
                 (("qubes_start",), "missing required argument 'name'"),
-                (("qubes_events", "duration=1.5"), "got number")):
+                (("qubes_run", "name=ai-a", "cmd=ls", "timeout=1.5"), "got number")):
             with self.subTest(args=args):
                 done = self.cli(*args)
                 self.assertEqual(done.returncode, 2)
@@ -2511,6 +2420,7 @@ class CliTests(FakeCase):
         done = self.cli("--help")
         self.assertEqual(done.returncode, 0)
         self.assertIn(b"usage: qubes-mcp", done.stdout)
+        self.assertIn(b"Start here: call qubes_overview", done.stdout)
         done = self.cli("qubes_spawn", "--help")
         self.assertEqual(done.returncode, 0)
         self.assertIn(b"netvm", done.stdout)

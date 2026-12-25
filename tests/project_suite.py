@@ -48,10 +48,10 @@ def bundle() -> str:
 
 
 def start_command(seat_dir, seat_args, out="/tmp/lead_seat.out", rc="/tmp/lead_seat.rc") -> str:
-    """The shell line that starts the seat and returns at once. The in-qube
-    service waits until nothing holds its output pipe and kills the command's
-    process group at the timeout, so the seat runs in a session of its own
-    with no descriptor of the service's, and its status is written there."""
+    """The shell line that starts the seat and returns at once. The VMShell
+    wrapper (`shell_line`) kills the command's process group at the timeout,
+    so the seat runs in a session of its own (`setsid`) with no descriptor of
+    the call's, and its status is written there."""
     q = shlex.quote
     seat = (f"PYTHONPATH=. python3 tests/lead_seat.py {' '.join(q(a) for a in seat_args)}"
             f" > {q(out)} 2>&1; echo $? > {q(rc)}")

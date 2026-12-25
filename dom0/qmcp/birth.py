@@ -7,38 +7,35 @@ outside it is refused on its shape alone, before any lookup. A collapsed
 free, taken inside AI space, taken outside it — and the hub can list the
 second, so a uniform refusal still reveals the third by subtraction, and
 timing separates them anyway. The only fix is to make the third impossible.
-Residual, stated: a qube outside AI space whose name sits inside the prefix
-stays detectable; `qmcp check` reports such qubes.
+Residual, stated: a qube outside AI space whose name sits inside the
+caller's space stays detectable by one real create (accepted; the operator
+who wants such a qube unseen gives it a name outside the space).
 
-**Strip on create.** `admin.vm.CreateDisposable`, and qubesd's create of a
-named DispVM, give the new qube its disposable template's tags, so a created
+**Strip on create.** `admin.vm.CreateDisposable` gives the new qube its
+disposable template's tags, so a created
 qube must not be assumed clean. `stamp()` adds what the child must carry —
-the umbrella, a provenance badge and, for a workload, its slot badge (a
+the umbrella and, for a workload, its slot badge (a
 spawn's is its creator's, a clone's its source's) — carries the platform's
 Whonix marker forward, removes every other tag in our controlled vocabulary
 (`qmcp-guarded` included: a child spawned from a guarded template is managed;
-every role and slot badge, so a clone of a lead is no lead; and v0.9.16's
-`qmcp-egress-locked_*`, which nothing reads since no network moves), and then
+every role and slot badge, so a clone of a lead is no lead), and then
 reads the tags back and asserts the exact result, both ways. The caller rolls
 the qube back if it raises. Tags outside our vocabulary (the operator's own,
 `created-by-*`) are left alone.
 
-**A copy is built in dom0's own order** (`create_copy`, then `fill_copy`):
+**A copy is built in its own order** (`create_copy`, then `fill_copy`):
 a clone, a standalone made from a template, and a lead cloned from one of the
 hub's qubes. qubesadmin's `clone_vm`, which `qvm-clone` and `qvm-create
 --standalone -t T` run, creates the qube, copies its source's properties, then
 its tags one by one in the sorted order qubesd lists them (source-read), so
-`ai-managed` lands before `qmcp-anon` and `qmcp-hubblind`, then features and
-volumes, which took seconds for a standalone (5.6 s measured on Qubes 4.3.1,
-2026-10-10). A hidden project's member's clone was thus in AI space without
-`qmcp-hubblind` for a moment, and a standalone made from a template the
-project's badges are not on would have been, through `clone_vm`, for those
-seconds. So dom0 creates the qube with none of the source's tags, copies
-properties, features, notes, the operator's tags and the volumes into it, and
+`ai-managed` lands before badges that sort after it, then features and
+volumes, which took seconds for a standalone (5.6 s measured on Qubes 4.3.1).
+A copy would thus be in AI space before it is complete, for those seconds.
+So qmcp-mgmt creates the qube with none of the source's tags, copies
+properties, features, notes and the volumes into it (none of the operator's
+tags), and
 only then labels and stamps it: the stamp is the first moment the qube is in
-AI space, and its restricting badges go on first. (A named DispVM's clone is
-the exception: qubesd gives it its disposable template's tags in the create
-call itself.) A standalone made from a template takes the template's features,
+AI space, and its restricting badges go on first. A standalone made from a template takes the template's features,
 as `qvm-create --standalone` does, the template's own values of the
 properties an AppVM follows from its template (`TEMPLATE_PROPS`), and a copy
 of its root, in the template root's pool; its private volume is new. It takes
@@ -51,14 +48,13 @@ entries and a disposable template's `preload-dispvm*`.
 **Birth network** (the hub's creates; a lead's follow its project's list).
 A hub request for no network is always granted (`services._birth_netvm`).
 Otherwise first match wins; every answer but "no network" is an enrolled
-gateway (`qmcp.gateways`), and a network that cannot be read refuses the
-create:
+gateway (`qmcp.gateways`), and a network, or whether it is enrolled, that
+cannot be read refuses the create:
   1. the creation source's netvm, when the source answers for itself — a
      clone source or a disposable template, including "no network"; a
      source on a network that is not enrolled refuses the create;
-  2. the hub's own netvm, if it is enrolled;
-  3. `/etc/qmcp/birth-egress`, operator-owned, if it is enrolled;
-  4. refuse the create.
+  2. `/etc/qmcp/birth-egress`, operator-owned, if it is enrolled;
+  3. refuse the create.
 A TemplateVM used as the base of a spawn does not answer for itself: its
 netvm is an update path, not a workload's network.
 
@@ -69,26 +65,35 @@ from __future__ import annotations
 
 import re
 
-from qmcp import gateways
-from qmcp.core import GUARDED, UMBRELLA
+from qmcp import core, firewall, gateways, names, projects
+from qmcp.core import AI_MARKER, BIRTH_TAG, GUARDED, HELD_MARKER, UMBRELLA, USE_TAG, ref_name
 
 SEP = "_"
-NAMESPACE = "qmcp-"
+NAMESPACE = names.NS
+#: 1.x's provenance badge, `qmcp-owner_<caller>`.
 OWNER_PREFIX = f"{NAMESPACE}owner{SEP}"
-#: v0.9.16's egress lock. Nothing reads it since no network moves, so it is no
-#: longer carried to a child: like every tag in our vocabulary, a create strips it.
+#: 1.x's egress lock. Nothing reads it since no network moves.
 EGRESS_LOCK_PREFIX = f"{NAMESPACE}egress-locked{SEP}"
+#: 1.x's suffixed badges, which a migrated qube may still wear: they grant
+#: nothing in 2.0, and qmcp-mgmt's `tag.Remove` names its tags exactly, so the
+#: operator takes them off (migrate step 3; `qmcp check` names them). Never
+#: added, never removed, never counted against a stamp.
+LEFTOVER_PREFIXES = (OWNER_PREFIX, f"{NAMESPACE}tombstone{SEP}", EGRESS_LOCK_PREFIX)
 
-#: The v0.9.16 tier tags. No longer meaningful, but a child must never carry
+#: The pre-1.0 tier tags. No longer meaningful, but a child must never carry
 #: one, so they stay in the controlled vocabulary.
 LEGACY_TIER_TAGS = frozenset({"ai-exec", "ai-net", "ai-full"})
+#: 1.x's fixed-name badges, shared by every instance (never renamed): 2.0
+#: only takes them off.
+LEGACY_FIXED_TAGS = frozenset({"qmcp-stopped", "qmcp-hubblind", "qmcp-anon", "qmcp-open",
+                               "qmcp-open-fw"})
 
 #: Restrictions a child inherits unconditionally. `anon-vm` is the platform's
 #: Whonix marker: losing it on a clone would be a deanonymisation event.
 RESTRICTION_TAGS = frozenset({"anon-vm"})
 
 NAME_PREFIX_PATH = "/etc/qmcp/name-prefix"
-DEFAULT_NAME_PREFIX = "ai-"
+DEFAULT_NAME_PREFIX = names.DEFAULT_NAME_PREFIX
 _PREFIX_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9-]{0,15}\Z")
 #: A name qmcp may create: letters, digits and dashes, starting with a letter
 #: or digit. Narrower than Qubes allows on purpose (no dots or underscores).
@@ -120,11 +125,6 @@ def name_refusal(name, prefix: str) -> str | None:
         return f"name must start with '{prefix}': that namespace is reserved for AI-created qubes"
     if len(name) <= len(prefix):
         return f"name must have something after the reserved '{prefix}' prefix"
-    from qmcp import core
-    if name == core.BALANCE_MISSING:
-        # The name the balancing tag reads take to cost a missing qube: a qube
-        # of that name would bring back the gap they close.
-        return f"'{name}' is reserved"
     return None
 
 
@@ -157,25 +157,29 @@ class TagIO:
                    lambda t: app.qubesd_call(name, "admin.vm.tag.Remove", t))
 
 
-def owner_tag(principal: str) -> str:
-    """Provenance, and one gate in one direction: the services remove only a
-    qube that wears an owner badge (`svc_lifecycle`), so lacking it only takes
-    authority away; every qmcp create stamps one, a revoke takes it off, the
-    restore check and `restored accept` take it off a copy, and only dom0
-    writes tags. Never
-    `created-by-*`, which qubesd stamps with the CALLING domain — dom0 for
-    every qmcp create."""
-    safe = "".join(c for c in str(principal) if c.isalnum() or c in "-_")
-    return f"{OWNER_PREFIX}{safe or 'unknown'}"
-
-
-#: The restore check's hold (`core.QUARANTINE`), named here because birth
-#: cannot import core.
-HELD = "qmcp-quarantine"
+#: The restore check's hold and the block, by the names the tests use.
+HELD = core.QUARANTINE
+BLOCKED = projects.BLOCKED
 
 
 def controlled(tag: str) -> bool:
-    return tag in LEGACY_TIER_TAGS or tag.startswith(NAMESPACE) or tag in (UMBRELLA, GUARDED)
+    """A tag in qmcp's vocabulary. `qmcp-use` is not: the operator puts it
+    on a qube of theirs to let qmcp-mgmt read it, and only the operator takes
+    it off (the policy allows qmcp-mgmt no write of it)."""
+    if tag == USE_TAG:
+        return False
+    return tag in LEGACY_TIER_TAGS or tag in LEGACY_FIXED_TAGS or names.in_namespace(tag) \
+        or tag in (UMBRELLA, GUARDED)
+
+
+def leftover(tag: str) -> bool:
+    """One of 1.x's suffixed badges (`LEFTOVER_PREFIXES`)."""
+    return tag.startswith(LEFTOVER_PREFIXES)
+
+
+def removable(tag: str) -> bool:
+    """A tag in qmcp's vocabulary that qmcp-mgmt takes off: not a 1.x leftover."""
+    return controlled(tag) and not leftover(tag)
 
 
 def is_restriction(tag: str) -> bool:
@@ -193,18 +197,49 @@ QUBES_TAG_PREFIXES = ("created-by-", "audiovm-", "guivm-", "relayvm-")
 #: takes the template's own values of these, so it boots as an AppVM of it would.
 TEMPLATE_PROPS = ("kernel", "kernelopts", "virt_mode", "memory", "maxmem", "vcpus",
                   "default_user", "qrexec_timeout", "shutdown_timeout", "management_dispvm")
-#: What a clone never copies from its source: its identity, and what the create
-#: itself sets (`clone_vm` leaves out the same).
-NOT_COPIED = frozenset({"name", "qid", "uuid", "label", "template", "installed_by_rpm"})
+#: The properties 30-qmcp.policy lets qmcp-mgmt set, exactly: a copy sets
+#: none other (tests/test_copy_v2.py holds the two in step).
+COPY_PROPS = frozenset({
+    "label", "memory", "maxmem", "vcpus", "netvm", "template", "default_dispvm",
+    "template_for_dispvms", "provides_network", "autostart", "include_in_backups",
+    "default_user", "qrexec_timeout", "shutdown_timeout", "debug", "keyboard_layout",
+    "stubdom_mem", "auto_cleanup"})
+#: What the create itself sets: never copied.
+SET_AT_CREATE = frozenset({"label", "template"})
+#: What goes on only once the stamp has put `ai-managed` on (the birth
+#: order): a disposable template that is not yet in AI space is one A1's
+#: `@dispvm:@tag:ai-managed` deny does not cover (`after_stamp`).
+AFTER_STAMP = frozenset({"template_for_dispvms"})
+#: What a 1.x copy carried and a 2.0 copy leaves at its default: another
+#: qube's service (guivm, audiovm, management_dispvm), weaker isolation
+#: (virt_mode), the kernel and its command line, the addresses. A copy
+#: reports the ones its source does not leave at their default.
+LEFT_AT_DEFAULT = ("kernel", "kernelopts", "virt_mode", "guivm", "audiovm",
+                   "management_dispvm", "bootmode", "appvm_default_bootmode",
+                   "mac", "ip", "ip6")
+#: Qubes' own tag a stock clone keeps, which a copy puts back on a TemplateVM
+#: only: its updates go through Whonix's gateway (`anon-vm` comes back with
+#: the stamp, `RESTRICTION_TAGS`).
+TEMPLATE_ONLY_TAGS = ("whonix-updatevm",)
+#: What the reply says in place of the operator's tags, whose names the hub
+#: may not read.
+OPERATORS_TAGS = "the operator's tags"
 #: The volumes a copy can take: those its source keeps across a restart.
 VOLUMES = ("root", "private")
 
 
+#: 2.0's markers outside the `qmcp-` namespace, which the install's policy
+#: and qubesd put on (`tag-created-vm-with`): never the operator's.
+MARKER_TAGS = frozenset({AI_MARKER, HELD_MARKER, "mcp-mgmt"})
+
+
 def operators(tag: str) -> bool:
-    """A tag that is the operator's own: not ours, no restriction, and none
-    that Qubes keeps itself."""
-    return not controlled(tag) and not is_restriction(tag) \
-        and not tag.startswith(QUBES_TAG_PREFIXES)
+    """A tag that is the operator's own: not ours, no restriction, no marker,
+    and none that Qubes keeps itself. `qmcp-use` is the operator's, but on
+    the qube they gave for use: a copy never takes it (qmcp-mgmt may not write
+    it)."""
+    return not controlled(tag) and not is_restriction(tag) and tag not in MARKER_TAGS \
+        and tag != USE_TAG and not tag.startswith(QUBES_TAG_PREFIXES) and not names.foreign(tag)
 
 
 def copied_volumes(source, standalone: bool) -> tuple:
@@ -219,31 +254,50 @@ def copied_volumes(source, standalone: bool) -> tuple:
 
 
 def create_copy(app, source, name: str, klass: str, label: str, standalone: bool = False):
-    """Create the qube a copy fills, with none of its source's tags but a named
-    DispVM's (below): `klass`, on the
-    source's template for an AppVM or a DispVM, each copied volume in the pool
-    its source's is in (as `clone_vm` keeps it). qubesd gives a named DispVM its
-    disposable template's tags at create, in the one call. The caller fills it
+    """Create the qube a copy fills, with none of its source's tags: `klass`, on
+    the source's template for an AppVM or a DispVM, each copied volume in the pool its
+    source's is in (as `clone_vm` keeps it). The caller fills it
     (`fill_copy`), then labels and stamps it, and rolls it back on any failure
     after this returns."""
-    from qmcp import core
     template = core.template_of(source) if klass in ("AppVM", "DispVM") else None
     pools = {v: str(source.volumes[v].pool) for v in copied_volumes(source, standalone)}
     return app.add_new_vm(klass, name, label, template=template, pools=pools or None)
 
 
-def fill_copy(app, vm, source, standalone: bool) -> None:
-    """Copy `source` into the qube `create_copy` made, before it is in AI space.
-    A standalone made from a template (`standalone`) takes the template's own
-    values of `TEMPLATE_PROPS`, its features and its root. A clone takes every
-    property the source does not leave at its default, its features, the
-    operator's tags and restrictions, its firewall rules, its notes, and every
-    volume the source keeps (`copied_volumes`). The `qmcp-id` label is never
-    copied: the caller writes the qube's own. Raises on any failure, so the
-    caller rolls the qube back."""
-    from qmcp import core, firewall
+def make_dvmt(vm) -> None:
+    """Make the stamped qube a disposable template, read back. Only once it
+    wears `ai-managed` (`AFTER_STAMP`); raises, so the caller rolls back."""
+    vm.template_for_dispvms = True
+    if not core.is_dvmt(vm):
+        raise RuntimeError("template_for_dispvms did not read back")
+
+
+#: `fill_copy` names a local list `names`; the module's check, by another name.
+_foreign_feature = names.foreign_feature
+_leftover_feature = names.leftover_feature
+
+
+def fill_copy(app, vm, source, standalone: bool) -> list:
+    """Copy `source` into the qube `create_copy` made, before it is in AI space,
+    setting only `COPY_PROPS`. A standalone made from a template
+    (`standalone`) takes the template's own values of those of
+    `TEMPLATE_PROPS`, its features and its root. A clone takes every listed
+    property the source does not leave at its default, its features, its
+    firewall rules, its notes, and every volume the source keeps
+    (`copied_volumes`). Both keep the source's denied devices, through Qubes'
+    add-only call, read back. The operator's tags are never copied;
+    `whonix-updatevm` goes back onto a TemplateVM. The `qmcp-id` label is
+    never copied: the caller writes the qube's own. Returns what a 1.x copy
+    carried and this one left out (the property names, and `OPERATORS_TAGS`),
+    for the reply. Raises on any failure, so the caller rolls the qube back."""
     have = set(source.property_list())
-    names = TEMPLATE_PROPS if standalone else sorted(have - NOT_COPIED)
+    if standalone:
+        names = [p for p in TEMPLATE_PROPS if p in COPY_PROPS]
+    else:
+        names = sorted(COPY_PROPS - SET_AT_CREATE - AFTER_STAMP)
+    left = [p for p in LEFT_AT_DEFAULT
+            if p in have and (not standalone or p in TEMPLATE_PROPS)
+            and not source.property_is_default(p)]
     for prop in names:
         if prop not in have or source.property_is_default(prop):
             continue
@@ -259,136 +313,194 @@ def fill_copy(app, vm, source, standalone: bool) -> None:
         # `preload-dispvm*` is a disposable template's queue of its own
         # disposables, and its maximum would start preloading from the copy
         # while it is half-built and outside AI space; the operator sets it.
-        # The restore check's record that the source was proven a restore
-        # (`qmcp-owner-kept`) is that qube's decision, never its copy's.
-        if key in (core.ID_FEATURE, core.OWNER_KEPT_FEATURE) or key.startswith("preload-dispvm"):
+        if key == core.ID_FEATURE \
+                or _foreign_feature(key) \
+                or _leftover_feature(key) \
+                or key.startswith("preload-dispvm") \
+                or key == "tag-created-vm-with":
+            # tag-created-vm-with is refused by the policy: it would put its
+            # tags on whatever the copy creates.
             continue
         vm.features[key] = value
+    _copy_denied(app, vm, source)
     if not standalone:
-        for tag in sorted(t for t in core.tags_of(source) if operators(t) or is_restriction(t)):
-            vm.tags.add(tag)
+        tags = core.tags_of(source)
+        if any(operators(t) and t not in TEMPLATE_ONLY_TAGS for t in tags):
+            left.append(OPERATORS_TAGS)
+        if core.klass_of(vm) == "TemplateVM":
+            for tag in TEMPLATE_ONLY_TAGS:
+                if tag in tags:
+                    vm.tags.add(tag)
         firewall.restore_rules(app, vm.name, firewall.read_rules(app, source.name))
         notes = source.get_notes()
         if notes:
             vm.set_notes(notes)
     for name in copied_volumes(source, standalone):
         vm.volumes[name].clone(source.volumes[name])
+    return left
 
 
-def expected_tags(source_tags, principal: str, slot_badge: str | None = None,
+def _denied(app, name) -> list:
+    """A qube's denied device interfaces, read as Qubes' own `qvm-device`
+    reads them: the property `devices_denied`, 7 characters an interface
+    (qubesadmin's `DeviceInterface.from_str_bulk`)."""
+    raw = app.qubesd_call(name, "admin.vm.property.Get", "devices_denied").decode("ascii")
+    parts = raw.split(" ", 2)
+    text = parts[2].strip() if len(parts) == 3 else ""
+    if len(text) % 7:
+        raise RuntimeError(f"the denied devices of {name} do not read as interfaces")
+    return [text[i:i + 7] for i in range(0, len(text), 7)]
+
+
+def _copy_denied(app, vm, source) -> None:
+    """The source's denied devices onto the copy, through Qubes' add-only
+    call (never the property, which could empty a list), read back."""
+    want = _denied(app, source.name)
+    if not want:
+        return
+    app.qubesd_call(vm.name, "admin.vm.device.denied.Add", None, "".join(want).encode("ascii"))
+    missing = set(want) - set(_denied(app, vm.name))
+    if missing:
+        raise RuntimeError("the copy's denied devices did not read back")
+
+def expected_tags(source_tags, slot_badge: str | None = None,
                   extra=()) -> set:
-    want = {UMBRELLA, owner_tag(principal)} | set(extra)
+    want = {UMBRELLA} | set(extra)
     if slot_badge is not None:
         want.add(slot_badge)
     want |= {t for t in set(source_tags) if is_restriction(t)}
     return want
 
 
-#: Badges that take authority away, which a child gets before anything else:
-#: `qmcp-hubblind` before `ai-managed`, so no moment of a hidden project's new
-#: qube is open to the hub's AI-space lines.
-FIRST = ("qmcp-blocked", "qmcp-hubblind", "qmcp-anon")
-#: Badges that keep a caller out of a qube, which a stamp never removes.
-KEEPS_OUT = frozenset({"qmcp-blocked", "qmcp-stopped", "qmcp-hubblind"})
-
-
-def _add_order(tag: str) -> tuple:
-    return (FIRST.index(tag), tag) if tag in FIRST else (len(FIRST), tag)
-
-
 def _remove_order(tag: str) -> tuple:
-    """Badges that route a caller in (a lead's, a slot's, a window's) come off
+    """Badges that route a caller in (a lead's, a slot's) come off
     first and `qmcp-guarded` last, so a failure between two removals leaves
     the child guarded with less, never unguarded with a routed badge."""
     return (tag == GUARDED, tag)
 
 
-def stamp(io: TagIO, source_tags, principal: str, slot_badge: str | None = None,
-          extra=()) -> set:
+def stamp(io: TagIO, source_tags, slot_badge: str | None = None,
+          extra=(), finish: bool = True) -> set:
     """Make the child's controlled tags exactly `expected_tags`, or raise.
-    `extra`: an anonymous project's badges, for a qube its lead creates.
+    `extra`: more badges the child wears (a project proxy's `qmcp-proxy`).
 
     Add before remove: a failure in between leaves an over-badged qube that
     the caller's rollback can still find, never an umbrella-less one it
-    cannot. The badges that take authority away go on first (`FIRST`).
+    cannot. The block goes on first, then `ai-managed` before any slot badge
+    (the badge order).
     """
-    want = expected_tags(source_tags, principal, slot_badge, extra)
+    want = expected_tags(source_tags, slot_badge, extra)
     have = set(io.read())
     # A child already held for the operator's review (a disposable the gate
     # held before it was claimed) is never released by a create: only the
     # operator lifts a hold. Refused, so the caller rolls the child back.
     if HELD in have:
         raise RuntimeError("the new qube is held for the operator's review")
-    # Nor is a badge that keeps someone out (a hidden project's, or the gate's
-    # stop) ever taken off a child that arrived wearing it unasked: the
-    # platform copied it from a template that was hidden or stopped after the
-    # caller's checks, and stripping it would hand the caller a visible,
-    # unstopped child built on that template. Refused: the caller rolls back.
-    arrived = (have & KEEPS_OUT) - want
+    # Nor is a badge that keeps someone out (the block) ever taken off a
+    # child that arrived wearing it unasked: the platform copied it from a
+    # template that was blocked after the caller's checks, and stripping it
+    # would hand the caller an unblocked child built on that template.
+    # Refused: the caller rolls back.
+    arrived = (have & {BLOCKED}) - want
     if arrived:
         raise RuntimeError(f"the new qube arrived wearing {sorted(arrived)}")
-    for tag in sorted(want - have, key=_add_order):
+    # Nor a child that arrived in another qmcp instance's sight (a disposable
+    # takes its template's tags in one call): its badges are not this
+    # instance's to strip, and the shared hold marker it came with is
+    # another instance's hold, never this create's. Refused: rolled back.
+    if names.foreign_scope(have):
+        raise RuntimeError("the new qube arrived wearing another qmcp instance's badges or "
+                           "its hold")
+    # The marker every instance shares goes on with `ai-managed` and never
+    # comes off: qubesd puts it on every qube qmcp-mgmt creates (its feature
+    # `tag-created-vm-with`, which qmcp-mgmt cannot read). A child without it
+    # is refused before `ai-managed` goes on, and the caller rolls it back.
+    if AI_MARKER not in have:
+        raise RuntimeError(f"the new qube arrived without {AI_MARKER}: qmcp-mgmt's "
+                           f"tag-created-vm-with does not name it")
+    # The birth order: the shared marker, then the
+    # block, before anything else, so a qmcp-mgmt that dies part-way leaves a
+    # child nothing reaches; the block comes off last, and `qmcp-birth` after
+    # it. Neither is in `want`, so both stay out of the checks below.
+    block = (HELD_MARKER, BLOCKED)
+    ours = [t for t in block if t not in have]
+    for tag in ours:
         io.add(tag)
-    for tag in sorted((t for t in have - want if controlled(t) and not is_restriction(t)),
-                      key=_remove_order):
+    for tag in sorted(want - have, key=lambda t: (t != UMBRELLA, t)):
+        io.add(tag)
+    for tag in sorted((t for t in have - want if removable(t) and not is_restriction(t)
+                       and t not in block and t != BIRTH_TAG), key=_remove_order):
         io.remove(tag)
     final = set(io.read())
-    missing = want - final
+    missing = (want | {AI_MARKER}) - final
     if missing:
         raise RuntimeError(f"birth stamp incomplete: missing {sorted(missing)}")
-    extra = {t for t in final - want if controlled(t)}
+    extra = {t for t in final - want if removable(t) and t not in block and t != BIRTH_TAG}
     if extra:
         raise RuntimeError(f"birth stamp carries unexpected tags: {sorted(extra)}")
+    # Then the block off and `qmcp-birth` (`done`), unless the caller has
+    # steps of its own after the stamp (a lead's badges, a flag), which take
+    # it off themselves as their last step.
+    if finish:
+        done(io)
     return want
+
+
+def done(io: TagIO) -> None:
+    """A create's last step: the block off (the block before its marker),
+    then `qmcp-birth`, read back. A marker the child arrived with comes off
+    too: the stamp put a block of its own before it."""
+    have = set(io.read())
+    for tag in (BLOCKED, HELD_MARKER, BIRTH_TAG):
+        if tag in have:
+            io.remove(tag)
+    left = set(io.read()) & {BLOCKED, HELD_MARKER, BIRTH_TAG}
+    if left:
+        raise RuntimeError(f"birth stamp: {sorted(left)} did not come off")
 
 
 # ----------------------------------------------------------------- network
 
-def _name(value):
-    if value is None:
-        return None
-    return str(getattr(value, "name", value))
-
-
-def resolve_egress(app, caller_vm, source_vm, source_authoritative: bool,
-                   path: str | None = None, registry_path: str | None = None):
+def resolve_egress(app, source_vm, source_authoritative: bool, path: str | None = None):
     """(netvm name or None, rule). Branch on the RULE: `unresolved` means
     refuse; `source-offline` is a resolved answer of "no network". Every
-    network answer is an enrolled gateway, judged from the registry file alone."""
-    enrolled = gateways.enrolled_names(registry_path)
+    network answer is an enrolled gateway that still qualifies
+    (`gateways.usable`: a read that fails is not usable). The caller's own
+    network is never read: the hub is outside qmcp-mgmt's scope, so a create
+    from a TemplateVM gets the configured birth egress or nothing."""
 
     if source_authoritative:
         # A clone source or a disposable template answers for itself, "none"
         # included; a network that is not enrolled is refused rather than
         # re-homed. A TemplateVM base never gets here: its netvm is an update
-        # path, so a template's netvm must not decide a child's network
-        # (v0.9.16's code let it, against its own documentation).
+        # path, so a template's netvm must not decide a child's network.
         try:
-            src = _name(source_vm.netvm)
+            src = ref_name(source_vm.netvm)
         except Exception:
             return None, "unresolved"
         if src is None:
             return None, "source-offline"
-        return (src, "source") if src in enrolled else (None, "unresolved")
+        return (src, "source") if gateways.usable(app, src) else (None, "unresolved")
 
     try:
-        own = _name(caller_vm.netvm) if caller_vm is not None else None
-    except Exception:
-        # A failed read is not "no network of its own": refuse rather than
-        # fall through to the configured one.
-        return None, "unresolved"
-    if own and own in enrolled:
-        return own, "principal"
-
-    configured = read_birth_egress(path)
-    if configured and configured in enrolled:
+        configured = read_birth_egress(path)
+    except OSError:
+        return None, "unresolved"        # a file that does not read is no "not set"
+    if not configured:
+        return None, "unset"             # refused too, and the reply says why
+    if gateways.usable(app, configured):
         return configured, "configured"
     return None, "unresolved"
 
 
 def read_birth_egress(path: str | None = None) -> str:
+    """The configured birth egress, or "" when none is set (no file). A file
+    that exists and does not read raises: a create then refuses, never takes
+    it for "not set"."""
     try:
         with open(BIRTH_EGRESS_PATH if path is None else path, encoding="utf-8") as fh:
             return fh.read(256).split("#", 1)[0].strip()
-    except (OSError, UnicodeDecodeError):
+    except FileNotFoundError:
         return ""
+    except UnicodeDecodeError:
+        raise OSError(f"{BIRTH_EGRESS_PATH if path is None else path} is not UTF-8") from None

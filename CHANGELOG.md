@@ -23,9 +23,276 @@ From 1.0.0 the version says what an update asks of you; 1.0.0's entry says how, 
 entry amends it: from 1.1.0 a widening of what AI space or the hub may do is a minor, named as
 such.
 
-## [Unreleased]
+## [2.0.0] — 2026-12-25
 
-Nothing — the working tree is the last released version.
+A major. **No qmcp code runs in dom0.** dom0 keeps one policy file, `30-qmcp.policy`; every
+service, timer and record, the `qmcp` command and the operator's window move into `qmcp-mgmt`, an
+AppVM with no network. Code that reads AI-written bytes now runs there, not in dom0. You act beyond
+"Updating" (the README's "Coming from 1.2?"); commands, options and records are removed or changed,
+and hidden and anonymous projects are gone. 2.0 has no dom0 installer: 1.0's promise that each
+release installs over the one before with `deploy/install.sh` ends here, and later releases install
+as the README's "Updating" says. After the cuts below the hub has 22 tools, `qmcp-mgmt` serves 11
+services (a lead calls 9), a proposal is one of 7 kinds, and `qmcp check` asks qrexec 36
+questions.
+
+### Added
+
+- **`qmcp-mgmt` and its template `qmcp-mgmt-tpl`**: a clone of `debian-13-minimal` with
+  `python3-qubesadmin`, GTK for the window and Qubes' notification agent for its notices, set up by
+  `deploy/mgmt/install-in-template.sh` inside the template. The installer refuses a template where
+  the user becomes root with no password. State lives on `qmcp-mgmt`'s private volume through
+  Qubes' bind-dirs, so a `qvm-backup` of it carries all of qmcp's state.
+- **`qmcp setup --pool-cap SIZE --private-cap SIZE`** (the window: Settings, *Set up...*): once,
+  the empty project record, both caps and last the hub file. Until it runs the services refuse the
+  hub; a second run is refused.
+- **Instances.** qmcp installs side by side, each with its own policy file (`30-qmcp-N.policy`,
+  rendered by `policy/instance.py N` outside dom0), `qmcp-mgmt-N`, `qmcp-mgmt-tpl-N`, hub
+  `mcp-control-N`, and every tag, feature and AI qube name under `N-` (`N`: lowercase letters and
+  digits, a letter first, at most 8, no reserved word). The default instance keeps 1.x's names. A
+  lead of instance N is started with `QUBES_MCP_MGMT=qmcp-mgmt-N`.
+- **`qmcp-use`**: the tag that enrolls a router. `qmcp-mgmt` reads a qube wearing it and writes
+  nothing on it; on a TemplateVM it does nothing.
+- **`qmcp-adopt`**: the tag that hands a qube to `qmcp-mgmt`, before `qmcp manage` or `qmcp guard`;
+  the window's *Add a qube to AI space...* lists those qubes.
+- **`qmcp project create LABEL --lead-existing LEAD`** (the window: *New project...*, "a lead that
+  already wears its slot's badges"): re-enters a project whose lead wears its slot's badges with no
+  record, as after the migration. It keeps the lead, its members, its dump sink (with `--dump`) and
+  its model qube, and writes a networked lead's firewall to its model endpoint (`--model`, required
+  then). It refuses a slot that has a record and any other badged qube by name. Never proposable.
+- **`qmcp project delete --sink-removed`** (the window: "Forget a removed dump sink"): your word
+  that a dump sink `qmcp-mgmt` can no longer see was removed, which frees the slot.
+- **README *Backing up and restoring***: an optional example of nightly backups with stock
+  `qvm-backup` (a dom0 unit and timer you write yourself, which stops `qmcp-mgmt` for the run), and
+  the restore steps. qmcp itself has no backup feature.
+- **New `qmcp check` items**: `passes` (the pass timer and service, the event daemon), `instances`,
+  `1.x badges`, `leftovers` and `project audit`.
+
+### Changed
+
+- **`qubes_get_pool_stats` is `qubes_overview`**, and its description opens with "Call this
+  first": it is where an agent learns whether it is the hub or a lead, its name prefix, its disk
+  headroom and what it may use. The hub's reply adds `birth_egress`, the gateway a spawn from a
+  TemplateVM gets by default (null when none is set or it no longer qualifies). A client or script
+  that calls the old name gets "unknown tool".
+- **The tools tell an agent what to do.** Each description now says what the tool is for and when
+  to use it rather than its neighbour, gives the exact call for each use (`qubes_run`: a command,
+  a file copy as `qvm-copy-to-vm -- DEST PATH` in the source qube with the policy's dialog rule,
+  a job in a disposable it shuts down itself), what every reply field and refusal means, and what
+  to do next. The server sends MCP `instructions` at initialize (what qmcp is, call
+  `qubes_overview` first, the reach rules, dialogs, shutting down what an agent started), and
+  `qubes-mcp help` prints them. Every tool carries MCP tool annotations (`readOnlyHint`,
+  `destructiveHint`, `idempotentHint`, `openWorldHint`), listed to clients of protocol 2025-03-26
+  and later; a stop, a removal and a proposal that removes or kills something on accept are
+  marked destructive and not idempotent. All of it is a hint to the agent and its client, never a
+  control.
+- **The `qmcp` command and the window run in `qmcp-mgmt`** as its user, with no `sudo`; both refuse
+  root. The window's forms show `/usr/bin/qmcp ...`.
+- **The hub and the leads call `qmcp-mgmt` by name**, not dom0. A 1.x server's calls are refused.
+- **The policy file is `30-qmcp.policy`** (1.x's was `30-mcp-control.policy`, which must be gone: it
+  sorts first), linted with `qubes-policy-lint` and installed by hand.
+  `qmcp check` reads it back with `policy.Get`, compares it byte for byte with the release's, and
+  asks `policy.EvalSimple` its 36 questions; the 1.x precedence check over the policy directory is
+  gone. Every qube the file names (`qmcp-mgmt`, its template, the hub, `sys-usb`) must exist before
+  it goes in.
+- **A new qube enters scope through qubesd**: `tag-created-vm-with` = `qmcp-birth mcp-ai` on
+  `qmcp-mgmt` tags every qube it creates inside the create call.
+- **AI may remove any qube it operates**, a widening of what the hub and the leads may do: the
+  hub, and a lead in its own slot, remove a qube whoever created it, qubes you brought in with
+  `qmcp manage` and qubes migrated from 1.2 included. Root in a qube already let AI wipe it. A lead
+  stays yours to remove, and so does a qube waiting for review; a guarded, held or blocked qube is
+  refused as before, and qubesd still refuses a running qube or one another qube uses. Guard or
+  back up a qube that must survive. A removal also destroys the volume revision a wipe would leave
+  until the next restart, and a removed qube's PCI assignment goes with it. Provenance is gone:
+  no `qmcp-owner` feature is written, read or taken off (1.x's `qmcp-owner_<caller>` badge and a
+  leftover `qmcp-owner` feature grant nothing), `qmcp list` and the window lose the "Created by"
+  column, `qmcp gate` its owner lines (and `--json` its `unowned` and `owner_failed`), and the hub's
+  `qube-revoke` proposal no longer takes `remove` (the hub removes such a qube itself).
+- **An enrolled router is one wearing `qmcp-use`** that provides network, and it stays outside AI
+  space. `qmcp gateway list` lists them.
+- **A copy** (`qubes_clone`, a standalone from a template, a cloned lead) sets only the properties
+  the policy lets `qmcp-mgmt` set, and its notes. `kernel`, `kernelopts`, `virt_mode`, `guivm`,
+  `audiovm`, `management_dispvm`, the boot mode, `mac`, `ip` and `ip6` stay at Qubes' defaults;
+  denied devices are copied through Qubes' add-only call; none of your own tags are copied.
+  The policy lets `qmcp-mgmt` write a volume copy only into a qube still wearing `qmcp-birth`,
+  which comes off as a create's last step, so a qube created and finished before any compromise
+  of `qmcp-mgmt` is never overwritten in place. *Checking qmcp-mgmt from dom0* lists a qube that
+  kept it. A copy reads only from AI space, never a guarded qube's private volume. `qmcp check`
+  asks qrexec both rules, so an earlier policy file that overrides either fails it.
+- **A disposable is Qubes' own**, named by Qubes: `qubes_spawn` no longer makes a named DispVM.
+- **A command runs through Qubes' own `qubes.VMShell` as root**, not a qmcp service in the qube.
+  `qubes_run` sends one shell line that runs the argv under `timeout`,
+  then the command's stdin; the reply is the same `{ok, rc, stdout, stderr}`. Any qube with a
+  qrexec agent answers from its first start. What differs: a command that cannot be started is its
+  own exit status (127 when it is not found) with the reason on stderr, not an error reply; the
+  output comes back once the command ends, buffered in the qube's `/tmp`; the 16 MiB reply cap now
+  covers stdout and stderr together; and an empty command, a NUL, or a `cmd` whose shape does not
+  match `shell` is refused as an invalid argument before anything is sent, and a `cmd` the qube's
+  exec could not take (a word of 128 KiB or more, over 1 MiB in all) with "command too large".
+  A command that ended with 137 in a qube whose `/proc/uptime` did not read is reported as such,
+  neither a timeout nor its own exit. The policy allows
+  `qubes.VMShell ... allow user=root` where it allowed the two in-qube services, with the same sources and
+  targets, and repeats each of their denies for `qubes.VMShell`, so no other policy file grants it
+  first; `tests/test_policy_v2.py` proves the decision for every source and target equals the old
+  services'.
+- **A p00 project proxy may sit on any enrolled router that qualifies**, a widening of what the hub
+  may do: enrolling a router is your word that AI may use it, and the router's own rules stay the
+  ceiling.
+- **`qmcp-mgmt`'s pass runs every 15 s** (the lock sweep, the restore check), and
+  `qmcp-events` runs it as soon as qubesd announces a qube or a tag change. The audit rotation has
+  its own timer.
+- **The audit log** is `/var/log/qmcp/qmcp-audit.log` in `qmcp-mgmt`; the install's mode is
+  `/etc/qmcp/audit-mode` there. The 64 MiB dom0 free-space floor and 1.x's `audit-clock-moved`
+  marker are gone. In install mode `ram` every principal writes to the one RAM log, so a flood within the budgets can push
+  its oldest lines past the bound; accepted.
+- **A dump sink** keeps `qmcp-birth` and `mcp-ai`, so `qmcp-mgmt` sees it. It may only take off the
+  sink's dump badge and `qmcp-birth` (a project delete, after which the sink leaves its sight), never
+  remove, start or run in it.
+- **The window's forms no longer repeat the command's checks**: OK runs the command, which refuses
+  in its own words and changes nothing; a form still refuses only what it cannot build (a missing or
+  malformed field) or a read that changed since it opened.
+
+### Removed
+
+- **Hidden and anonymous projects, anonymous mode and the anonymity gate** (`project create
+  --anonymous`, `--hub-sees`, `--note`, `install.sh --anonymous`, `qmcp project unblock`, `qmcp
+  gate`'s anonymity verdicts, the window's Anonymity tab, `qmcp-hubblind`, `qmcp-anon`,
+  `qmcp-stopped`). Separation is an instance; an anonymous instance is one whose only routers
+  anonymise.
+- **The gateway registry**: `qmcp gateway enroll`, `set` and `remove`, the updates tick and
+  `install.sh --updates-via`. AI templates' updates go where Qubes' own updates rule sends them.
+- **`qmcp export`, `qmcp import`, `qmcp migrate`** and the window's Export and Import.
+- **dom0's code and units**: `deploy/install.sh`, `deploy/uninstall.sh`, the boot seal and its
+  drop-in, the tmpfiles file, the root and `qubes` group split, `qmcp-gui` in dom0's menu.
+- **Windows on a guarded qube**: `qmcp open`, `qmcp seal`, the `qube-open` proposal (the hub's
+  `qubes_propose_open`) and the `qmcp-open` and `qmcp-open-fw` badges. To let the hub work in a guarded qube, `qmcp manage` it,
+  then `qmcp guard` it again. `qmcp-mgmt` never runs a principal's command in another qube: no
+  service relays one. A 1.x badge grants nothing; `qmcp check` warns on it, and `qmcp manage` and
+  `qmcp revoke` take it off.
+- **The proven-restore decision.** Gone: the `qmcp-owner-kept` feature, the records of replaced
+  labels and of AI's removes (`/var/lib/qmcp/removed`) with their hourly pruning, and the lifecycle
+  service's refusals to remove the source of a copy waiting for review or a qube whose removal
+  could not be recorded. A qube back from a backup or a copy waits for your review; once you accept
+  it, AI may remove it as any qube it operates. A `qmcp-owner-kept` feature a 1.x qube still
+  carries is read by nothing.
+- **The `qubes_events` tool and the service behind it.** It guarded nothing and added a read whose
+  filtering had to stay right; it also let the hub hold its call slots for two minutes at a time.
+  An agent polls `qubes_list` instead. qmcp-mgmt's own event daemon stays.
+- **A project's own audit mode** (`qmcp project audit`, its window form, the record's `audit` key,
+  the check item "project audit modes"). There is one audit chain per install, in the install's
+  mode (`/etc/qmcp/audit-mode`: disk, ram or none), with its budgets, caps and retention.
+  Placing each line by the projects its qubes belong to cost a badge read per
+  state-changing call, and padded writes so that timing did not tell which project a name belongs
+  to. A project that must log off disk runs in its own instance whose mode is `ram` from before its
+  `qmcp setup`. A 1.2
+  record's `audit` key is read and dropped. A refused call's line now names the qubes it was given.
+- **1.x's in-qube services** (`qmcp.RunInAIManaged`, `qmcp.CopyToAIManaged`, `template-rpc/`),
+  `qmcp template prepare` and `qmcp template refresh`, their timer and service units, the event
+  daemon's refresh when a qube starts, the `qmcp-services` version label, the check item "in-qube
+  services", and the window's Prepare forms. A command runs through Qubes' own `qubes.VMShell`
+  (*Changed*), which needs nothing in the qube, so there is nothing to write, label, refresh or
+  wait for. The services 1.x wrote into a template's root are never called again; `qmcp-services`
+  on a qube is read by nothing (`qvm-features --unset QUBE qmcp-services`).
+- **`qubes_copy`**: a copy is a command, `qvm-copy-to-vm -- TARGET PATH` run with `qubes_run` in the
+  source qube, and Qubes' `qubes.Filecopy` policy decides it exactly as before (no dialog inside a
+  slot, your dialog elsewhere, refused into a held or blocked qube, `qmcp-mgmt`, dom0 or `@dispvm`).
+- **Building on a template outside AI space.** 1.2 built a lead on a TemplateVM of yours outside
+  AI space and let a project approve one; 2.0 takes templates in AI space only, and `qmcp-mgmt`
+  reads no TemplateVM outside its scope and copies no volume from one, `qmcp-use` or not
+  (`qmcp-use` enrolls routers only; on a template it does nothing). Clone yours and hand the clone over
+  (README, "Coming from 1.2?", step 3). A lead or worker already on a template of yours keeps running and taking commands; a
+  spawn or clone from that template is refused, and a record that still approves it loads and is
+  warned about by `qmcp check` ("approved templates"). Nothing about such a template widens.
+- **Template install**: `qmcp template install`, the `template-install` proposal and the hub's
+  `qubes_propose_packages`, the window's *Install packages...* form, and `qmcp-mgmt`'s
+  `qubes.VMShell` into AI space, its last reason to run anything in a qube. Accepting a proposal
+  reviewed package names, not the install scripts they bring, which run as root in a template every
+  qube built on it then runs. `qmcp-mgmt` now holds no `qubes.VMShell` rule into any qube, and
+  `qmcp check` asks qrexec to prove it is refused. A guarded template's packages are yours to
+  install (README, "The window and the command").
+- **`qubes_run_disposable`** and the server's teardown when it leaves: the kill-and-confirm loop
+  after the command, the list of disposables in flight, and the kill on SIGTERM, SIGINT or the end
+  of input. It repeated three calls an agent already has, and kept a second copy of the kill logic
+  in the hub. An agent runs one command in a disposable with `qubes_spawn_disposable`,
+  `qubes_run` (which starts it) and `qubes_shutdown` with `force`; `qubes_run`'s description says
+  so. A disposable the agent leaves running is not killed when its session ends: it runs until it
+  is shut down.
+- **The `project-dump` proposal** and the hub's `qubes_propose_dump`. A sink for an existing
+  project was one proposal kind and one tool for a single command the operator types in a second:
+  the hub asks in the chat, and you run `qmcp project dump PROJECT` (or the window's *Dump sink...*).
+  A new project still comes with its sink when the hub's `project-create` asks for one (`dump`).
+- **The audit log's hash chain**: the `seq`, `prev` and `hash` of every line, the rotation's link
+  to the old log's last line, `qmcp audit verify`, the window's *Verify the chain*, and the check
+  items "audit chain" and "audit chain in RAM". `qmcp-mgmt`'s one user writes the log and could
+  rewrite any chain over it, so a chain showed only what a backup of `qmcp-mgmt` shows. The log,
+  its rotation, retention, budgets, caps and install mode stay; a rotated log's first line still
+  names the file it continues. Lines from earlier releases keep their chain fields, read as any
+  other line, and nothing checks them. To keep evidence against a later rewrite, back up
+  `qmcp-mgmt` (`qvm-backup`) or copy the rotated logs out of it.
+- **The audit retention's clock guard**: the hourly run's clock anchor (`/var/lib/qmcp/audit-clock`),
+  its refusal to remove rotated logs while the wall clock ran more than a day ahead of the time
+  since boot, and the "audit retention" failure that said so. It held only within one boot, and
+  the clock comes from Qubes' clock qube, which AI space cannot set. Rotated logs are removed by
+  the time in their names against the wall clock. 1.2 kept that anchor in dom0: if its uninstaller left
+  `/var/lib/qmcp/audit-clock` there, `sudo rm` it in dom0. To keep rotated logs past a clock you do not trust, set `qmcp settings set
+  --audit-keep-days off`.
+- **The check of a lead's live firewall against the rules you accepted** (the "lead firewalls"
+  pass and failure). Only you and `qmcp-mgmt` can write a lead's firewall, so the check watched for
+  your own changes in dom0. `qmcp project firewall NAME` still shows the accepted rules beside the
+  live ones, and the window's lead firewall pane shows both. The accepted rules stay on the
+  project's record: `project firewall` writes them, `--accept-current` takes the live ones, and
+  `qmcp check` still warns on a networked lead with none ("lead firewalls not accepted"). The
+  "lead DNS" warning about a DNS rule 0.9.21 wrote for an address endpoint is gone with it: no 2.0
+  path writes that rule, so it only ever named rules you chose.
+- **The `qubes_state` tool.** It read four properties `qubes_props_get` reads; an agent asks
+  `qubes_props_get` for `power_state`, `netvm`, `template` and `provides_network`.
+- **`qmcp check`'s items "name namespace" and "project name spaces"**: `qmcp-mgmt` cannot see a
+  qube outside its scope, so they could only ever judge what it sees, and the collision they looked
+  for, a create in a caller's own space meeting a qube it cannot see, is the accepted residual. A
+  qube you want unseen there takes a name outside the space.
+- **JSON-RPC batches.** MCP 2025-06-18 dropped batching; the server runs nothing in a JSON array
+  and answers each request in it with its own "invalid request" error, under its id. A client
+  sends one message per line.
+
+### Fixed
+
+- **Whonix's gateway side never runs in AI space**: a qube wearing a scope tag or `mcp-ai` sends no
+  `whonix.GatewayCommand` or `whonix.SdwdateStatus` and receives no `whonix.NewStatus` or `sdwdate`
+  connection. Whonix's addon tags `anon-gateway` any qube on a template that advertises
+  `whonix-gw`, which a managed template may do for itself; that route is open in 1.2.x.
+- **An accept raced by a reject no longer ends `failed`**: an accept wrote its decision under its
+  final name before its contents, and a reject that listed the store in between closed the
+  proposal as failed after the accept had run its command and said `accepted`. A decision now
+  appears whole or not at all. Open since 0.9.20; no authority moved, the record was wrong.
+- **A create no longer tells a caller which kind of qube holds a name in its own space**: a name
+  held by a qube the caller cannot see answers as qubesd's own refusal does (`create failed`,
+  `clone failed`), and only after every other check, so a refused network or template answers the
+  same whatever the name. What is left is named under the residual risks.
+
+### Security
+
+- **The decider moves out of dom0.** `qmcp-mgmt` decides every `qmcp.*` call; the policy bounds
+  which qubes it may change (those wearing `ai-managed`, `qmcp-birth` or `qmcp-adopt`), which
+  properties and tags, and that it never sets or removes Whonix's `whonix-gw`. It cannot bound what
+  it changes them to: `qmcp-mgmt`'s code alone keeps an AI qube's network and template inside your
+  choices, so a compromised `qmcp-mgmt` can put an AI qube on any network-providing qube or
+  template. Detected (the README's "Checking qmcp-mgmt from dom0"), not prevented. The hub and the
+  leads still meet the decider directly: `qmcp-mgmt` sees the real qrexec caller.
+- **Outside a project slot, the dialog services answer as stock Qubes does**, a widening of what AI
+  space may do. A copy, a clipboard paste, opening a file or URL, starting an app and reading an
+  image (`qubes.GetImageRGBA`) from an AI qube into the hub, a lead or a guarded qube, or from a
+  dump sink back into AI space, take your dialog; an AI qube can raise one at any time. Still
+  refused: anything into or out of a held or blocked qube, every call into `qmcp-mgmt` or its
+  template but the hub's and the leads' services, Qubes' bare `@dispvm` shortcut from AI space, and
+  an anonymous workstation opening anything outside anonymous qubes (Whonix's rule). Inside a slot,
+  copies stay dialog-free.
+- **`qmcp-mgmt`'s by-name badge reads that the policy refuses raise no dom0 notice**, so a principal
+  naming qubes outside the scope cannot raise notices at will.
+
+### Updating from 1.2
+
+Not by "Updating": follow the README's "Coming from 1.2?" (notes, 1.2.x's own uninstaller and a check
+that `30-mcp-control.policy` is gone, the stock `qvm-tags` steps, the install, `qmcp project create
+--lead-existing` per project, and the hub's and every lead's `~/qubes-mcp` updated).
 
 ## [1.2.3] — 2026-12-19
 
@@ -1986,7 +2253,7 @@ warning.
 
 ## [0.9.23] — 2026-10-08
 
-**Networks, part three (M3c): anonymous projects.** A project can be made
+**Networks, part three: anonymous projects.** A project can be made
 **anonymous**: its lead and workers sit only on anonymising gateways (a Tor or
 VPN router you enrolled as such), its templates update only through the qube
 directly above one, its lead is made fresh from a guarded template, and a
@@ -2128,7 +2395,7 @@ too, is the next release.
 
 ## [0.9.22] — 2026-10-08
 
-**Networks, part two (M3b): a project's lead can use a self-hosted model.** A
+**Networks, part two: a project's lead can use a self-hosted model.** A
 **model qube** runs the model (Ollama, say) with no network and guarded; the
 project's lead reaches it on port 11434 through Qubes' `qubes.ConnectTCP`, and
 while it is guarded nothing else in AI space reaches it. A lead whose model is
@@ -2246,7 +2513,7 @@ address no longer gets a DNS rule.
 
 ## [0.9.21] — 2026-10-05
 
-**Networks, part one (M3a): AI qubes get networks only from the gateways you
+**Networks, part one: AI qubes get networks only from the gateways you
 enroll, and a lead's firewall is yours.** Every network a qube in AI space is
 given must be a gateway you enrolled in a new registry; a lead's firewall is
 written by dom0 from its model endpoint and changes only when you change it, or
@@ -2402,7 +2669,7 @@ and clones are named `ai-hub-…`; the hub can no longer write a lead's firewall
 
 ## [0.9.20] — 2026-10-04
 
-**Proposals (M2c): the hub asks, the operator accepts.** The hub may now ask for
+**Proposals: the hub asks, the operator accepts.** The hub may now ask for
 what only the operator may do: create a project, edit one, add a dump sink,
 change or remove a lead, delete a project. It cannot do any of these itself, as
 before; nothing changes until the operator accepts the proposal in dom0. The
@@ -2520,7 +2787,7 @@ policy gains two lines for the hub.
 
 ## [0.9.19] — 2026-10-02
 
-**The operator's window (M2b): the `qmcp` command as a window in dom0, running
+**The operator's window: the `qmcp` command as a window in dom0, running
 the command and nothing else.** Nothing changes for AI space: no service, no
 policy line and no tool moved. Install over 0.9.18.
 
@@ -2620,7 +2887,7 @@ policy line and no tool moved. Install over 0.9.18.
 
 ## [0.9.18] — 2026-10-01
 
-**Projects (M2a): a second kind of principal, the lead, each operating its own
+**Projects: a second kind of principal, the lead, each operating its own
 workers in one of 15 project slots.** Nothing is retagged on upgrade: install
 over 0.9.17, and the qubes you already manage stay in no slot until you move
 them.

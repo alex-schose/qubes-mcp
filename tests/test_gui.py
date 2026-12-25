@@ -3,11 +3,11 @@ reads the window added to the `qmcp` command.
 
 The window drives the command and nothing else, so these tests drive it the
 same way: `CliRunner` hands every argv the window builds to `qmcp.cli.main`,
-in-process, against the fake qubesadmin, as `sudo -n qmcp ...` (a change) or
-`qmcp ...` (a read) would run in dom0. A form that builds the wrong command,
+in-process, against the fake qubesadmin, as `qmcp ...` would run in
+qmcp-mgmt, as its one user. A form that builds the wrong command,
 or a command the real parser rejects, fails here.
 
-Four guarantees, each with a test that fails when it breaks:
+The guarantees, each with a test that fails when it breaks:
 - **It cannot go stale.** Every command and option of the parser, every field
   of every read, is offered or shown by the window, or exempted in
   `guimodel` by name with a reason (`Parity`).
@@ -30,13 +30,6 @@ Four guarantees, each with a test that fails when it breaks:
   failure the check has on a model badge, and the forms offer as one only the
   qubes the command would take. Taking a lead's network for one, and sharing
   one between projects, are said in red before OK (`ModelQubes`, `Widgets`).
-- **An anonymous project is shown as the gate judged it**: each verdict of
-  `qmcp gate --json`, the conditions it fails, whether the gate stopped it,
-  and a gate that did not answer keeps its last verdicts, never "no anonymous
-  project". The forms refuse what the command refuses for one, and a hidden
-  one's warnings are in red before OK (`AnonModel`, `Widgets`). The gate runs
-  here against qrexec's real policy parser, as `test_anon.py` runs it, and
-  never touches this machine's own lock or policy.
 
 The GTK tests build widgets without showing them, and are skipped where GTK
 cannot start (no PyGObject, or no display).
@@ -55,16 +48,18 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dom0"))
 sys.path.insert(0, str(HERE))
 
-from qmcp import anon, audit, cli, core, firewall, fleet, gateways, projects, proposals  # noqa: E402
+from qmcp import audit, budget, cli, core, firewall, fleet, gateways, projects, proposals  # noqa: E402
+from qmcp import names, restored  # noqa: E402
 from qmcp import guimodel as gm  # noqa: E402
 from fakequbes import GiB, _qubesd_rule  # noqa: E402
-from test_anon import policy_view  # noqa: E402
+from policyview import Qrexec  # noqa: E402
 from test_dom0 import HUB  # noqa: E402
 from test_projects import LEAD, OTHER_LEAD, ProjectBase  # noqa: E402
 
@@ -76,8 +71,8 @@ RULES = ["action=accept proto=tcp dsthost=example.com dstports=443",
 #: A qube the hub set up to serve a model, as `serve()` makes it.
 MODEL = "ai-hub-model"
 #: One proposal of every type the hub can submit, and every option, each
-#: valid on the projects fixture. The delete, the lead-firewall ones, the
-#: ones that name a model qube and the anonymous one need the second tick there.
+#: valid on the projects fixture. The delete, the lead-firewall ones and the
+#: ones that name a model qube need the second tick there.
 PROPOSALS = {
     "create": {"type": "project-create", "title": "new project <b>newp</b>", "label": "newp",
                "lead": {"from": "template", "qube": "ai-debian-13"},
@@ -85,14 +80,11 @@ PROPOSALS = {
     "edit": {"type": "project-edit", "title": "more room for other", "project": "other",
              "add_networks": ["ai-net-router"], "default_network": "ai-net-router",
              "quota": 15 * GiB},
-    "dump": {"type": "project-dump", "title": "a sink for other", "project": "other"},
+    "room": {"type": "project-edit", "title": "a little more room for osint", "project": "osint",
+             "quota": 11 * GiB},
     "lead": {"type": "project-lead", "title": "a new lead for other", "project": "other",
              "lead": {"from": "clone", "qube": "ai-work2"}, "lead_name": "ai-other-boss",
              "keep_old": True},
-    # An anonymous project the hub may see: no label and no lead name, dom0 picks both.
-    "anon": {"type": "project-create", "title": "an anonymous project", "anonymous": True,
-             "hub_sees": True, "lead": {"from": "template", "qube": "ai-tpl-g"},
-             "networks": ["none"], "quota": GiB},
     "delete": {"type": "project-delete", "title": "remove osint", "project": "osint"},
     "rules": {"type": "project-firewall", "title": "example.com for osint's lead",
               "project": "osint", "rules": RULES},
@@ -114,22 +106,12 @@ PROPOSALS = {
             "model_qube": MODEL},
     "qnone": {"type": "project-firewall", "title": "no model qube for other", "project": "other",
               "model_qube": "none"},
-    # A window on a guarded qube: it always needs the second tick, so the
-    # window's red text is read from one of these in the tests below.
-    "open": {"type": "qube-open", "title": "install curl in the reference template",
-             "qube": "ai-tpl-g", "for": "2h"},
-    "openfw": {"type": "qube-open", "title": "the model qube needs its rules",
-               "qube": MODEL, "for": "30m", "firewall": True},
-    # A qube adopted into AI space, one revoked and left running, and exact
-    # packages for the guarded template: each always needs the second tick.
+    # A qube adopted into AI space, and one revoked and left running: each
+    # always needs the second tick.
     "manage": {"type": "qube-manage", "title": "adopt the operator's personal qube",
                "qube": "personal"},
     "revoke": {"type": "qube-revoke", "title": "done with ai-work2", "qube": "ai-work2",
                "shutdown": False},
-    "remove": {"type": "qube-revoke", "title": "remove the qube I adopted", "qube": "ai-work2",
-               "remove": True},
-    "install": {"type": "template-install", "title": "curl and jq for the reference template",
-                "template": "ai-tpl-g", "packages": ["curl", "jq"]},
 }
 HOSTILE = "ai-x\u202egnp.exe\nFAKE ok:true <b>bold</b> &amp; \x00\x7f\u200b\x1b[31m"
 
@@ -138,7 +120,7 @@ def model_qube(a, name=MODEL):
     """`name` as the hub sets a model qube up before the operator takes it:
     managed, in p00, on the hub's router, on a template outside AI space."""
     return a.vm(name, template=a.domains["debian-13"], netvm=a.domains["ai-net-router"],
-                tags={"ai-managed", "qmcp-proj-p00", "qmcp-owner_mcp-control"})
+                tags={"ai-managed", "qmcp-proj-p00"})
 
 
 def serve(a, key="osint", name=MODEL):
@@ -170,33 +152,11 @@ def _gtk():
 Gtk = _gtk()
 
 
-_POLICY_DIR = []
-
-
-def policy_dir() -> str:
-    """dom0's policy as the daemon sees it (upstream 4.3, Whonix's update
-    lines, our rulebook), written once for the module: `qmcp check` asks it
-    where a model qube's updates go."""
-    if not _POLICY_DIR:
-        import atexit
-        import shutil
-        import tempfile
-        from test_anon import UPSTREAM, WHONIX_LINES
-        d = tempfile.mkdtemp(prefix="qmcp-gui-policy-")
-        atexit.register(shutil.rmtree, d, True)
-        shutil.copytree(UPSTREAM, d, dirs_exist_ok=True)
-        pathlib.Path(d, "README.md").unlink(missing_ok=True)
-        shutil.copyfile(HERE.parent / "policy" / "30-mcp-control.policy",
-                        pathlib.Path(d, "30-mcp-control.policy"))
-        pathlib.Path(d, "50-config-updates.policy").write_text(WHONIX_LINES)
-        _POLICY_DIR.append(d)
-    return _POLICY_DIR[0]
-
-
 class CliRunner:
-    """What `Gio.Subprocess` does for the window, in-process: a change runs as
-    root (`sudo -n` stripped, euid 0), a read as the user. `hold` keeps the
-    reply back, so a test can look at the window while a command runs."""
+    """What `Gio.Subprocess` does for the window, in-process: every command
+    runs as the operator's user in qmcp-mgmt. A change runs with no timeout
+    (`writes`), a read with one. `hold` keeps the reply back, so a test can
+    look at the window while a command runs."""
 
     def __init__(self, app, hold=False):
         self.app, self.hold = app, hold
@@ -218,23 +178,22 @@ class CliRunner:
             return
         done(self.execute(argv))
 
+    def writes(self) -> list:
+        """The changes run so far: the window gives a change no timeout."""
+        return [c for c, t in zip(self.calls, self.timeouts) if t is None]
+
     def release(self):
         argv, done = self.held.pop(0)
         done(self.execute(argv))
 
     def execute(self, argv):
         argv = list(argv)
-        root = argv[:2] == list(gm.SUDO)
-        rest = argv[2:] if root else argv
+        rest = argv
         assert rest[0] == gm.QMCP, argv
-        saved = cli._app, os.geteuid, fleet.check
+        saved = cli._app, fleet.check
         real_check = fleet.check
         cli._app = lambda: self.app
-        fleet.check = lambda app, **kw: real_check(
-            app, legacy_paths=(), **{"system_info": policy_view(app)[1],
-                                     "policy_dir": policy_dir(), **kw})
-        if root:
-            os.geteuid = lambda: 0
+        fleet.check = lambda app, **kw: real_check(app, **{"policy_run": Qrexec(app), **kw})
         out, err = io.StringIO(), io.StringIO()
         try:
             with redirect_stdout(out), redirect_stderr(err):
@@ -247,7 +206,7 @@ class CliRunner:
                     else:
                         rc = 0 if e.code is None else e.code
         finally:
-            cli._app, os.geteuid, fleet.check = saved
+            cli._app, fleet.check = saved
         return gm.Result(argv, rc, out.getvalue(), err.getvalue())
 
 
@@ -255,46 +214,6 @@ class GuiBase(ProjectBase):
     def setUp(self):
         super().setUp()
         self.runner = CliRunner(self.app)
-        # Every refresh runs the anonymity gate (`gate --json`, and the check):
-        # here it takes a lock in this test's directory, asks qrexec's real
-        # parser where updates go, as test_anon.py has it, and notifies nobody.
-        self.notices = []
-        for mod, attr, value in [
-            (anon, "LOCK_PATH", str(self.tmp / "run" / "state" / "gate.lock")),
-            (anon, "HEARTBEAT_PATH", str(self.tmp / "run" / "state" / "gate.last")),
-            (anon, "RETRY_WAIT_S", 0.0),
-            (anon, "load_policy", lambda: policy_view(self.app, "sys-whonix")),
-            (anon, "notify", lambda text: self.notices.append(text) or True),
-            (anon, "TIMER_CHECK", lambda: True),
-        ]:
-            self._saved.append((mod, attr, getattr(mod, attr)))
-            setattr(mod, attr, value)
-
-    def tor(self, name="ai-net-tor"):
-        """An anonymising router of the operator's, as test_anon.py's fixture
-        has one: in AI space and guarded, behind Whonix's sys-whonix, and
-        enrolled anonymising, which records sys-whonix as its upstream, and
-        ticked for updates."""
-        a = self.app
-        if "sys-whonix" not in a.domains:
-            a.vm("sys-whonix", provides_network=True, netvm=a.domains["sys-firewall"],
-                 tags={"anon-gateway"}, features={"qubes-firewall": "1"})
-        a.vm(name, provides_network=True, netvm=a.domains["sys-whonix"], power="Running",
-             tags={"ai-managed", "qmcp-guarded"}, features={"qubes-firewall": "1"})
-        fleet.enroll_gateway(a, name, anonymising=True, updates=True)
-
-    def anonymous(self, hub_sees=False, note=None, net="ai-net-tor"):
-        """An anonymous project the gate finds sound, made by the command: its
-        lead fresh from the guarded ai-tpl-g, on `net` with a model endpoint.
-        Returns its record."""
-        if net not in gateways.load():
-            self.tor(net)
-        before = set(projects.load())
-        fleet.create_project(self.app, None, "template", "ai-tpl-g", networks=[net], quota="5G",
-                             lead_netvm=net, model="api.example.org:443", anonymous=True,
-                             hub_sees=hub_sees, note=note)
-        slot = (set(projects.load()) - before).pop()
-        return projects.load()[slot]
 
     def gate(self):
         """`qmcp gate --json`, as the window reads it."""
@@ -312,16 +231,6 @@ class GuiBase(ProjectBase):
                              self.read_json("project", "list", "--json"),
                              self.read_json("settings", "--json"),
                              restored=self.restored())
-
-    def services(self):
-        """dom0's copy of the in-qube services, as the installer keeps it, so
-        `template prepare` has something to write."""
-        import shutil
-        from qmcp import inqube
-        copy = self.tmp / "lib" / "template-rpc"
-        shutil.copytree(HERE.parent / "template-rpc", copy)
-        self._saved.append((inqube, "SERVICES_DIR", inqube.SERVICES_DIR))
-        inqube.SERVICES_DIR = str(copy)
 
     def restored(self):
         """`restored list --json`, as the window reads it."""
@@ -347,32 +256,32 @@ class GuiBase(ProjectBase):
 
     def submit_proposal(self, name, **changes):
         """A proposal from the hub, through the real service."""
-        reply = self.call("qmcp.SubmitProposal", dict(PROPOSALS[name], **changes))
+        req = dict(PROPOSALS[name], **changes)
+        reply = self.call("qmcp.SubmitProposal", req)
         self.assertTrue(reply["ok"], reply)
         return reply
 
     def show(self, pid):
         return gm.parse_proposal(self.runner.execute(gm.show_proposal(pid)), pid)
 
-    #: The fixtures `submit_every_proposal` decides as it goes: `dump` is
+    #: The fixtures `submit_every_proposal` decides as it goes: `room` is
     #: accepted, the rest rejected, so a decision with a report is read as well
     #: and the pending ones stay under `proposals.MAX_PENDING`.
-    DECIDED = ("dump", "lead", "anon", "qfw", "qnone", "openfw", "manage", "revoke", "remove")
+    DECIDED = ("room", "lead", "qfw", "qnone", "manage", "revoke")
 
     def submit_every_proposal(self):
         """One proposal of every shape in PROPOSALS, through the real service:
-        `dump` accepted and the rest of DECIDED rejected as soon as each is in,
+        `room` accepted and the rest of DECIDED rejected as soon as each is in,
         so a decision with a report is read as well and the pending ones stay
         within the cap (`proposals.MAX_PENDING`). The cap is checked at submit,
         and PROPOSALS is longer than the cap, so the rejections are what keeps
-        room for the next shape added here (with 19 shapes and 9 decided, the
-        last one fills it). `open` and `install` stay PENDING: only a pending
+        room for the next shape added here. The rest stay PENDING: only a pending
         proposal shows its second-tick reasons, which is what the tests below
         read."""
         ids = {}
         for name in PROPOSALS:
             ids[name] = self.submit_proposal(name)["id"]
-            if name == "dump":
+            if name == "room":
                 assert name in self.DECIDED
                 self.runner.execute(gm.accept_proposal(ids[name], self.show(ids[name])["sha256"]))
             elif name in self.DECIDED:
@@ -383,18 +292,19 @@ class GuiBase(ProjectBase):
         return ids
 
     def routers(self):
-        """The operator's own routers, outside AI space and not enrolled:
-        sys-ai-net behind sys-firewall, and sys-ai-tor behind a Whonix
-        gateway, which wears Whonix's own tag. Both on a template that
-        advertises Qubes' firewall marker."""
+        """The operator's own routers, outside AI space and enrolled by their
+        `qmcp-use` tag: sys-ai-net behind sys-firewall, and sys-ai-tor behind
+        a Whonix gateway, which wears Whonix's own tag (and is refused itself).
+        Both on a template that advertises Qubes' firewall marker."""
         a = self.app
         a.domains["debian-13"].features["qubes-firewall"] = "1"
         fw = a.domains["sys-firewall"]
-        a.vm("sys-ai-net", provides_network=True, netvm=fw, template=a.domains["debian-13"])
-        a.vm("sys-whonix", provides_network=True, netvm=fw, tags={"anon-gateway"},
+        a.vm("sys-ai-net", provides_network=True, netvm=fw, template=a.domains["debian-13"],
+             tags={"qmcp-use"})
+        a.vm("sys-whonix", provides_network=True, netvm=fw, tags={"anon-gateway", "qmcp-use"},
              features={"qubes-firewall": "1"})
         a.vm("sys-ai-tor", provides_network=True, netvm=a.domains["sys-whonix"],
-             template=a.domains["debian-13"])
+             template=a.domains["debian-13"], tags={"qmcp-use"})
 
     def gateways(self):
         return self.read_json("gateway", "list", "--json")
@@ -490,21 +400,14 @@ def _leaves(parser):
 
 
 def _choice_keys(sp, prefix, skip=None) -> set:
-    """An option's choice values select different code paths (`--anonymising
-    yes` and `no`), so each is a key of its own: (path..., option, value)."""
+    """An option's choice values select different code paths (`--lead-class
+    appvm` and `standalone`), so each is a key of its own: (path..., option, value)."""
     return {prefix + (max(a.option_strings, key=len), str(c)) for a in sp._actions
             if a is not skip and a.option_strings and a.choices for c in a.choices}
 
 
-#: Values of a positional that send the command down another path: each is a
-#: key of its own, (path..., value), which the window must send.
-PATH_VALUES = {("project", "unblock"): ("name", ("p00",)),
-               # Each mode is a path of its own: off writes nothing, ram a chain of its own.
-               ("project", "audit"): ("mode", ("disk", "ram", "off"))}
-
-
 def cli_keys(parser) -> set:
-    keys = {path + (v,) for path, (_, values) in PATH_VALUES.items() for v in values}
+    keys = set()
     for path, prefix, sp, chooser in _leaves(parser):
         keys.add(path)
         keys |= {prefix + (opt,) for opt in _options(sp, chooser)}
@@ -513,7 +416,7 @@ def cli_keys(parser) -> set:
 
 
 def covered_by(parser, argv) -> set:
-    rest = argv[2:] if argv[:2] == list(gm.SUDO) else argv
+    rest = argv
     assert rest[0] == gm.QMCP, argv
     ns = parser.parse_args(rest[1:])
     for path, prefix, sp, chooser in _leaves(parser):
@@ -526,10 +429,6 @@ def covered_by(parser, argv) -> set:
                 and getattr(ns, chooser.dest) is not None):
             continue
         keys = {path}
-        if path in PATH_VALUES:
-            dest, values = PATH_VALUES[path]
-            if getattr(ns, dest) in values:
-                keys.add(path + (getattr(ns, dest),))
         for a in sp._actions:
             if isinstance(a, argparse._HelpAction) or a is chooser:
                 continue
@@ -557,6 +456,8 @@ SAMPLES = {
              quota="1G"),
         dict(label="newr", lead_source="promote", lead_origin="ai-work2", networks=["none"],
              quota="1G"),
+        dict(label="newe", lead_source="existing", lead_origin="ai-old-lead", networks=["none"],
+             quota="1G"),
         dict(label="news", lead_source="template", lead_origin="ai-debian-13",
              lead_netvm="ai-net-router", networks=["none"], quota="1G",
              model="api.anthropic.com:443"),
@@ -564,11 +465,6 @@ SAMPLES = {
              networks=["none"], quota="1G", model_qube=MODEL),
         dict(label="newu", lead_source="template", lead_origin="ai-debian-13",
              lead_class="standalone", networks=["none"], quota="40G"),
-        # Anonymous: no label, dom0 picks it; one the hub may see, with a note.
-        dict(label=None, lead_source="template", lead_origin="ai-tpl-g", networks=["none"],
-             quota="1G", anonymous=True),
-        dict(label=None, lead_source="template", lead_origin="ai-tpl-g", networks=["none"],
-             quota="1G", anonymous=True, hub_sees=True, note="-the Tor one, for case 12"),
     ],
     gm.edit_project: [dict(key="osint", templates=["ai-debian-13"], networks=["none"], quota="30G")],
     gm.remove_lead: [dict(key="osint")],
@@ -589,43 +485,44 @@ SAMPLES = {
     gm.move: [dict(qube="ai-work2", target="osint", confirm=True),
               dict(qube="ai-work2", target="osint", proxy=True)],
     gm.delete_plan: [dict(key="osint")],
-    gm.delete_project: [dict(key="osint")],
+    gm.delete_project: [dict(key="osint"), dict(key="osint", sink_removed=True)],
     gm.guard_qube: [dict(qube="x1")],
     gm.role: [dict(action="manage", qube="x1"), dict(action="guard", qube="x1"),
               dict(action="revoke", qube="x1", keep_running=True),
               dict(action="revoke", qube="x1", remove=True)],
-    gm.open_qube: [dict(qube="x1", duration="2h"),
-                   dict(qube="x1", duration="30m", firewall=True)],
-    gm.seal_qube: [dict(qube="x1")],
     gm.audit_rotate: [dict()],
-    gm.project_audit: [dict(key="osint", mode="ram"), dict(key="osint", mode="off"),
-                       dict(key="p01", mode="disk")],
     gm.show_proposal: [dict(pid=1)],
     gm.accept_proposal: [dict(pid=1, sha256="0" * 64), dict(pid=2, sha256="ab" * 32, tick="cd" * 32)],
     gm.reject_proposal: [dict(pid=1)],
-    gm.enroll_gateway: [dict(qube="sys-ai-tor", anonymising=True, label="Tor, CH"),
-                        dict(qube="sys-ai-tor", anonymising=True, updates=True)],
-    gm.change_gateway: [dict(qube="ai-net-router", anonymising=False, label="clearnet"),
-                        dict(qube="ai-net-tor", updates=True),
-                        dict(qube="ai-net-tor", anonymising=True, updates=False)],
-    gm.remove_gateway: [dict(qube="ai-net-router")],
     gm.show_lead_firewall: [dict(key="osint")],
     gm.set_lead_model: [dict(key="osint", model="api.anthropic.com:443")],
     gm.set_lead_model_qube: [dict(key="osint", model_qube=MODEL), dict(key="p02", model_qube="none")],
     gm.set_lead_rules: [dict(key="osint", rules=RULES)],
     gm.accept_lead_rules: [dict(key="osint")],
-    gm.unblock_project: [dict(key="osint"), dict(key="p00")],
     gm.settings_set: [dict(pool_cap="2000G", private_cap="30G", birth_egress="ai-net-router"),
                       dict(birth_egress="none"), dict(audit_keep_days="30"),
                       dict(audit_keep_days="off")],
-    gm.prepare_template: [dict(qube="debian-13")],
-    gm.install_packages: [dict(template="ai-tpl-g", packages="curl jq"),
-                          dict(template="ai-debian-13", packages=" g++\tgir1.2-gtk-3.0\n")],
+    gm.setup: [dict(pool_cap="2000G", private_cap="30G")],
     gm.restored_accept: [dict(qubes="ai-back"), dict(qubes=["ai-back", "ai-back2"])],
     gm.restored_reject: [dict(qube="ai-back")],
-    gm.export_config: [dict(), dict(file="/tmp/qmcp-export.json")],
-    gm.import_config: [dict(file="/tmp/qmcp-export.json")],
 }
+
+
+class InstanceNames(unittest.TestCase):
+    """Where the window names the qube the operator must find or act on, it
+    is this instance's qmcp-mgmt (names.MGMT), read at call time: in instance
+    N the qube is qmcp-mgmt-N, never the default's name."""
+
+    def test_the_setup_forms_name_this_instances_qmcp_mgmt(self):
+        with mock.patch.object(names, "MGMT", "qmcp-mgmt-lab"):
+            texts = {"title": gm.setup_title(),
+                     "refusal": gm.setup_refusal({"hub": "mcp-control-lab"})}
+        for key, text in texts.items():
+            with self.subTest(key):
+                self.assertIn("qmcp-mgmt-lab", text)
+                self.assertNotRegex(text, r"qmcp-mgmt(?!-lab)")
+        self.assertEqual(texts["title"], "Set up qmcp-mgmt-lab")
+        self.assertIn(names.MGMT, gm.SETUP_INTRO)
 
 
 class Parity(GuiBase):
@@ -637,7 +534,7 @@ class Parity(GuiBase):
         self.parser = cli.build_parser()
 
     def window_argvs(self):
-        out = list(gm.READS.values()) + [gm.AUDIT_VERIFY]
+        out = list(gm.READS.values())
         for builder, calls in SAMPLES.items():
             out += [builder(**kw) for kw in calls]
         return out
@@ -685,9 +582,8 @@ class Parity(GuiBase):
         self.assertEqual(set(doc), set(gm.CHECK_DOC_FIELDS))
         self.assertEqual(set().union(*(f.keys() for f in doc["findings"])),
                          {k for k, _ in gm.CHECK_FIELDS})
-        # The gateway registry, and a lead's firewall: named, and on screen.
+        # The enrolled gateways, and a lead's firewall: named, and on screen.
         self.routers()
-        self.assertEqual(self.runner.execute(gm.enroll_gateway("sys-ai-tor", True, "Tor")).rc, 0)
         gws = self.gateways()
         self.assertEqual(set().union(*(r.keys() for r in gws)), {k for k, _ in gm.GATEWAY_FIELDS})
         self.assertLessEqual({k for k, _ in gm.GATEWAY_COLUMNS} - {"used", "notes"},
@@ -731,7 +627,7 @@ class Parity(GuiBase):
         self.assertEqual([h for h, _ in gm.restored_details(unread)], [gm.RESTORED_UNREAD[1]])
         self.assertIn(unread["unreadable"], gm.restored_details(unread)[0][1])
 
-    def test_every_field_of_an_audit_line_is_shown_or_left_to_verify(self):
+    def test_every_field_of_an_audit_line_is_shown_or_named(self):
         self.app.fail.add("start")
         self.call("qmcp.LifecycleAIManaged", {"name": "ai-work2", "action": "start"})   # error_class
         self.call("qmcp.LifecycleAIManaged", {"name": "nope", "action": "start"})       # refusal
@@ -926,7 +822,6 @@ class Model(GuiBase):
 
     #: A qube row's buttons, as the command each runs.
     QUBE_ACTIONS = {
-        "open": lambda n: gm.open_qube(n, "1h"), "seal": gm.seal_qube,
         "guard": gm.guard_qube,
         "manage": lambda n: gm.role("manage", n), "revoke": lambda n: gm.role("revoke", n),
         "accept_restored": gm.restored_accept, "reject_restored": gm.restored_reject,
@@ -937,34 +832,29 @@ class Model(GuiBase):
         a = self.app
         tpl = a.domains["ai-debian-13"]
         a.vm("ai-g-blocked", template=tpl, tags={"ai-managed", "qmcp-guarded", projects.BLOCKED})
-        a.vm("ai-g-hidden", template=tpl, tags={"ai-managed", "qmcp-guarded", projects.HUBBLIND})
-        a.vm("ai-g-open", template=tpl, tags={"ai-managed", "qmcp-guarded", core.OPEN})
-        a.vm("mine-open", template=a.domains["debian-13"], netvm=None, tags={core.OPEN})
         a.vm("ai-ref", template=tpl, tags={"ai-managed", "qmcp-guarded"},
              netvm=a.domains["sys-firewall"])
-        self.app.domains["osint-dump"].tags.add(core.OPEN)
         serve(a)
         self.came_back("ai-back", hold=False)
         self.gate()
 
     def test_every_qube_button_on_is_one_the_command_takes(self):
-        # Driven through every row of the fleet: a button the window turns on,
-        # and whose form does not refuse, runs a command that succeeds.
+        # Driven through every row of the fleet: a button the window turns on
+        # runs a command that succeeds, but Manage and Guard, which the window
+        # offers on any qube outside or inside AI space and whose command may
+        # refuse it, in its own words.
         self.matrix_fleet()
         rows = self.read_json("list", "--all", "--json")
         records = {r["slot"]: r for r in self.read_json("project", "list", "--json")}
-        gws = self.read_json("gateway", "list", "--json")
         cases = []
         for node in gm.walk(self.tree()):
             if node.kind != "qube":
                 continue
-            for ident in sorted(gm.actions(node, records, fleet_rows=rows, hub=HUB, mode="normal")
+            for ident in sorted(gm.actions(node, records, fleet_rows=rows, hub=HUB)
                                 & set(self.QUBE_ACTIONS)):
-                if ident in ("manage", "guard") and gm.role_refusal(ident, node.data, gws):
-                    continue
                 cases.append((node.data["name"], ident))
         self.assertGreater(len(cases), 20)
-        self.assertTrue({i for _, i in cases} >= {"open", "seal", "guard", "manage", "revoke",
+        self.assertTrue({i for _, i in cases} >= {"guard", "manage", "revoke",
                                                   "accept_restored", "reject_restored"})
         for name, ident in cases:
             with self.subTest(f"{ident} {name}"):
@@ -972,52 +862,28 @@ class Model(GuiBase):
                 self.setUp()
                 self.matrix_fleet()
                 result = self.runner.execute(self.QUBE_ACTIONS[ident](name))
+                if ident in ("manage", "guard") and result.rc == 1:
+                    self.assertTrue(result.err.strip(), name)     # the command says why
+                    continue
                 self.assertEqual(result.rc, 0, result.err)
 
-    def test_a_drop_box_wearing_an_open_badge_can_be_sealed_from_the_window(self):
-        # `qmcp open` refuses a drop box, but a hand-written badge reaches one,
-        # and the rulebook's window lines match the badge alone; `qmcp seal`
-        # takes it off, and the window offers it on that row.
-        self.app.domains["osint-dump"].tags.add(core.OPEN)
-        placed = [n for n in gm.walk(self.tree()) if n.kind == "qube"
-                  and n.data.get("name") == "osint-dump"]
-        self.assertTrue(placed)
-        for node in placed:
-            self.assertIn("seal", gm.actions(node, {}))
-
-    def test_an_open_badge_outside_ai_space_has_a_row_and_a_seal(self):
-        # The rulebook's window lines route on the badge alone: a qube revoked,
-        # or badged by hand, outside AI space is still open to the hub. qmcp
-        # check fails on it, the window shows it there and offers Seal.
+    def test_a_1x_window_badge_is_named_by_check_and_offers_nothing(self):
+        # It grants nothing under this policy: no row of its own, and qmcp
+        # check names it amber with the command that takes it off, among the
+        # other 1.x badges.
         vm = self.app.domains["ai-work"]
         vm.tags.add(core.OPEN)
-        vm.tags.discard("ai-managed")
         doc = self.read_json("check", "--json")
-        self.assertTrue(any(f["status"] == "fail" and "ai-work" in f["detail"]
-                            for f in doc["findings"]))
+        found = {f["check"]: f for f in doc["findings"]}
+        f = found["1.x badges"]
+        self.assertEqual(f["status"], "warn")
+        self.assertIn("on ai-work: qmcp manage NAME", f["detail"])
+        self.assertNotIn("open windows", found)
         placed = [n for n in gm.walk(self.tree()) if n.kind == "qube"
                   and n.data.get("name") == "ai-work"]
-        self.assertEqual([n.data.get("attention") for n in placed], ["open_outside"])
-        self.assertIn("seal", gm.actions(placed[0], {}))
-        self.assertEqual(self.runner.execute(gm.seal_qube("ai-work")).rc, 0)
-        self.assertNotIn(core.OPEN, vm.tags)
-
-    def test_open_is_offered_exactly_where_the_command_opens(self):
-        # A guarded qube the gate blocked, or a hidden project's, is refused by
-        # `qmcp open`; the window offers Open on neither, and on the others.
-        a = self.app
-        for name, extra in (("ai-g-plain", set()), ("ai-g-blocked", {projects.BLOCKED}),
-                            ("ai-g-hidden", {projects.HUBBLIND}),
-                            ("ai-g-stopped", {projects.STOPPED})):
-            a.vm(name, template=a.domains["ai-debian-13"], tags={"ai-managed", "qmcp-guarded"} | extra)
-        tree = self.tree()
-        for name in ("ai-g-plain", "ai-g-blocked", "ai-g-hidden", "ai-g-stopped"):
-            with self.subTest(name):
-                node = next(n for n in gm.walk(tree) if n.key == f"qube:{name}")
-                offered = "open" in gm.actions(node, {})
-                opened = self.runner.execute(gm.open_qube(name, "1h")).rc == 0
-                self.assertEqual(offered, opened)
-                self.assertEqual(offered, name in ("ai-g-plain", "ai-g-stopped"))
+        self.assertTrue(placed)
+        for node in placed:
+            self.assertIsNone(node.data.get("attention"))
 
     def test_a_qube_that_cannot_be_read_is_under_needs_attention(self):
         # A failed read is never state: the qube is shown, placed by none of
@@ -1037,7 +903,6 @@ class Model(GuiBase):
                 self.assertEqual(gm.actions(placed[0], {}), {"new_project", "add_to_ai_space"})
                 self.assertNotIn(name, gm.approved_template_choices(rows))
                 self.assertNotIn(name, gm.hubs_own_qubes(rows, HUB))
-                self.assertNotIn(name, gm.enroll_choices(rows, []))
         # A template, and a qube outside AI space, that cannot be read are offered
         # by no form either.
         for key, name, offers in (("tag.List:ai-debian-13", "ai-debian-13", gm.lead_templates),
@@ -1062,9 +927,8 @@ class Model(GuiBase):
         finally:
             self.app.fail.clear()
         gws = self.read_json("gateway", "list", "--json")
-        with self.assertRaises(gm.FormError) as cm:
-            gm.lead_network("promote", "ai-hubq", None, rows, gws)
-        self.assertIn("the network of 'ai-hubq' cannot be read", str(cm.exception))
+        net = gm.lead_network("promote", "ai-hubq", None, rows)
+        self.assertIn("network cannot be read now", gm.lead_info(net))
         osint = {r["slot"]: r for r in self.read_json("project", "list", "--json")}["p01"]
         with self.assertRaises(gm.FormError) as cm:
             gm.old_lead_network(osint, rows, gws, True, False)
@@ -1116,10 +980,19 @@ class Model(GuiBase):
 
     def test_choices_for_the_forms(self):
         rows = self.read_json("list", "--all", "--json")
-        self.assertIn("debian-13", gm.lead_templates(rows))           # outside AI space too
+        self.assertIn("ai-debian-13", gm.lead_templates(rows))
+        self.assertNotIn("debian-13", gm.lead_templates(rows))        # outside AI space
         self.assertEqual(gm.hubs_own_qubes(rows, HUB), ["ai-hubq", "ai-on-operator-tpl", "ai-work", "ai-work2"])
         self.assertEqual(gm.approved_template_choices(rows),
                          ["ai-debian-13", "ai-dvm", "ai-dvm-g", "ai-tpl-g"])
+        # qmcp-use lends no template: a TemplateVM wearing it is not offered,
+        # for a project or a lead, and an AppVM wearing it neither.
+        self.app.domains["debian-13"].tags.add("qmcp-use")
+        self.app.domains["personal"].tags.add("qmcp-use")
+        used = self.read_json("list", "--all", "--json")
+        self.assertEqual(gm.approved_template_choices(used),
+                         ["ai-debian-13", "ai-dvm", "ai-dvm-g", "ai-tpl-g"])
+        self.assertNotIn("debian-13", gm.lead_templates(used))
         # The networks a project or a lead may use are the enrolled gateways,
         # and none: a qube that provides network but is not enrolled is not offered.
         self.assertEqual(gm.network_choices(self.gateways()), ["none", "ai-net-router"])
@@ -1136,14 +1009,13 @@ class Model(GuiBase):
     def test_the_move_forms_tick_is_exactly_when_the_command_wants_yes(self):
         # The form decides the tick from the view; the command from the fleet.
         # Every pair of slot and target, on the real command.
-        records = {r["slot"]: r for r in self.read_json("project", "list", "--json")}
         slots = {"none": None, "p00": "p00", "osint": "p01", "other": "p02"}
         i = 0
         for current in (None, "p00", "p01", "p02"):
             for target, slot in slots.items():
                 i += 1
                 name = f"ai-hub-mv{i}"
-                tags = {"ai-managed", "qmcp-owner_mcp-control"}
+                tags = {"ai-managed"}
                 if current:
                     tags.add(f"qmcp-proj-{current}")
                 self.app.vm(name, netvm=None, power="Halted", tags=tags)
@@ -1154,37 +1026,14 @@ class Model(GuiBase):
                     except fleet.ProjectError as e:
                         self.assertIn("re-run with --yes", str(e))
                         wants_yes = True
-                    tick = gm.move_tick(records, current, slot)
+                    tick = gm.move_tick(current, slot)
                     self.assertEqual(tick is not None, wants_yes, tick)
                     if tick is not None:
                         self.assertEqual(tick, f"tick the box: it leaves {current}")
 
-    def test_the_move_forms_network_line_says_what_the_command_will_judge(self):
-        records = {r["slot"]: r for r in self.read_json("project", "list", "--json")}
-        osint_nets = ["none" if n is None else n for n in records["p01"]["networks"]]
-        row = {"name": "ai-hub-x", "netvm": None}
-        self.assertEqual(gm.move_network_fit(row, records, "osint"),
-                         "ai-hub-x has no network: any project takes it, and p00 and no slot too.")
-        row = {"name": "ai-hub-x", "netvm": "sys-elsewhere"}
-        self.assertEqual(gm.move_network_fit(row, records, "p00"),
-                         "ai-hub-x is on sys-elsewhere; p00 and no slot take any network.")
-        line = gm.move_network_fit(row, records, "osint")
-        self.assertEqual(line, f"ai-hub-x is on sys-elsewhere; osint takes qubes on: "
-                               f"{', '.join(osint_nets)}. Not on that list, so the command will "
-                               f"refuse it: change its network first.")
-        self.app.vm("ai-hub-x", netvm=self.app.domains["sys-firewall"], power="Halted",
-                    tags={"ai-managed", "qmcp-owner_mcp-control"})
-        with self.assertRaises(fleet.ProjectError):           # and the command does
-            fleet.move(self.app, "ai-hub-x", "osint", confirm=True)
-        row = {"name": "ai-hub-x", "netvm": gm.UNREADABLE}
-        self.assertIn("cannot be read, so the command will refuse the move into osint",
-                      gm.move_network_fit(row, records, "osint"))
-
     def test_builders_refuse_what_the_command_would(self):
         cases = [
-            (gm.create_project, dict(label="Bad", lead_source="template", lead_origin="t",
-                                     networks=["none"], quota="1G")),
-            (gm.create_project, dict(label="p03", lead_source="template", lead_origin="t",
+            (gm.create_project, dict(label="", lead_source="template", lead_origin="t",
                                      networks=["none"], quota="1G")),
             (gm.create_project, dict(label="ok", lead_source="template", lead_origin="t",
                                      networks=[], quota="1G")),
@@ -1213,16 +1062,16 @@ class Model(GuiBase):
     def test_builders_make_exactly_the_typed_command(self):
         self.assertEqual(gm.create_project("newp", "template", "ai-debian-13", None, None,
                                            ["ai-dvm"], ["ai-net-router", "none"], "5G", True),
-                         ["/usr/bin/sudo", "-n", gm.QMCP, "project", "create", "newp",
+                         [gm.QMCP, "project", "create", "newp",
                           "--lead-template", "ai-debian-13", "--template", "ai-dvm",
                           "--network", "ai-net-router", "--network", "none", "--quota", "5G", "--dump"])
         self.assertEqual(gm.edit_project("osint", quota="40G"),
-                         ["/usr/bin/sudo", "-n", gm.QMCP, "project", "edit", "osint", "--quota", "40G"])
-        # The plan changes nothing, so it is a read: no sudo.
+                         [gm.QMCP, "project", "edit", "osint", "--quota", "40G"])
+        # The plan changes nothing, so it is a read.
         self.assertEqual(gm.delete_plan("p02"), [gm.QMCP, "project", "delete", "p02"])
         self.assertEqual(gm.READS["check"], [gm.QMCP, "check", "--json"])
         self.assertEqual(gm.shown(gm.move("ai-work2", "none")),
-                         "/usr/bin/sudo -n /usr/local/bin/qmcp project move ai-work2 none")
+                         f"{gm.QMCP} project move ai-work2 none")
 
     def test_reads_that_fail_say_so(self):
         with self.assertRaises(gm.ReadError):
@@ -1232,7 +1081,7 @@ class Model(GuiBase):
         self.assertEqual(gm.light(None), "UNKNOWN")
         self.assertEqual(gm.light({"result": "<b>GREEN</b>"}), "UNKNOWN")
 
-    def test_audit_lines_through_the_real_chain_are_escaped(self):
+    def test_audit_lines_through_the_real_log_are_escaped(self):
         self.call("qmcp.LifecycleAIManaged", {"name": HOSTILE[:100], "action": "start"})
         rec = gm.parse_audit(self.read("audit", "tail", "1"))[-1]
         self.assertEqual(rec["args"]["name"], HOSTILE[:100])     # the log keeps the raw text
@@ -1240,7 +1089,7 @@ class Model(GuiBase):
         for cell in cells:
             self.assertIsInstance(cell, gm.Shown)
             self.assertTrue(cell.isascii() and "\n" not in cell, cell)
-        self.assertIn("\\u202e", cells[5])
+        self.assertIn("\\u202e", cells[4])
         detail = gm.audit_detail(rec)
         self.assertIn("\\u202e", detail)
         self.assertEqual(len(detail.split("\n")), len([k for k in rec if k]))
@@ -1318,10 +1167,10 @@ class ProposalModel(GuiBase):
         self.assertEqual(edit["Worker networks, now -> after"], "none -> ai-net-router, none")
         self.assertEqual(edit["Quota, now -> after"], "10G -> 15G")
         self.assertEqual(edit["Templates, now -> after"], "ai-tpl-g -> ai-tpl-g")
-        dump = dict(gm.proposal_details(self.show(ids["dump"])))
-        self.assertEqual(dump["Decision"], "accepted")
-        self.assertIn("other-dump", dump["Report"])
-        self.assertNotIn("Second tick", dump)                   # only computed while pending
+        room = dict(gm.proposal_details(self.show(ids["room"])))
+        self.assertEqual(room["Decision"], "accepted")
+        self.assertIn("p01: ", room["Report"])
+        self.assertNotIn("Second tick", room)                   # only computed while pending
         lead = dict(gm.proposal_details(self.show(ids["lead"])))
         self.assertEqual((lead["Decision"], lead["Report"]), ("rejected", "-"))
         self.assertEqual(lead["Lead"], "a clone of ai-work2")
@@ -1385,7 +1234,7 @@ class ProposalModel(GuiBase):
         self.assertIsNone(projects.find(projects.load(), "osint"))
 
     def test_closed_proposals_offer_nothing(self):
-        accepted = self.submit_proposal("dump")
+        accepted = self.submit_proposal("room")
         rejected = self.submit_proposal("create")
         failed = self.submit_proposal("create", label="bad",
                                       lead={"from": "template", "qube": "ai-no-such"})
@@ -1396,7 +1245,7 @@ class ProposalModel(GuiBase):
         self.assertEqual(self.runner.execute(gm.reject_proposal(rejected["id"])).rc, 0)
         result = self.runner.execute(gm.accept_proposal(failed["id"], failed["sha256"]))
         self.assertEqual(result.rc, 1)                          # the command refused: it closes as failed
-        self.assertIn("is not a TemplateVM", result.out)
+        self.assertIn("no TemplateVM named", result.out)
         store = pathlib.Path(proposals.PROPOSALS_DIR)
         # An accept still running holds its claim locked.
         claim = store / f"{running['id']:06d}.accepting"
@@ -1553,12 +1402,12 @@ class ProposalModel(GuiBase):
         sha = "ab" * 32
         self.assertEqual(gm.show_proposal(3), [gm.QMCP, "proposal", "show", "3", "--json"])  # a read
         self.assertEqual(gm.accept_proposal(3, sha),
-                         ["/usr/bin/sudo", "-n", gm.QMCP, "proposal", "accept", "3", "--sha256", sha])
+                         [gm.QMCP, "proposal", "accept", "3", "--sha256", sha])
         self.assertEqual(gm.accept_proposal(3, sha, tick="cd" * 32)[-2:], ["--yes", "cd" * 32])
         for bad in ("", "CD" * 32, "cd" * 31, "--json", True):
             with self.assertRaises(gm.FormError, msg=repr(bad)):
                 gm.accept_proposal(3, sha, tick=bad)
-        self.assertEqual(gm.reject_proposal(3), ["/usr/bin/sudo", "-n", gm.QMCP, "proposal", "reject", "3"])
+        self.assertEqual(gm.reject_proposal(3), [gm.QMCP, "proposal", "reject", "3"])
         for pid in (0, -1, True, "3", None, 3.0):
             with self.assertRaises(gm.FormError, msg=repr(pid)):
                 gm.reject_proposal(pid)
@@ -1570,7 +1419,7 @@ class ProposalModel(GuiBase):
             with self.assertRaises(gm.FormError, msg=repr(bad)):
                 gm.accept_proposal(reply["id"], bad)
             if bad is not None:
-                argv = [*gm.SUDO, gm.QMCP, "proposal", "accept", pid, "--sha256", bad]
+                argv = [gm.QMCP, "proposal", "accept", pid, "--sha256", bad]
                 self.assertNotEqual(self.runner.execute(argv).rc, 0, bad)
         self.assertEqual(self.show(reply["id"])["state"], "pending")
         self.assertEqual(self.runner.execute(gm.accept_proposal(reply["id"], reply["sha256"])).rc, 0)
@@ -1589,11 +1438,10 @@ class ProposalModel(GuiBase):
         # Before 0.9.28 the one proposal naming a qube opened it, and the pane
         # headed the qube "Guarded qube to open"; a manage or a revoke under that
         # heading would say the opposite of what accepting does.
-        want = {"open": ("Guarded qube to open", "ai-tpl-g", "the window closes by itself"),
-                "manage": ("Qube to manage", "personal", "MANAGES personal: the hub may then "
+        want = {"manage": ("Qube to manage", "personal", "MANAGES personal: the hub may then "
                                                          "run commands in it as root"),
-                "revoke": ("Qube to revoke", "ai-work2", "REVOKES ai-work2: every qmcp badge "
-                                                          "comes off")}
+                "revoke": ("Qube to revoke", "ai-work2", "REVOKES ai-work2: it is guarded "
+                                                          "first and keeps qmcp-guarded")}
         headings = {h for h, _, _ in want.values()}
         for name, (heading, qube, reason) in want.items():
             reply = self.submit_proposal(name)
@@ -1617,17 +1465,6 @@ class ProposalModel(GuiBase):
                          "yes: the command kills it if it runs")
         self.assertEqual(stops["command"], "qmcp revoke ai-work2")
         self.assertIn("; it is killed if it runs", gm.second_tick_text(stops))
-        # An install: the template, the names as the command line has them, and
-        # an accept form that says the window waits for it.
-        install = self.show(self.submit_proposal("install")["id"])
-        shown = dict(gm.proposal_details(install))
-        self.assertEqual((shown["Template to install into"], shown["Packages (exact names)"]),
-                         ("ai-tpl-g", "curl jq"))
-        self.assertEqual(shown["Equivalent command"], "qmcp template install ai-tpl-g curl jq")
-        self.assertIn("INSTALLS 2 package(s) into the template ai-tpl-g as root",
-                      gm.second_tick_text(install))
-        self.assertIn("may take many minutes: the window waits for it", gm.accept_intro(install))
-        self.assertNotIn("many minutes", gm.accept_intro(stops))
         # A qube that is not there: the plan says accepting fails.
         gone = self.show(self.submit_proposal("manage", qube="ai-no-such")["id"])
         self.assertEqual(dict(gm.proposal_details(gone))["Plan"],
@@ -1658,48 +1495,7 @@ class GatewayModel(GuiBase):
         self.assertEqual(result.rc, 0, (argv, result.out, result.err))
         return result
 
-    def test_each_registry_command_is_exactly_what_runs(self):
-        sudo = [*gm.SUDO, gm.QMCP, "gateway"]
-        enroll = gm.enroll_gateway("sys-ai-tor", True, "Tor, CH")
-        self.assertEqual(enroll, sudo + ["enroll", "sys-ai-tor", "--anonymising", "--label",
-                                         "Tor, CH"])
-        self.assertEqual(gm.enroll_gateway("sys-ai-net", label=""), sudo + ["enroll", "sys-ai-net"])
-        self.run_ok(enroll)
-        g = gateways.load()["sys-ai-tor"]
-        self.assertEqual((g.anonymising, g.label), (True, "Tor, CH"))
-        change = gm.change_gateway("sys-ai-tor", anonymising=False, label="")
-        self.assertEqual(change, sudo + ["set", "sys-ai-tor", "--anonymising", "no", "--label", ""])
-        self.run_ok(change)
-        g = gateways.load()["sys-ai-tor"]
-        self.assertEqual((g.anonymising, g.label), (False, ""))
-        # A label that would read as an option goes as --label=TEXT, which parses.
-        dash = gm.change_gateway("sys-ai-tor", label="-eu")
-        self.assertEqual(dash, sudo + ["set", "sys-ai-tor", "--label=-eu"])
-        self.run_ok(dash)
-        self.assertEqual(gateways.load()["sys-ai-tor"].label, "-eu")
-        remove = gm.remove_gateway("sys-ai-tor")
-        self.assertEqual(remove, sudo + ["remove", "sys-ai-tor"])
-        self.run_ok(remove)
-        self.assertNotIn("sys-ai-tor", gateways.load())
-        for builder, kw in ((gm.enroll_gateway, dict(qube="-x")),
-                            (gm.enroll_gateway, dict(qube=None)),
-                            (gm.enroll_gateway, dict(qube="sys-ai-tor", label="x" * 41)),
-                            (gm.enroll_gateway, dict(qube="sys-ai-tor", label="a" + chr(10) + "b")),
-                            (gm.change_gateway, dict(qube="sys-ai-tor")),
-                            (gm.change_gateway, dict(qube="sys-ai-tor", label=chr(0x202E))),
-                            (gm.remove_gateway, dict(qube="--json"))):
-            with self.assertRaises(gm.FormError, msg=(builder.__name__, kw)):
-                builder(**kw)
-        # The window refuses a label exactly as the command does.
-        with self.assertRaises(gm.FormError) as cm:
-            gm.enroll_gateway("sys-ai-tor", label="x" * 41)
-        result = self.runner.execute(sudo + ["enroll", "sys-ai-tor", "--label", "x" * 41])
-        self.assertEqual(result.rc, 1)
-        self.assertIn(str(cm.exception), result.err)
-
     def test_the_whonix_mark(self):
-        self.run_ok(gm.enroll_gateway("sys-ai-tor", True, "Tor"))
-        self.run_ok(gm.enroll_gateway("sys-ai-net"))
         gws = self.gateways()
         rows = {r["name"]: r for r in gws}
         tor, net = rows["sys-ai-tor"], rows["sys-ai-net"]
@@ -1714,18 +1510,14 @@ class GatewayModel(GuiBase):
         self.assertEqual(gm.gateway_notes(net), [])
         self.assertEqual(dict(gm.gateway_details(net))["Its upstream ignores its firewall rules"], "no")
         self.assertEqual(gm.network_text("sys-ai-net", gws), "sys-ai-net")
-        # The mark follows the upstream. sys-ai-tor is anonymising, and was on
-        # sys-whonix when it was marked: moved, it is marked for that instead.
+        # The mark follows the upstream: moved, it is gone.
         self.app.domains["sys-ai-tor"].netvm = self.app.domains["sys-firewall"]
         notes = gm.gateway_notes(next(r for r in self.gateways() if r["name"] == "sys-ai-tor"))
         self.assertNotIn(MARK, notes)
-        self.assertEqual(notes, ["MOVED: it is on sys-firewall, not on sys-whonix as recorded: the "
-                                 "gate stops every anonymous project on it. Put it back, or mark "
-                                 "it again (Change...)"])
-        # Whether it does cannot be read, through the upstream's tags or the
-        # gateway's own network: said so, never "no".
+        # Whether it does cannot be read, through the gateway's own network:
+        # said so, never "no".
         unread = "whether its upstream ignores its firewall rules cannot be read now; refresh"
-        for key in ("tag.List:sys-firewall", "get.netvm:sys-ai-net"):
+        for key in ("get.netvm:sys-ai-net",):
             with self.subTest(key):
                 self.app.fail.add(key)
                 try:
@@ -1739,7 +1531,6 @@ class GatewayModel(GuiBase):
     def test_a_gateway_that_no_longer_qualifies_is_offered_and_marked(self):
         # Enrolled as it was; then its template lost Qubes' firewall marker,
         # and qmcp check fails on it.
-        self.run_ok(gm.enroll_gateway("sys-ai-net"))
         self.app.domains["debian-13"].features.pop("qubes-firewall")
         gws = self.gateways()
         row = next(r for r in gws if r["name"] == "sys-ai-net")
@@ -1749,64 +1540,46 @@ class GatewayModel(GuiBase):
         self.assertTrue(gm.gateway_cells(row)[-1].startswith("NOT USABLE: "))
         self.assertIn("qmcp check fails on it", dict(gm.gateway_details(row))["Problem"])
         status = [f["status"] for f in self.read_json("check", "--json")["findings"]
-                  if f["check"] == "gateway registry"]
+                  if f["check"] == "enrolled gateways"]
         self.assertEqual(status, ["fail"])
 
-    def test_a_gateway_that_no_longer_qualifies_is_refused_where_the_command_refuses_it(self):
+    def test_a_gateway_that_no_longer_qualifies_is_refused_by_the_command(self):
         # sys-ai-net enrolled and on other's list while it qualified; then its
-        # template lost Qubes' firewall marker.
-        self.run_ok(gm.enroll_gateway("sys-ai-net"))
+        # template lost Qubes' firewall marker. The forms send it; OK runs the
+        # command, which refuses in these words.
         self.run_ok(gm.edit_project("other", networks=["none", "sys-ai-net"]))
         self.app.domains["debian-13"].features.pop("qubes-firewall")
-        gws, rows = self.gateways(), self.read_json("list", "--all", "--json")
+        gws = self.gateways()
         problem = next(r for r in gws if r["name"] == "sys-ai-net")["problem"]
         why = f"'sys-ai-net' is enrolled but not usable: {problem}"
-        other = {r["slot"]: r for r in self.read_json("project", "list", "--json")}["p02"]
 
-        def refused(form_check, argv):
-            """The form refuses, in the command's words, and so does the command."""
-            with self.assertRaises(gm.FormError) as cm:
-                form_check()
-            self.assertEqual(str(cm.exception), why)
+        def refused(argv):
             result = self.runner.execute(argv)
             self.assertEqual(result.rc, 1, argv)
             self.assertIn(why, result.err)
         # A new project's worker network, and a new lead's network.
-        refused(lambda: gm.check_networks(["none", "sys-ai-net"], gws),
-                gm.create_project("newp", "template", "ai-debian-13", networks=["none", "sys-ai-net"],
+        refused(gm.create_project("newp", "template", "ai-debian-13", networks=["none", "sys-ai-net"],
                                   quota="1G"))
-        refused(lambda: gm.lead_network("template", "ai-debian-13", "sys-ai-net", rows, gws),
-                gm.create_project("newp", "template", "ai-debian-13", lead_netvm="sys-ai-net",
+        refused(gm.create_project("newp", "template", "ai-debian-13", lead_netvm="sys-ai-net",
                                   networks=["none"], quota="1G", model="api.anthropic.com:443"))
-        refused(lambda: gm.lead_network("template", "ai-debian-13", "sys-ai-net", rows, gws),
-                gm.change_lead("other", "template", "ai-debian-13", "ai-other-l2", "sys-ai-net", True,
+        refused(gm.change_lead("other", "template", "ai-debian-13", "ai-other-l2", "sys-ai-net", True,
                                "api.anthropic.com:443"))
         # A promoted lead keeps its own network: refused too when that one is broken.
         self.app.domains["ai-hubq"].netvm = self.app.domains["sys-ai-net"]
-        rows = self.read_json("list", "--all", "--json")
-        refused(lambda: gm.lead_network("promote", "ai-hubq", None, rows, gws),
-                gm.create_project("prom", "promote", "ai-hubq", networks=["none"], quota="1G",
+        refused(gm.create_project("prom", "promote", "ai-hubq", networks=["none"], quota="1G",
                                   model="api.anthropic.com:443"))
         # Adding the old lead's network checks the whole new list, so a broken
-        # gateway already on it refuses the tick...
+        # gateway already on it refuses the tick, and so does one the old lead is on.
         self.app.domains[OTHER_LEAD].netvm = self.app.domains["ai-net-router"]
-        rows = self.read_json("list", "--all", "--json")
-        refused(lambda: gm.old_lead_network(other, rows, gws, True, True),
-                gm.change_lead("other", "template", "ai-debian-13", "ai-other-l2", "none", True, None,
+        refused(gm.change_lead("other", "template", "ai-debian-13", "ai-other-l2", "none", True, None,
                                True))
-        # ...and so does a broken network the old lead itself is on.
-        osint = {r["slot"]: r for r in self.read_json("project", "list", "--json")}["p01"]
         self.app.domains[LEAD].netvm = self.app.domains["sys-ai-net"]
-        rows = self.read_json("list", "--all", "--json")
-        refused(lambda: gm.old_lead_network(osint, rows, gws, True, True),
-                gm.change_lead("osint", "template", "ai-debian-13", "ai-osint-l2", "none", True, None,
+        refused(gm.change_lead("osint", "template", "ai-debian-13", "ai-osint-l2", "none", True, None,
                                True))
         # An edit whose new list keeps it is refused; one that takes it off is
         # not, and neither is an edit that leaves the list alone.
-        refused(lambda: gm.check_networks(["sys-ai-net", "none"], gws),
-                gm.edit_project("other", networks=["sys-ai-net", "none"]))
+        refused(gm.edit_project("other", networks=["sys-ai-net", "none"]))
         self.run_ok(gm.edit_project("other", quota="11G"))
-        self.assertEqual(gm.check_networks(["none"], gws), ["none"])
         self.run_ok(gm.edit_project("other", networks=["none"]))
         self.assertEqual(projects.find(projects.load(), "other").networks, (None,))
         # Nothing the refusals stopped changed anything.
@@ -1814,96 +1587,36 @@ class GatewayModel(GuiBase):
                           projects.find(projects.load(), "osint").lead), (OTHER_LEAD, LEAD))
         self.assertIsNone(projects.find(projects.load(), "newp"))
 
-    def test_enroll_offers_every_gateway_not_enrolled_and_refuses_as_the_command_does(self):
-        a = self.app
-        for name in ("ai-sink", "ai-osint-w1"):        # a drop box and a member that route
-            a.domains[name]._props["provides_network"] = True
-            a.domains[name].features["qubes-firewall"] = "1"
-        rows = self.read_json("list", "--all", "--json")
-        by_name = {r["name"]: r for r in rows}
-        choices = gm.enroll_choices(rows, self.gateways(), HUB)
-        self.assertNotIn("ai-net-router", choices)       # enrolled already
-        self.assertNotIn(HUB, choices)
-        self.assertLessEqual({"sys-ai-net", "sys-ai-tor", "sys-whonix", "sys-firewall",
-                              "ai-gw-unbadged", "ai-sink", "ai-osint-w1"}, set(choices))
-        seen = set()
-        for name in choices:
-            why = gm.enroll_refusal(by_name[name], HUB)
-            result = self.runner.execute(gm.enroll_gateway(name))
-            if why is not None:
-                self.assertEqual(result.rc, 1, name)
-                self.assertIn(why, result.err, name)      # in the command's words
-                seen.add("form")
-            elif result.rc:
-                # What only the command can see, the window's `list` row holding
-                # none of it: Whonix's own tag, the marker, the templates.
-                self.assertTrue(any(why in result.err for why in (
-                    "is a Whonix gateway", "qubes-firewall", "one the hub manages")),
-                    (name, result.err))
-                seen.add("command")
-            else:
-                seen.add("enrolled")
-        self.assertEqual(seen, {"form", "command", "enrolled"})
-        self.assertEqual(gm.enroll_refusal(by_name["ai-gw-unbadged"], HUB),
-                         "'ai-gw-unbadged' cannot be enrolled: is in AI space without "
-                         "qmcp-guarded (qmcp guard ai-gw-unbadged)")
-        self.assertIn("a drop box", gm.enroll_refusal(by_name["ai-sink"], HUB))
-        self.assertIn("member", gm.enroll_refusal(by_name["ai-osint-w1"], HUB))
-        self.assertEqual(gm.enroll_refusal(dict(by_name["sys-ai-net"], name=HUB), HUB),
-                         f"'{HUB}' cannot be enrolled: is the hub")
-        self.assertEqual(gm.enroll_refusal(None), "choose a qube that provides network")
-        self.assertEqual(gm.enroll_text(by_name["sys-ai-net"], HUB), "sys-ai-net (outside AI space)")
-        self.assertEqual(gm.enroll_text(by_name["ai-gw-unbadged"], HUB),
-                         "ai-gw-unbadged (in AI space; cannot be enrolled: is in AI space without "
-                         "qmcp-guarded (qmcp guard ai-gw-unbadged))")
-
-    def test_remove_is_refused_while_in_use_in_the_commands_words(self):
-        row = next(r for r in self.gateways() if r["name"] == "ai-net-router")
-        why = gm.gateway_in_use(row)
-        self.assertTrue(why.startswith("'ai-net-router' is in use: projects ['osint'], qubes ["), why)
-        result = self.runner.execute(gm.remove_gateway("ai-net-router"))
-        self.assertEqual(result.rc, 1)
-        self.assertIn(why, result.err)
-        self.run_ok(gm.enroll_gateway("sys-ai-net"))
-        free = next(r for r in self.gateways() if r["name"] == "sys-ai-net")
-        self.assertIsNone(gm.gateway_in_use(free))
-        self.assertIn("The qube itself does not change", gm.remove_gateway_intro(free))
-        # The command's third refusal, for a gateway templates' updates go to.
-        self.assertIn("if templates' updates go to it, while the anonymity gate would then stop",
-                      gm.remove_gateway_intro(free))
-        self.run_ok(gm.remove_gateway("sys-ai-net"))
-
-    def test_settings_count_them_and_a_registry_that_does_not_read_is_no_registry(self):
+    def test_settings_count_them_and_an_unread_tag_is_no_list(self):
         settings = dict(gm.settings_rows(self.read_json("settings", "--json")))
-        self.assertEqual(settings["Gateways enrolled"], "1")
+        self.assertEqual(settings["Gateways enrolled"], str(len(gateways.load(self.app))))
         self.assertEqual(gm.gateways_note(self.gateways()), gm.GATEWAYS_NOTE)
-        pathlib.Path(gateways.GATEWAYS_PATH).write_text("{")
+        # A qube whose tags do not read may wear qmcp-use: not known.
+        self.app.fail.add("tag.List:sys-firewall")
         settings = dict(gm.settings_rows(self.read_json("settings", "--json")))
-        self.assertEqual(settings["Gateways enrolled"], "not known: the registry cannot be read")
+        self.assertTrue(settings["Gateways enrolled"].startswith("not known"),
+                        settings["Gateways enrolled"])
         result = self.read("gateway", "list", "--json")
         self.assertEqual(result.rc, 1)
         with self.assertRaises(gm.ReadError):             # a failed read, never an empty list
             gm.parse_json(result)
-        self.assertEqual(gm.gateways_note(None), "The gateway registry has not been read.")
+        self.app.fail.discard("tag.List:sys-firewall")
+        self.assertEqual(gm.gateways_note(None), "The enrolled gateways have not been read.")
         self.assertIn("None is enrolled", gm.gateways_note([]))
-        self.assertEqual(gm.gateway_actions(None), {"enroll_gateway"})
-        self.assertEqual(gm.gateway_actions({"name": "x"}),
-                         {"enroll_gateway", "change_gateway", "remove_gateway"})
 
 
 # ======================================================================= leads: network and model
 
 class LeadModel(GuiBase):
     """A new lead's network, its model endpoint and the old lead's network,
-    as the project forms judge them before OK: each refusal is the
-    command's, checked against the command."""
+    as the project forms show them; the refusals are the command's, which OK
+    runs."""
 
     def rows(self):
         return self.read_json("list", "--all", "--json")
 
     def test_the_network_a_new_lead_will_have(self):
-        gws = self.gateways()
-        net = lambda *a: gm.lead_network(*a, self.rows(), gws)  # noqa: E731
+        net = lambda *a: gm.lead_network(*a, self.rows())  # noqa: E731
         self.assertIsNone(net("template", "ai-debian-13", None))      # a fresh lead: none, unless chosen
         self.assertIsNone(net("clone", "ai-work", None))               # its source's is not inherited
         self.assertEqual(net("template", "ai-debian-13", "ai-net-router"), "ai-net-router")
@@ -1911,65 +1624,51 @@ class LeadModel(GuiBase):
         self.assertEqual(net("promote", "ai-hubq", None), "ai-net-router")   # a promoted lead keeps its own
         self.assertIsNone(net("promote", "ai-hubq", "none"))
         self.assertIsNone(net("promote", "ai-work2", None))
-        with self.assertRaises(gm.FormError) as cm:
-            net("template", "ai-debian-13", "sys-firewall")
-        self.assertEqual(str(cm.exception),
-                         "'sys-firewall' is not an enrolled gateway (qmcp gateway enroll sys-firewall)")
-        # A promoted lead on a network that is not enrolled: the form refuses
-        # as the command does.
+        # A promoted lead on a network that is not enrolled: the command refuses it.
         self.app.domains["ai-work2"].netvm = self.app.domains["sys-firewall"]
-        with self.assertRaises(gm.FormError) as cm:
-            net("promote", "ai-work2", None)
         result = self.runner.execute(gm.create_project("prom", "promote", "ai-work2", networks=["none"],
                                                        quota="1G", model="api.anthropic.com:443"))
         self.assertEqual(result.rc, 1)
-        self.assertIn(str(cm.exception), result.err)
+        self.assertIn("'sys-firewall' is not an enrolled gateway", result.err)
         # No network moves: a promoted lead takes its own, named or not, or
         # none; never another, even an enrolled one.
         self.enroll("sys-firewall")
-        gws = self.gateways()
-        self.assertEqual(gm.lead_network("promote", "ai-hubq", "ai-net-router", self.rows(), gws),
+        self.assertEqual(gm.lead_network("promote", "ai-hubq", "ai-net-router", self.rows()),
                          "ai-net-router")
-        with self.assertRaises(gm.FormError) as cm:
-            gm.lead_network("promote", "ai-hubq", "sys-firewall", self.rows(), gws)
         result = self.runner.execute(gm.create_project("prom", "promote", "ai-hubq", networks=["none"],
                                                        quota="1G", lead_netvm="sys-firewall",
                                                        model="api.anthropic.com:443"))
         self.assertEqual(result.rc, 1)
-        self.assertIn(str(cm.exception), result.err)
+        self.assertIn("a promoted lead keeps its own network", result.err)
         self.assertEqual(self.tags("ai-hubq"), {"ai-managed", "qmcp-proj-p00"})   # untouched
 
     def test_a_lead_with_a_network_needs_a_model_and_one_without_takes_none(self):
-        gws = self.gateways()
         for i, (netvm, model, why) in enumerate((
                 ("ai-net-router", "", "needs its model endpoint"),
                 ("none", "api.anthropic.com:443", "reaches no model endpoint"),
-                ("ai-net-router", "no-port", "host:port"),
                 ("ai-net-router", " api.anthropic.com:443 ", None),
                 ("none", "", None))):
             with self.subTest(netvm=netvm, model=model):
-                network = gm.lead_network("template", "ai-debian-13", netvm, self.rows(), gws)
-                raw = [*gm.SUDO, gm.QMCP, "project", "create", f"m{i}", "--lead-template",
-                       "ai-debian-13", "--lead-netvm", netvm, "--network", "none", "--quota", "1G"]
-                raw += ["--model", model.strip()] if model else []
-                result = self.runner.execute(raw)
+                # What the form builds; the command judges it when OK runs it.
+                argv = gm.create_project(f"m{i}", "template", "ai-debian-13", lead_netvm=netvm,
+                                         networks=["none"], quota="1G",
+                                         model=model.strip() or None)
+                result = self.runner.execute(argv)
                 if why is None:
-                    self.assertEqual(gm.lead_model(network, model), model.strip() or None)
                     self.assertEqual(result.rc, 0, result.err)
                     continue
-                with self.assertRaises(gm.FormError) as cm:
-                    gm.lead_model(network, model)
-                self.assertIn(why, str(cm.exception))
                 self.assertEqual(result.rc, 1)
                 self.assertIn(why, result.err)                       # the command's refusal
+        with self.assertRaises(gm.FormError) as cm:                  # malformed: not built
+            gm.create_project("m9", "template", "ai-debian-13", lead_netvm="ai-net-router",
+                              networks=["none"], quota="1G", model="no-port")
+        self.assertIn("host:port", str(cm.exception))
         self.assertEqual(gm.lead_info(None), "The lead will have no network: leave the model "
                                              "empty. It needs no firewall.")
         self.assertTrue(gm.lead_info("ai-net-router").endswith("Give its model endpoint."))
 
     def test_a_new_lead_of_a_project_takes_its_model(self):
         # other has no model on record: a new lead with a network needs one typed.
-        with self.assertRaises(gm.FormError):
-            gm.lead_model("ai-net-router", "", None)
         self.assertIn("The project has no model on record: give one.",
                       gm.lead_info("ai-net-router", None, change=True))
         result = self.runner.execute(gm.change_lead("other", "template", "ai-debian-13", "ai-other-l2",
@@ -1983,7 +1682,6 @@ class LeadModel(GuiBase):
         self.app.domains[OTHER_LEAD].netvm = self.app.domains["ai-net-router"]
         self.assertEqual(self.runner.execute(gm.set_lead_model("other", "api.anthropic.com:443")).rc, 0)
         self.assertEqual(projects.find(projects.load(), "other").model, "api.anthropic.com:443")
-        self.assertIsNone(gm.lead_model("ai-net-router", "", "api.anthropic.com:443"))
         self.assertIn("Left empty, the model is the project's, api.anthropic.com:443.",
                       gm.lead_info("ai-net-router", "api.anthropic.com:443", change=True))
         # The old lead, kept, is now on ai-net-router, which other does not
@@ -2022,16 +1720,14 @@ class LeadModel(GuiBase):
         self.assertEqual(gm.old_lead_network(other, self.rows(), gws, True, True),
                          f"{OTHER_LEAD} is on ai-net-router, which other does not list: the tick adds "
                          f"ai-net-router to the worker networks, and {OTHER_LEAD} keeps it.")
-        # On a network that is not enrolled the tick is refused, by the form
-        # and the command alike, and nothing changes.
+        # On a network that is not enrolled the command refuses the tick, and
+        # nothing changes.
         self.app.domains[OTHER_LEAD].netvm = self.app.domains["sys-firewall"]
-        with self.assertRaises(gm.FormError) as cm:
-            gm.old_lead_network(other, self.rows(), gws, True, True)
         argv = gm.change_lead("other", "template", "ai-debian-13", "ai-other-l2", "none", True, None, True)
         self.assertEqual(argv[-2:], ["--keep-old", "--add-old-network"])
         result = self.runner.execute(argv)
         self.assertEqual(result.rc, 1)
-        self.assertIn(str(cm.exception), result.err)
+        self.assertIn("'sys-firewall' is not an enrolled gateway", result.err)
         self.assertEqual(projects.find(projects.load(), "other").lead, OTHER_LEAD)
         # A list that is full takes no more, by the form and the command alike.
         self.app.domains[OTHER_LEAD].netvm = self.app.domains["ai-net-router"]
@@ -2047,30 +1743,26 @@ class LeadModel(GuiBase):
         # The tick without keep: the builder refuses it, and so does the command.
         with self.assertRaises(gm.FormError):
             gm.change_lead("other", "template", "ai-debian-13", add_old_network=True)
-        raw = [*gm.SUDO, gm.QMCP, "project", "lead", "other", "--lead-template", "ai-debian-13",
+        raw = [gm.QMCP, "project", "lead", "other", "--lead-template", "ai-debian-13",
                "--lead-name", "ai-other-l3", "--add-old-network"]
         self.assertEqual(self.runner.execute(raw).rc, 1)
 
     def test_the_commands_with_a_model(self):
-        sudo = [*gm.SUDO, gm.QMCP, "project"]
+        cmd = [gm.QMCP, "project"]
         self.assertEqual(gm.create_project("newp", "template", "ai-debian-13", None, "ai-net-router", [],
                                            ["none"], "5G", False, "api.anthropic.com:443"),
-                         sudo + ["create", "newp", "--lead-template", "ai-debian-13", "--lead-netvm",
+                         cmd + ["create", "newp", "--lead-template", "ai-debian-13", "--lead-netvm",
                                  "ai-net-router", "--model", "api.anthropic.com:443", "--network",
                                  "none", "--quota", "5G"])
         self.assertEqual(gm.change_lead("osint", "template", "ai-debian-13", "ai-osint-boss",
                                         "ai-net-router", True, "api.anthropic.com:443", True),
-                         sudo + ["lead", "osint", "--lead-template", "ai-debian-13", "--lead-name",
+                         cmd + ["lead", "osint", "--lead-template", "ai-debian-13", "--lead-name",
                                  "ai-osint-boss", "--lead-netvm", "ai-net-router", "--keep-old",
                                  "--add-old-network", "--model", "api.anthropic.com:443"])
         self.assertNotIn("--model", gm.change_lead("osint", "template", "ai-debian-13", model=" "))
         for kw in (dict(model="no-port"), dict(model="a.b:0")):
             with self.assertRaises(gm.FormError, msg=kw):
                 gm.create_project("newp", "template", "ai-debian-13", networks=["none"], quota="1G", **kw)
-        self.assertEqual(gm.check_networks(["none", "ai-net-router"], self.gateways()),
-                         ["none", "ai-net-router"])
-        with self.assertRaises(gm.FormError):
-            gm.check_networks(["sys-firewall"], self.gateways())
 
 
 # ======================================================================= lead firewalls: the model
@@ -2081,14 +1773,14 @@ class FirewallModel(GuiBase):
     network and no rules on record, as after an upgrade."""
 
     def test_each_firewall_command_is_exactly_what_runs(self):
-        sudo = [*gm.SUDO, gm.QMCP, "project", "firewall"]
+        cmd = [gm.QMCP, "project", "firewall"]
         self.assertEqual(gm.show_lead_firewall("osint"),
                          [gm.QMCP, "project", "firewall", "osint", "--json"])         # a read
         self.assertEqual(gm.set_lead_model("osint", " API.anthropic.com:443 "),
-                         sudo + ["osint", "--model", "API.anthropic.com:443"])
+                         cmd + ["osint", "--model", "API.anthropic.com:443"])
         self.assertEqual(gm.set_lead_rules("osint", RULES),
-                         sudo + ["osint", "--rule", RULES[0], "--rule", RULES[1], "--rule", RULES[2]])
-        self.assertEqual(gm.accept_lead_rules("p01"), sudo + ["p01", "--accept-current"])
+                         cmd + ["osint", "--rule", RULES[0], "--rule", RULES[1], "--rule", RULES[2]])
+        self.assertEqual(gm.accept_lead_rules("p01"), cmd + ["p01", "--accept-current"])
         for builder, kw in ((gm.set_lead_model, dict(key="osint", model="")),
                             (gm.set_lead_model, dict(key="osint", model="no-port")),
                             (gm.set_lead_model, dict(key="osint", model="a.b:0")),
@@ -2103,7 +1795,7 @@ class FirewallModel(GuiBase):
         for rules in (["action=accept comment=hi"], ["action=allow"], ["proto=tcp"]):
             with self.assertRaises(gm.FormError) as cm:
                 gm.set_lead_rules("osint", rules)
-            result = self.runner.execute(sudo + ["osint"] + [x for r in rules for x in ("--rule", r)])
+            result = self.runner.execute(cmd + ["osint"] + [x for r in rules for x in ("--rule", r)])
             self.assertEqual(result.rc, 1, rules)
             self.assertIn(str(cm.exception), result.err)
         self.assertEqual(self.lead_rules(), ["action=accept"])
@@ -2227,16 +1919,15 @@ class FirewallModel(GuiBase):
         self.assertIsNone(gm.firewall_changed(opened, "set_model", pane))
 
     def test_a_lead_with_no_network_takes_no_model(self):
-        # other's lead has no network. The command refuses it a model, in
-        # these words, and changes nothing; its rules can still be set or accepted.
+        # other's lead has no network. Set lead model is offered; OK runs the
+        # command, which refuses in these words and changes nothing; its rules
+        # can still be set or accepted.
         why = (f"{OTHER_LEAD} has no network, so it reaches no model endpoint; set its rules, or "
                f"give the project a new lead on a network")
         fleet_rows = lambda: self.read_json("list", "--all", "--json")  # noqa: E731
         doc = self.view("other")
-        self.assertIs(gm.lead_on_network(doc, fleet_rows()), False)
-        self.assertEqual(gm.model_refusal(doc, fleet_rows()), why)
         self.assertEqual(gm.firewall_actions(doc, fleet_rows()),
-                         {"set_rules", "accept_rules", "set_model_qube"})
+                         {"set_model", "set_rules", "accept_rules", "set_model_qube"})
         result = self.runner.execute(gm.set_lead_model("other", "api.anthropic.com:443"))
         self.assertEqual(result.rc, 1)
         self.assertIn(why, result.err)
@@ -2246,34 +1937,11 @@ class FirewallModel(GuiBase):
         self.assertEqual(self.runner.execute(gm.accept_lead_rules("other")).rc, 0)
         self.assertEqual(self.runner.execute(gm.set_lead_rules("other", ["action=drop"])).rc, 0)
         self.assertEqual(self.lead_rules(OTHER_LEAD), ["action=drop"])
-        # The view's pane says why Set lead model is off, and keeps it off.
-        pane = gm.FirewallPane()
-        pane.answer(pane.select("other"), self.runner.execute(gm.show_lead_firewall("other")), "10:00:00")
-        self.assertEqual(pane.actions("other", fleet_rows()), {"set_rules", "set_model_qube"})
-        section = dict(gm.firewall_section(pane, "other", fleet_rows()))
-        self.assertEqual(section["Set lead model"], f"off: {why}")
-        opened = pane.doc
-        self.assertEqual(gm.firewall_changed(opened, "set_model", pane, fleet_rows()), why)
-        self.assertIsNone(gm.firewall_changed(opened, "set_rules", pane, fleet_rows()))
-        # On a network, it takes one.
+        # On a network, the command takes one.
         self.app.domains[OTHER_LEAD].netvm = self.app.domains["ai-net-router"]
-        self.assertIs(gm.lead_on_network(opened, fleet_rows()), True)
-        self.assertIn("set_model", pane.actions("other", fleet_rows()))
-        self.assertNotIn("Set lead model", dict(gm.firewall_section(pane, "other", fleet_rows())))
-        self.assertIsNone(gm.firewall_changed(opened, "set_model", pane, fleet_rows()))
         self.assertEqual(self.runner.execute(gm.set_lead_model("other", "api.anthropic.com:443")).rc, 0)
-        # A lead whose row is not on show: the command decides.
-        self.assertIsNone(gm.lead_on_network(opened, []))
-        self.assertIn("set_model", gm.firewall_actions(opened, []))
-        # A network the listing could not read is never taken for none, nor for
-        # one: the window says the command's reason before OK, and the command,
-        # which reads it again, refuses in the same words.
+        # A network that does not read is never taken for none, nor for one.
         self.app.fail.add(f"get.netvm:{OTHER_LEAD}")
-        rows = fleet_rows()
-        self.assertEqual(next(r for r in rows if r["name"] == OTHER_LEAD)["netvm"], "<unreadable>")
-        self.assertIsNone(gm.lead_on_network(opened, rows))
-        self.assertEqual(gm.model_refusal(opened, rows), f"the network of {OTHER_LEAD} cannot be read")
-        self.assertNotIn("set_model", gm.firewall_actions(opened, rows))
         result = self.runner.execute(gm.set_lead_model("other", "api.anthropic.com:443"))
         self.assertEqual(result.rc, 1)
         self.assertIn("cannot be read", result.err)
@@ -2300,9 +1968,6 @@ class FirewallModel(GuiBase):
         self.assertIn(("WARN", "lead firewalls not accepted"), rows())
         self.assertEqual(self.runner.execute(gm.accept_lead_rules("osint")).rc, 0)
         self.assertNotIn(("WARN", "lead firewalls not accepted"), rows())
-        self.assertIn(("PASS", "lead firewalls"), rows())
-        self.app.domains[LEAD].__dict__["_firewall"] = ["action=drop"]      # by hand, in dom0
-        self.assertIn(("FAIL", "lead firewalls"), rows())
 
     def test_a_lead_firewall_proposal_shows_the_rules_now_and_after(self):
         reply = self.submit_proposal("rules")
@@ -2415,7 +2080,7 @@ class ModelQubes(GuiBase):
         self.assertNotIn("Shared", shown)
         # Guarded: Manage opens its maintenance window; it moves into no slot.
         self.assertEqual(gm.actions(node, self.records()) - {"new_project", "add_to_ai_space"},
-                         {"manage", "open", "revoke"})
+                         {"manage", "revoke"})
         project = dict(gm.details(osint, None, self.rows()))
         self.assertEqual((project["Lead's model qube"], project["Lead's model endpoint"]),
                          (MODEL, "-"))
@@ -2476,39 +2141,6 @@ class ModelQubes(GuiBase):
                          "change it.")
         self.assertEqual(gm.revoke_note(self.node("qube:ai-work").data), "")
         self.assertIn("their leads no longer reach it", gm.revoke_note(node.data))
-
-    def test_manage_on_an_anonymous_projects_model_qube_says_it_stops_the_project(self):
-        # The gate needs an anonymous project's model qube guarded: Manage is no
-        # maintenance window there, it stops the project, and the form says so
-        # in red, as every destructive action does.
-        p = self.anonymous()
-        model_qube(self.app, MODEL)
-        self.run_ok(gm.set_lead_model_qube(p.label, MODEL))
-        self.run_ok(gm.role("guard", MODEL))
-        self.app.domains[p.lead].start()
-        records = {r["slot"]: r for r in self.read_json("project", "list", "--json")}
-        node = self.node(f"qube:{MODEL}")
-        intro = gm.role_intro("manage", node.data, records)
-        self.assertNotIn("maintenance window", intro)
-        self.assertIn("the gate stops it", intro)
-        red = gm.manage_red(node.data, records)
-        self.assertIn(f"This stops {p.slot}", red)
-        self.assertIn("guarded, as the anonymity gate requires", dict(gm.details(
-            node, self.read_json("project", "list", "--json")))["Maintenance"])
-        # What the red line says is what the command does.
-        self.run_ok(gm.role("manage", MODEL))
-        lead = self.app.domains[p.lead]
-        self.assertIn(projects.BLOCKED, lead.tags)
-        self.assertEqual(lead.get_power_state(), "Halted")
-        # The fixture's project is hidden: the hub cannot operate the qube at all.
-        self.assertIn("qmcp-hubblind", node.data.get("badges"))
-        self.assertIn("the hub cannot operate it, managed or not", intro)
-        self.assertNotIn("the hub may operate it", intro)
-        visible = dict(node.data, badges=[b for b in node.data["badges"] if b != "qmcp-hubblind"])
-        self.assertIn("the hub may operate it, as any managed qube",
-                      gm.role_intro("manage", visible, records))
-        # A project that is not anonymous keeps its window, and no red line.
-        self.assertIsNone(gm.manage_red(node.data, {p.slot: dict(records[p.slot], anonymous=False)}))
 
     def test_a_project_points_to_its_model_qube_wherever_it_is(self):
         serve(self.app)
@@ -2641,37 +2273,31 @@ class ModelQubes(GuiBase):
         self.assertEqual(gm.model_qube_info("none", rows, "p02", MODEL),
                          f"{MODEL} loses qmcp-model-p02 and stops serving the project; it stays as "
                          f"it is otherwise. The lead reaches no model.")
-        # A lead whose network does not read: refused before OK, as the command refuses it.
+        # A lead whose network does not read: the command refuses it.
         model_qube(self.app, "ai-hub-model2")
         self.app.fail.add(f"get.netvm:{LEAD}")
         try:
-            rows = self.rows()
-            doc = self.view()
             result = self.runner.execute(gm.set_lead_model_qube("osint", "ai-hub-model2"))
         finally:
             self.app.fail.discard(f"get.netvm:{LEAD}")
-        why = gm.model_qube_refusal(doc, "ai-hub-model2", rows)
-        self.assertEqual(why, f"the network of {LEAD} cannot be read")
         self.assertEqual(result.rc, 1)
-        self.assertIn(why, result.err)
-        self.assertIsNone(gm.model_qube_refusal(doc, "none", rows))   # none leaves the lead be
-        self.assertEqual(gm.model_qube_refusal(doc, None, rows), "choose the model qube, or none")
+        self.assertIn(f"the network of {LEAD} cannot be read", result.err)
 
     def test_the_builders_make_exactly_the_typed_command(self):
-        sudo = [*gm.SUDO, gm.QMCP, "project"]
+        cmd = [gm.QMCP, "project"]
         self.assertEqual(gm.create_project("sealed", "template", "ai-debian-13", None, "none", [],
                                            ["none"], "5G", False, None, MODEL),
-                         sudo + ["create", "sealed", "--lead-template", "ai-debian-13",
+                         cmd + ["create", "sealed", "--lead-template", "ai-debian-13",
                                  "--lead-netvm", "none", "--model-qube", MODEL, "--network", "none",
                                  "--quota", "5G"])
         self.assertEqual(gm.change_lead("osint", "template", "ai-debian-13", lead_netvm="none",
                                         model_qube="none"),
-                         sudo + ["lead", "osint", "--lead-template", "ai-debian-13", "--lead-netvm",
+                         cmd + ["lead", "osint", "--lead-template", "ai-debian-13", "--lead-netvm",
                                  "none", "--model-qube", "none"])
         self.assertEqual(gm.set_lead_model_qube("osint", MODEL),
-                         sudo + ["firewall", "osint", "--model-qube", MODEL])
+                         cmd + ["firewall", "osint", "--model-qube", MODEL])
         self.assertEqual(gm.set_lead_model_qube("p02", "none"),
-                         sudo + ["firewall", "p02", "--model-qube", "none"])
+                         cmd + ["firewall", "p02", "--model-qube", "none"])
         for builder, kw in ((gm.set_lead_model_qube, dict(key="osint", model_qube="-x")),
                             (gm.set_lead_model_qube, dict(key="osint", model_qube=None)),
                             (gm.set_lead_model_qube, dict(key="osint", model_qube="")),
@@ -2688,7 +2314,7 @@ class ModelQubes(GuiBase):
             with self.assertRaises(gm.FormError) as cm:
                 gm.create_project("sealed", "template", "ai-debian-13", networks=["none"],
                                   quota="1G", model_qube=MODEL, **kw)
-            result = self.runner.execute(sudo + base + raw + ["--model-qube", MODEL])
+            result = self.runner.execute(cmd + base + raw + ["--model-qube", MODEL])
             self.assertEqual(result.rc, 1, kw)
             self.assertIn(str(cm.exception), result.err)
         # Each runs, through the real parser and command.
@@ -2729,7 +2355,7 @@ class ModelQubes(GuiBase):
             rows = dict(gm.proposal_details(doc))
             self.assertEqual(rows["Lead's model qube"], MODEL, name)
             self.assertTrue(rows["Equivalent command"].endswith(f"--model-qube {MODEL}"), name)
-        # A proposal stored before 0.9.22 has no model qube in its after: shown as before.
+        # An after with no model qube is shown as the rules alone.
         self.assertEqual(dict(gm.firewall_change({}, {"model": None, "rules": RULES}))[
             "Lead firewall after accepting"], chr(10).join(RULES))
         # None is no "after" at all: the change cannot apply, and the plan says why.
@@ -2744,27 +2370,23 @@ class ModelQubes(GuiBase):
         why = (f"the model of osint is the qube {MODEL}, and its lead has no network: a remote "
                f"model takes a new lead on a network (qmcp project lead osint ... --lead-netvm NET "
                f"--model HOST:PORT)")
-        self.assertEqual(gm.model_refusal(view, self.rows()), why)
-        # Its lead has no network, so no firewall to set or accept either: only
-        # its model qube changes, and the view says why the rest is off.
-        self.assertEqual(gm.firewall_actions(view, self.rows()), {"set_model_qube"})
+        # Its lead has no network, so no firewall to set or accept either: the
+        # buttons stay on, and OK runs the command, which refuses in its words.
+        self.assertLessEqual({"set_model_qube", "set_rules", "set_model"},
+                             gm.firewall_actions(view, self.rows()))
         result = self.runner.execute(gm.set_lead_model("osint", "api.anthropic.com:443"))
         self.assertEqual(result.rc, 1)
         self.assertIn(why, result.err)
         rules_why = (f"the model of osint is the qube {MODEL}, and its lead has no network, so "
                      f"it has no firewall to set or accept")
-        self.assertEqual(gm.lead_rules_refusal(view), rules_why)
         for argv in (gm.set_lead_rules("osint", RULES), gm.accept_lead_rules("osint")):
             result = self.runner.execute(argv)
             self.assertEqual(result.rc, 1, argv)
             self.assertIn(rules_why, result.err)
         pane = gm.FirewallPane()
         pane.answer(pane.select("osint"), self.runner.execute(gm.show_lead_firewall("osint")), "t")
-        section = dict(gm.firewall_section(pane, "osint", self.rows()))
-        self.assertEqual(section["Lead rules"],
-                         f"Set lead rules and Accept current rules are off: {rules_why}")
-        self.assertEqual(gm.firewall_changed(view, "set_rules", pane, self.rows()), rules_why)
-        self.assertEqual(gm.firewall_changed(view, "accept_rules", pane, self.rows()), rules_why)
+        self.assertNotIn("Lead rules", dict(gm.firewall_section(pane, "osint", self.rows())))
+        self.assertIsNone(gm.firewall_changed(pane.doc, "set_rules", pane, self.rows()))
         # An open form whose project's model qube changed since runs nothing.
         pane = gm.FirewallPane()
         pane.answer(pane.select("osint"), self.runner.execute(gm.show_lead_firewall("osint")), "t")
@@ -2774,24 +2396,6 @@ class ModelQubes(GuiBase):
         pane.answer(pane.select("osint"), self.runner.execute(gm.show_lead_firewall("osint")), "t")
         self.assertIn("changed since this form opened",
                       gm.firewall_changed(opened, "set_model_qube", pane, self.rows()))
-
-    def test_a_lead_with_dns_left_open_says_how_to_close_it(self):
-        old = ["action=accept dst4=192.0.2.5/32 proto=tcp dstports=443-443",
-               "action=accept specialtarget=dns", "action=drop"]
-        self.app.domains[LEAD].__dict__["_firewall"] = list(old)
-        doc = json.loads(pathlib.Path(projects.PROJECTS_PATH).read_text())
-        doc["slots"]["p01"].update(model="192.0.2.5:443", lead_firewall=old)
-        self.write_records(doc)
-        self.assertIn("warn", {f["status"] for f in self.read_json("check", "--json")["findings"]
-                               if f["check"] == "lead DNS"})
-        pane = gm.FirewallPane()
-        pane.answer(pane.select("osint"), self.runner.execute(gm.show_lead_firewall("osint")), "t")
-        section = dict(gm.firewall_section(pane, "osint", self.rows()))
-        self.assertIn("Set lead model with the same endpoint, 192.0.2.5:443", section["Lead DNS"])
-        self.run_ok(gm.set_lead_model("osint", "192.0.2.5:443"))
-        pane.answer(pane.select("osint"), self.runner.execute(gm.show_lead_firewall("osint")), "t")
-        self.assertNotIn("Lead DNS", dict(gm.firewall_section(pane, "osint", self.rows())))
-        self.assertNotIn("lead DNS", {f["check"] for f in self.read_json("check", "--json")["findings"]})
 
     def test_a_managed_model_qube_is_no_lead_source(self):
         serve(self.app)
@@ -2829,440 +2433,13 @@ class ModelQubes(GuiBase):
             self.assertTrue(text.isascii(), text)
 
 
-# ======================================================================= anonymous projects: the model
+# ======================================================================= restored qubes: the model
 
-class AnonModel(GuiBase):
-    """Anonymous projects in the window, against the real command and the real
-    gate: what `qmcp gate --json` says is what the window shows, and each
-    refusal the window makes before OK is the command's, in its words."""
-
-    def refused(self, argv):
-        """The command's own refusal of `argv`, from its stderr."""
-        result = self.runner.execute(argv)
-        self.assertEqual(result.rc, 1, (argv, result.out))
-        return result.err
-
-
-    def test_the_gate_note_says_a_project_it_cannot_judge_is_blocked_not_killed(self):
-        rec = self.anonymous()
-        lead = self.app.domains[rec.lead]
-        lead.start()
-        anon.load_policy = lambda: (_ for _ in ()).throw(anon.PolicyUnreadable("down"))
-        self.assertEqual(gm.verdict_for(rec.slot, self.gate())["status"], "unreadable")
-        self.assertIn(projects.BLOCKED, lead.tags)
-        self.assertEqual(lead.get_power_state(), "Running")
-        self.assertIn("one it cannot judge is blocked, not killed", gm.GATE_NOTE)
-        self.assertNotIn("qmcp-blocked, killed,", gm.GATE_NOTE)
-
-    def test_unblock_says_both_badges_come_off_as_they_do(self):
-        rec = self.anonymous()
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-firewall"]
-        self.gate()
-        lead = self.app.domains[rec.lead]
-        self.assertTrue({projects.BLOCKED, projects.STOPPED} <= set(lead.tags))
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-whonix"]
-        intro = gm.unblock_intro(next(r for r in self.read_json("project", "list", "--json")
-                                      if r["slot"] == rec.slot))
-        self.assertIn("Takes qmcp-blocked and qmcp-stopped off", intro)
-        self.assertEqual(self.runner.execute(gm.unblock_project(rec.slot)).rc, 0)
-        self.assertFalse({projects.BLOCKED, projects.STOPPED} & set(lead.tags))
-        hub = gm.unblock_intro({"hub": True})
-        self.assertIn("Takes qmcp-blocked and qmcp-stopped off the hub", hub)
-        self.assertIn("every qube in AI space or p00 that no anonymous project owns", hub)
-        self.assertNotIn("the templates, disposable templates and disposables it made", hub)
-
-    def test_remove_lead_says_who_reaches_the_workers_after(self):
-        hidden = self.anonymous()
-        records = {r["slot"]: r for r in self.read_json("project", "list", "--json")}
-        self.assertTrue(records[hidden.slot]["hidden"])
-        self.assertIn("nothing in AI space reaches them",
-                      gm.remove_lead_intro(records[hidden.slot]))
-        self.assertIn("only the hub reaches them", gm.remove_lead_intro(records["p01"]))
-        # The rulebook refuses the hub every call into a hidden project's qube.
-        self.assertIn(projects.HUBBLIND, self.app.domains[hidden.lead].tags)
-
-    def test_manage_on_a_hidden_qube_never_says_the_hub_may_run_commands_in_it(self):
-        row = {"name": "ai-hid-dvm", "klass": "AppVM", "dvmt": True, "gateway": False,
-               "badges": ["ai-managed", "qmcp-guarded", projects.HUBBLIND]}
-        intro = gm.role_intro("manage", row, {})
-        self.assertNotIn("the hub may run commands", intro)
-        self.assertIn("hidden from the hub, so the hub cannot operate it", intro)
-        self.assertIn("the hub may run commands in it as root",
-                      gm.role_intro("manage", dict(row, badges=["ai-managed", "qmcp-guarded"]), {}))
-    def break_router(self, net="ai-net-tor"):
-        """The router moved to clearnet, outside qmcp: the gate's networks condition."""
-        self.app.domains[net].netvm = self.app.domains["sys-firewall"]
-
-    def test_the_hubs_verdict_shows_every_field_and_unblocks_p00(self):
-        # Anonymous mode: the gate judges the hub, and its verdict carries two
-        # fields a project's does not.
-        v = anon.Verdict(anon.HUB)
-        v.fail("networks", "the hub mcp-control is on sys-firewall, which is not an enrolled "
-                           "anonymising gateway", "mcp-control")
-        v.names, v.blocked, v.acted = ["mcp-control"], True, ["mcp-control: blocked"]
-        doc = v.to_json()
-        self.assertEqual(set(doc), {k for k, _ in gm.GATE_FIELDS + gm.GATE_HUB_FIELDS})
-        rows = gm.gate_rows([doc], self.read_json("project", "list", "--json"))
-        self.assertEqual(rows[0]["blocked_now"], True)                   # the verdict's, not p00's
-        shown = dict(gm.gate_details(rows[0]))
-        self.assertLessEqual({h for _, h in gm.GATE_FIELDS + gm.GATE_HUB_FIELDS}, set(shown))
-        self.assertEqual(shown["Qubes in violation"], "mcp-control")
-        cells = dict(zip([k for k, _ in gm.GATE_COLUMNS], gm.gate_cells(rows[0])))
-        self.assertEqual(cells["kind"], "the hub and the rest of AI space (anonymous mode)")
-        rec = gm.hub_record(doc)
-        self.assertEqual((rec["slot"], rec["blocked"]), ("p00", True))
-        self.assertIn("still finds the hub unsound", gm.unblock_refusal(rec, doc))
-        self.assertIsNone(gm.unblock_refusal(rec, dict(doc, status="green", problems=[])))
-        self.assertIn("the hub and every qube under the hub's check", gm.unblock_intro(rec))
-        self.assertEqual(gm.unblock_project(rec["label"])[-2:], ["unblock", "p00"])
-        # A project's verdict has neither field, and shows neither.
-        self.assertNotIn("Qubes in violation", dict(gm.gate_details(dict(doc, hub=None))))
-        self.assertIsNone(gm.hub_record(dict(doc, hub=None)))
-
-    def test_every_field_of_a_gate_verdict_is_shown(self):
-        p = self.anonymous(note="the tor one")
-        self.break_router()
-        verdicts = self.gate()                              # red: it acts, and says so
-        self.assertEqual([v["slot"] for v in verdicts], [p.slot])
-        v = verdicts[0]
-        self.assertEqual(set(v), {k for k, _ in gm.GATE_FIELDS})
-        self.assertEqual(set().union(*(set(q) for q in v["problems"])), set(gm.GATE_PROBLEM_FIELDS))
-        self.assertTrue(v["acted"] and v["problems"])
-        rows = gm.gate_rows(verdicts, self.read_json("project", "list", "--json"))
-        shown = dict(gm.gate_details(rows[0]))
-        self.assertLessEqual({h for _, h in gm.GATE_FIELDS} | {"Note (dom0 only)"}, set(shown))
-        self.assertEqual(shown["Note (dom0 only)"], "the tor one")
-        self.assertTrue(shown["Gate status"].startswith("RED: not anonymous: its networks ("))
-        for line in v["acted"]:
-            self.assertIn(line, shown["What this run did"].split("\n"))
-        for problem in v["problems"]:
-            self.assertIn(f"its networks: {problem['detail']}", shown["What fails"].split("\n"))
-        self.assertLessEqual({k for k, _ in gm.GATE_COLUMNS} - {"note", "kind", "fails"},
-                             {k for k, _ in gm.GATE_FIELDS})
-        for value in list(shown.values()) + gm.gate_cells(rows[0]):
-            self.assertIsInstance(value, gm.Shown)
-
-    def test_the_gate_read_takes_every_answer_the_command_gives(self):
-        # 0 sound, 1 not, 3 not judged: each with its verdicts on stdout. A
-        # read without them failed, and is never "no anonymous project".
-        self.assertEqual(self.gate(), [])                    # none to judge
-        p = self.anonymous()
-        result = self.runner.execute(gm.READS["gate"])
-        self.assertEqual(result.rc, 0)
-        self.assertEqual([v["status"] for v in gm.parse_gate(result)], ["green"])
-        self.break_router()
-        result = self.runner.execute(gm.READS["gate"])
-        self.assertEqual(result.rc, 1)
-        self.assertEqual([(v["slot"], v["status"]) for v in gm.parse_gate(result)], [(p.slot, "red")])
-        self.app.fail.add(f"tag.List:{p.lead}")             # a read the gate cannot make
-        try:
-            result = self.runner.execute(gm.READS["gate"])
-        finally:
-            self.app.fail.clear()
-        self.assertEqual(result.rc, 3)
-        self.assertEqual([v["status"] for v in gm.parse_gate(result)], ["unreadable"])
-        pathlib.Path(projects.PROJECTS_PATH).write_text("{not json")
-        result = self.runner.execute(gm.READS["gate"])
-        self.assertEqual((result.rc, result.out), (3, ""))
-        with self.assertRaises(gm.ReadError):
-            gm.parse_gate(result)
-        for out in ('{"slot": "p03"}', '[{"slot": "p03", "status": "maybe", "problems": [], '
-                                       '"acted": []}]', '[1]', 'not json'):
-            with self.assertRaises(gm.ReadError, msg=out):
-                gm.parse_gate(gm.Result(gm.READS["gate"], 0, out))
-        with self.assertRaises(gm.ReadError):                # an exit it never uses
-            gm.parse_gate(gm.Result(gm.READS["gate"], 2, "[]"))
-
-    def test_a_project_the_gate_did_not_judge_is_never_left_out(self):
-        # A project made after the gate's run is not in its answer: the records
-        # still say it is anonymous, so it is listed, not judged.
-        p = self.anonymous(hub_sees=True)
-        records = self.read_json("project", "list", "--json")
-        rows = gm.gate_rows([], records)
-        self.assertEqual([(r["slot"], r["status"]) for r in rows], [(p.slot, None)])
-        self.assertEqual(gm.gate_cells(rows[0])[[k for k, _ in gm.GATE_COLUMNS].index("status")],
-                         "not judged")
-        self.assertIn(gm.NOT_JUDGED, gm.gate_note(rows, True))
-        self.assertEqual(gm.gate_tab(rows, True), "Anonymity (1)")
-        self.assertEqual(gm.gate_status_text(None), gm.NOT_JUDGED)
-        node = self.node(f"project:{p.slot}")
-        self.assertEqual(dict(gm.details(node, records, gate=[]))["Anonymity gate"], gm.NOT_JUDGED)
-        self.assertIn("not known", dict(gm.details(node, records, gate=None))["Anonymity gate"])
-        # Never read, or answered with none and records that hold none: said as such.
-        self.assertEqual((gm.gate_rows(None, records), gm.gate_tab([], False)), ([], "Anonymity (?)"))
-        self.assertEqual(gm.gate_note([], False), "The anonymity gate has not been read.")
-        self.assertIn("No anonymous project", gm.gate_note([], True))
-        self.assertNotIn("No anonymous project", gm.gate_note([], True, records_read=False))
-        self.assertIn("did not answer", gm.gate_note(rows, True, error="gate: no answer",
-                                                     read_at="10:00:00"))
-
-    def test_the_tree_marks_an_anonymous_project_and_its_qubes(self):
-        hidden = self.anonymous(note="osint, the Tor one")
-        seen = self.anonymous(hub_sees=True)
-        tree = gm.build_tree(self.read_json("list", "--all", "--json"),
-                             self.read_json("project", "list", "--json"),
-                             self.read_json("settings", "--json"), self.gate())
-        nodes = {n.key: n for n in gm.walk(tree)}
-        role = [k for k, _ in gm.COLUMNS].index("role")
-        h, s = nodes[f"project:{hidden.slot}"], nodes[f"project:{seen.slot}"]
-        self.assertEqual(h.cells[0], f"{hidden.slot} {hidden.label}: osint, the Tor one")
-        self.assertEqual(h.cells[role], "anonymous project, hidden from the hub")
-        self.assertEqual(s.cells[role], "anonymous project, visible to the hub")
-        lead = nodes[f"qube:{hidden.lead}"]
-        self.assertEqual(lead.data["role"], "lead")          # what the window acts on
-        self.assertEqual(lead.cells[role], "lead, anonymous, hidden from the hub")
-        self.assertEqual(nodes[f"qube:{seen.lead}"].cells[role], "lead, anonymous")
-        self.assertEqual(gm.firewall_key(lead, {r["slot"]: r for r in
-                                                self.read_json("project", "list", "--json")}),
-                         hidden.label)
-        # Stopped: the project, and every qube that wears the badge.
-        self.break_router()
-        verdicts = self.gate()
-        tree = gm.build_tree(self.read_json("list", "--all", "--json"),
-                             self.read_json("project", "list", "--json"),
-                             self.read_json("settings", "--json"), verdicts)
-        nodes = {n.key: n for n in gm.walk(tree)}
-        self.assertEqual(nodes[f"project:{hidden.slot}"].cells[role],
-                         "anonymous project, hidden from the hub, BLOCKED by the gate, "
-                         "gate RED: its networks")
-        killed = ", stopped by the gate" if projects.STOPPED in self.tags(hidden.lead) else ""
-        self.assertEqual(nodes[f"qube:{hidden.lead}"].cells[role],
-                         "lead, anonymous, hidden from the hub, BLOCKED by the gate" + killed)
-        pane = dict(gm.details(nodes[f"qube:{hidden.lead}"]))
-        self.assertIn("qmcp-blocked", pane["BLOCKED by the gate"])
-        self.assertIn("qmcp-hubblind", pane["Hidden from the hub"])
-        pane = dict(gm.details(nodes[f"project:{hidden.slot}"], gate=verdicts))
-        self.assertTrue(pane["Stopped by the anonymity gate"].startswith("yes: "))
-        self.assertTrue(pane["Anonymity gate"].startswith("RED: not anonymous: its networks"))
-        self.assertEqual(pane["Note (dom0 only)"], "osint, the Tor one")
-        # A badge is marked wherever it is: the rulebook refuses every call into it.
-        self.app.domains["ai-work2"].tags.add(projects.BLOCKED)
-        self.assertIn("BLOCKED by the gate", self.node("qube:ai-work2").cells[role])
-        self.app.domains["ai-work2"].tags.add(projects.STOPPED)
-        self.assertTrue(self.node("qube:ai-work2").cells[role].endswith(
-            "BLOCKED by the gate, stopped by the gate"))
-        self.assertIn("qmcp-stopped", dict(gm.details(self.node("qube:ai-work2")))[
-            "Stopped by the gate"])
-        # Members whose tags cannot be read: never "not stopped".
-        self.app.fail.add("tag.List:ai-work")
-        try:
-            row = next(r for r in self.read_json("project", "list", "--json")
-                       if r["slot"] == hidden.slot)
-        finally:
-            self.app.fail.clear()
-        self.assertIsNone(row["blocked"])
-        self.assertEqual(gm.field_text("blocked", None), "not known: its members could not be read")
-        self.assertIn("blocked: not known", gm.project_role(row))
-
-    def test_unblock_is_offered_on_a_stopped_project_and_its_qubes(self):
-        p = self.anonymous()
-        other = self.anonymous(hub_sees=True)
-        records = lambda: {r["slot"]: r for r in self.read_json("project", "list", "--json")}  # noqa: E731
-        self.assertNotIn("unblock", gm.actions(self.node(f"project:{p.slot}"), records()))
-        self.break_router()
-        verdicts = self.gate()                               # both on ai-net-tor: both stopped
-        self.assertEqual({v["status"] for v in verdicts}, {"red"})
-        recs = records()
-        for key in (f"project:{p.slot}", f"qube:{p.lead}"):
-            self.assertIn("unblock", gm.actions(self.node(key), recs), key)
-        self.assertEqual(gm.blocked_project(self.node(f"qube:{p.lead}"), recs)["slot"], p.slot)
-        for key in ("project:p01", "qube:ai-osint-w1", "slot:p00"):
-            self.assertNotIn("unblock", gm.actions(self.node(key), recs), key)
-        # While the gate still finds it unsound, the form refuses in the command's words.
-        why = gm.unblock_refusal(recs[p.slot], gm.verdict_for(p.slot, verdicts))
-        self.assertIn(why, self.refused(gm.unblock_project(p.label)))
-        self.assertIn(gm.unblock_refusal(recs["p01"], None), self.refused(gm.unblock_project("osint")))
-        self.assertIn("did not judge", gm.unblock_refusal(recs[p.slot], None))
-        # Sound again: the form runs, and the badge comes off; autostart stays off.
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-whonix"]
-        verdict = gm.verdict_for(p.slot, self.gate())
-        self.assertEqual((verdict["status"], verdict["blocked"]), ("green", True))
-        self.assertIsNone(gm.unblock_refusal(records()[p.slot], verdict))
-        result = self.runner.execute(gm.unblock_project(p.label))
-        self.assertEqual(result.rc, 0, result.err)
-        self.assertNotIn(projects.BLOCKED, self.tags(p.lead))
-        self.assertFalse(self.app.domains[p.lead].autostart)
-        self.assertFalse(records()[p.slot]["blocked"])
-        self.assertTrue(records()[other.slot]["blocked"])
-        self.assertEqual(gm.unblock_project(p.label),
-                         [*gm.SUDO, gm.QMCP, "project", "unblock", p.label])
-
-    def test_the_create_builder_for_an_anonymous_project(self):
-        argv = gm.create_project(None, "template", "ai-tpl-g", lead_netvm="ai-net-tor",
-                                 networks=["ai-net-tor"], quota="5G", model="api.example.org:443",
-                                 anonymous=True, hub_sees=True, note="-a note")
-        self.assertEqual(argv, [*gm.SUDO, gm.QMCP, "project", "create", "--anonymous",
-                                "--hub-sees", "--note=-a note", "--lead-template", "ai-tpl-g",
-                                "--lead-netvm", "ai-net-tor", "--model", "api.example.org:443",
-                                "--network", "ai-net-tor", "--quota", "5G"])
-        self.tor()
-        result = self.runner.execute(argv)
-        self.assertEqual(result.rc, 0, result.err)
-        p = next(p for p in projects.load().values() if p.anonymous)
-        self.assertEqual((p.hidden, p.note, len(p.label)), (False, "-a note", 8))
-        # Refused before anything runs, as the command refuses them, in its words.
-        base = dict(lead_source="template", lead_origin="ai-tpl-g", networks=["none"], quota="1G")
-        sudo = [*gm.SUDO, gm.QMCP, "project", "create"]
-        cases = [
-            (dict(base, label="newp", anonymous=True),
-             sudo + ["newp", "--anonymous", "--lead-template", "ai-tpl-g", "--network", "none",
-                     "--quota", "1G"]),
-            (dict(base, label=None, anonymous=True, lead_name="ai-x-boss"),
-             sudo + ["--anonymous", "--lead-template", "ai-tpl-g", "--lead-name", "ai-x-boss",
-                     "--network", "none", "--quota", "1G"]),
-            (dict(base, label="newp", hub_sees=True),
-             sudo + ["newp", "--hub-sees", "--lead-template", "ai-tpl-g", "--network", "none",
-                     "--quota", "1G"]),
-            (dict(base, label="newp", note="x"),
-             sudo + ["newp", "--note", "x", "--lead-template", "ai-tpl-g", "--network", "none",
-                     "--quota", "1G"]),
-            (dict(base, label=None, anonymous=True, note="a" * 81),
-             sudo + ["--anonymous", "--note", "a" * 81, "--lead-template", "ai-tpl-g",
-                     "--network", "none", "--quota", "1G"]),
-            (dict(base, label=None, anonymous=True, lead_source="clone", lead_origin="ai-work2"),
-             sudo + ["--anonymous", "--lead-clone", "ai-work2", "--network", "none",
-                     "--quota", "1G"]),
-        ]
-        for kw, raw in cases:
-            with self.subTest(kw):
-                with self.assertRaises(gm.FormError) as cm:
-                    gm.create_project(**kw)
-                self.assertIn(str(cm.exception), self.refused(raw))
-        with self.assertRaises(gm.FormError):               # no label and not anonymous
-            gm.create_project(**dict(base, label=None))
-
-    def test_the_form_checks_refuse_in_the_commands_words(self):
-        self.tor()
-        self.enroll("ai-net-router", anonymising=True)         # an old entry: nothing recorded
-        self.tor("ai-net-tor2")
-        self.break_router("ai-net-tor2")                        # moved since it was marked
-        self.enroll("sys-firewall")
-        rows, gws = self.read_json("list", "--all", "--json"), self.gateways()
-
-        def create(*extra, lead="ai-tpl-g", net="none"):
-            return [*gm.SUDO, gm.QMCP, "project", "create", "--anonymous", "--lead-template", lead,
-                    "--network", net, "--quota", "1G", *extra]
-        cases = [
-            (lambda: gm.anonymous_networks(["sys-firewall"], gws), create(net="sys-firewall")),
-            (lambda: gm.anonymous_networks(["ai-net-router"], gws), create(net="ai-net-router")),
-            (lambda: gm.anonymous_networks(["ai-net-tor2"], gws), create(net="ai-net-tor2")),
-            (lambda: gm.anonymous_lead("template", "ai-debian-13", None, rows, gws),
-             create(lead="ai-debian-13")),
-            (lambda: gm.not_managed("ai-dvm", rows, "the template"),
-             create("--template", "ai-dvm")),
-        ]
-        for check, raw in cases:
-            with self.subTest(raw):
-                with self.assertRaises(gm.FormError) as cm:
-                    check()
-                self.assertIn(str(cm.exception), self.refused(raw))
-        gm.anonymous_networks(["none", "ai-net-tor"], gws)       # sound: nothing to say
-        gm.anonymous_lead("template", "ai-tpl-g", "ai-net-tor", rows, gws)
-        gm.not_managed("debian-13", rows, "the template")        # outside AI space
-        # A model qube serves an anonymous project alone, and one that serves one is no other's.
-        p = self.anonymous()
-        serve(self.app, "osint")
-        rows, records = self.read_json("list", "--all", "--json"), self.read_json("project", "list", "--json")
-        with self.assertRaises(gm.FormError) as cm:
-            gm.anonymous_model_qube(MODEL, p.slot, True, rows, records)
-        self.assertIn(str(cm.exception), self.refused(gm.set_lead_model_qube(p.label, MODEL)))
-        gm.anonymous_model_qube(MODEL, "p01", False, rows, records)    # its own project's
-        self.runner.execute(gm.set_lead_model_qube("osint", "none"))
-        self.assertEqual(self.runner.execute(gm.set_lead_model_qube(p.label, MODEL)).rc, 0)
-        rows = self.read_json("list", "--all", "--json")
-        with self.assertRaises(gm.FormError) as cm:
-            gm.anonymous_model_qube(MODEL, "p02", False, rows, records)
-        self.assertIn(str(cm.exception), self.refused(gm.set_lead_model_qube("other", MODEL)))
-
-    def test_shared_routers_are_the_commands(self):
-        hidden = self.anonymous()
-        records = lambda: self.read_json("project", "list", "--json")  # noqa: E731
-
-        def both():
-            rows = {r["slot"]: r for r in records()}
-            mine = gm.shared_routers(rows[hidden.slot], records(),
-                                     self.read_json("list", "--all", "--json"), HUB)
-            theirs = fleet.shared_routers(self.app, projects.load(), projects.load()[hidden.slot])[0]
-            self.assertEqual(mine, theirs)
-            return mine
-        self.assertEqual(both(), [])
-        self.app.domains[HUB].netvm = self.app.domains["ai-net-tor"]      # the hub on it
-        self.assertEqual(both(), ["ai-net-tor"])
-        self.app.domains[HUB].netvm = self.app.domains["sys-firewall"]
-        self.anonymous(hub_sees=True)                                      # another project on it
-        self.assertEqual(both(), ["ai-net-tor"])
-        node = self.node(f"project:{hidden.slot}")
-        pane = dict(gm.details(node, records(), self.read_json("list", "--all", "--json"),
-                               hub=HUB))
-        self.assertEqual(pane["Shares a router"], gm.shared_router_warning(["ai-net-tor"]))
-        self.assertTrue(pane["Shares a router"].startswith("WARNING: it shares ai-net-tor with "))
-        self.assertIn(fleet.SHARED_ROUTER_WARNING, pane["Shares a router"])
-        # A project the hub sees is warned about nothing: the warning is a hidden one's.
-        seen = next(r for r in records() if r["anonymous"] and not r["hidden"])
-        self.assertEqual(gm.shared_routers(seen, records(), [], HUB), [])
-
-    def test_the_gateways_registry_shows_the_recorded_upstream(self):
-        self.tor()
-        self.enroll("sys-firewall", anonymising=True)         # an old entry: none recorded
-        rows = {r["name"]: r for r in self.gateways()}
-        tor = dict(gm.gateway_details(rows["ai-net-tor"]))
-        self.assertEqual(tor["Upstream recorded when marked anonymising"],
-                         "sys-whonix, where it is now")
-        self.assertEqual(dict(gm.gateway_details(rows["ai-net-router"]))[
-            "Upstream recorded when marked anonymising"], "- (not anonymising)")
-        self.assertIn("no upstream recorded", gm.gateway_cells(rows["sys-firewall"])[-1])
-        self.assertIn("anonymising", gm.network_text("ai-net-tor", self.gateways(), anonymising=True))
-        self.assertEqual(gm.network_text("ai-net-router", self.gateways(), anonymising=True),
-                         "ai-net-router")
-        self.break_router()
-        row = next(r for r in self.gateways() if r["name"] == "ai-net-tor")
-        self.assertTrue(gm.gateway_cells(row)[-1].startswith("MOVED: it is on sys-firewall, not "
-                                                             "on sys-whonix as recorded"))
-        self.app.fail.add("get.netvm:ai-net-tor")
-        try:
-            row = next(r for r in self.gateways() if r["name"] == "ai-net-tor")
-        finally:
-            self.app.fail.clear()
-        self.assertIn("whether it is still on sys-whonix, as recorded, cannot be read now; "
-                      "refresh", gm.gateway_notes(row))
-        # Marking and unmarking, refused as the command refuses them.
-        self.app.vm("sys-bare", provides_network=True, netvm=None,
-                    tags={"ai-managed", "qmcp-guarded"}, features={"qubes-firewall": "1"})
-        why = gm.anonymising_refusal("sys-bare", None)
-        self.assertIn(why, self.refused(gm.enroll_gateway("sys-bare", anonymising=True)))
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-whonix"]
-        p = self.anonymous()
-        why = gm.unmark_refusal("ai-net-tor", self.read_json("project", "list", "--json"),
-                                self.read_json("list", "--all", "--json"))
-        self.assertIn(p.label, why)
-        self.assertIn(why, self.refused(gm.change_gateway("ai-net-tor", anonymising=False)))
-        self.assertIsNone(gm.unmark_refusal("ai-net-router", [], []))
-        self.assertIsNone(gm.anonymising_refusal("ai-net-tor", "sys-whonix"))
-        self.assertIn("cannot be read", gm.anonymising_refusal("x", gm.UNREADABLE))
-
-    def test_an_anonymous_proposal_reads_as_one(self):
-        reply = self.submit_proposal("anon")
-        doc = self.show(reply["id"])
-        pane = dict(gm.proposal_details(doc))
-        self.assertEqual(pane["Anonymous (dom0 picks its label; the hub is never told it)"], "yes")
-        self.assertEqual(pane["The hub may see it"], "yes")
-        self.assertEqual(pane["Label"], "-")
-        self.assertIn("a new anonymous project", gm.accept_intro(doc))
-        self.assertIn("a new anonymous project", gm.reject_intro(doc))
-        self.assertTrue(gm.second_tick_text(doc))           # it always takes the second tick
-
-
-# ======================================================================= the command's new reads
-
-# ======================================================================= restored qubes, templates, settings
-
-#: What every selection offers, whatever it is.
 ALWAYS = {"new_project", "add_to_ai_space"}
 
 
 class RestoredModel(GuiBase):
-    """A qube back from a backup or a copy, the in-qube services and the
-    operator files: the window's builders and judgements, against the real
+    """A qube back from a backup or a copy, and the operator files: the window's builders and judgements, against the real
     command."""
 
     def failing(self, status="fail"):
@@ -3273,21 +2450,20 @@ class RestoredModel(GuiBase):
         return [n for n in gm.walk(tree or self.tree())
                 if n.kind == "qube" and n.data.get("name") == name]
 
-    def test_the_review_and_import_texts_say_what_the_commands_do(self):
+    def test_the_review_texts_say_what_the_commands_do(self):
         vm = self.came_back("ai-back", features={core.ID_FEATURE: "another-qubes-uuid"})
         self.assertIn("its qmcp label is removed", gm.reject_restored_intro("ai-back"))
         self.assertEqual(self.runner.execute(gm.restored_reject("ai-back")).rc, 0)
         self.assertNotIn(core.ID_FEATURE, vm.features)
-        self.assertIn("each is held from the gate's next pass: no qrexec call reaches it or "
-                      "leaves it (its network is unchanged)", gm.IMPORT_RED)
-        self.assertNotIn("it reaches nothing", gm.IMPORT_RED)
         self.assertIn("is not held for review", gm.NO_MODEL_QUBE)
 
     def test_no_form_offers_a_held_qube_where_the_command_refuses_one(self):
         a = self.app
         self.came_back("ai-tpl-back", tags=("ai-managed",), klass="TemplateVM", template=None)
         self.came_back("ai-hub-back", tags=("ai-managed", "qmcp-proj-p00"))
-        self.came_back("mine-back", tags=("qmcp-guarded",), template=a.domains["debian-13"],
+        # A stray slot badge outside AI space: a bare qmcp-guarded is what a
+        # revoke leaves, which the restore check passes over.
+        self.came_back("mine-back", tags=("qmcp-proj-p00",), template=a.domains["debian-13"],
                        netvm=None)
         for name in ("ai-tpl-back", "ai-hub-back", "mine-back"):
             self.assertIn(core.QUARANTINE, a.domains[name].tags)
@@ -3325,8 +2501,6 @@ class RestoredModel(GuiBase):
                                                                      fleet_rows=rows))
         doc = self.view("osint")
         self.assertEqual(gm.firewall_actions(doc, rows), {"set_model_qube"})
-        self.assertIn("held for your review", gm.model_qube_refusal(doc, MODEL, rows))
-        self.assertIsNone(gm.model_qube_refusal(doc, "none", rows))
         ids = [i for i, _ in gm.egress_choices(None, self.gateways(), rows)]
         self.assertNotIn("ai-net-router", ids)
         self.assertIn("ai-net-router", [i for i, _ in gm.egress_choices(None, self.gateways())])
@@ -3339,18 +2513,8 @@ class RestoredModel(GuiBase):
                 self.assertNotEqual(result.rc, 0, result.out)
                 self.assertIn("held for your review", result.err)
 
-    def test_accept_all_and_install_refuse_what_the_command_refuses(self):
-        held = {"name": "ai-a", "held": True}
-        self.assertIsNone(gm.accept_all_refusal([held]))
-        self.assertIn("cannot be read", gm.accept_all_refusal([held, {"name": "ai-b",
-                                                                     "unreadable": "x"}]))
-        row = {"name": "ai-tpl-g", "klass": "TemplateVM", "state": "managed", "power": "Halted",
-               "badges": ["ai-managed", "qmcp-guarded", "qmcp-open"]}
-        self.assertIn("seal it first", gm._install_why(row))
-        self.assertIsNone(gm._install_why(dict(row, badges=["ai-managed"])))
-
     def test_accept_alls_text_says_what_its_command_does(self):
-        # On the dev box (2026-10-10) the form said "every qube held when it
+        # On a test machine (2026-10-10) the form said "every qube held when it
         # runs ... accepted too" over a command that names the qubes: prose and
         # command disagreed, and every scripted check passed. Tie them.
         self.came_back("ai-back")
@@ -3364,7 +2528,7 @@ class RestoredModel(GuiBase):
         self.assertIn("ai-back", argv)
 
     def test_the_builders_make_exactly_the_typed_command(self):
-        w = ["/usr/bin/sudo", "-n", gm.QMCP]
+        w = [gm.QMCP]
         self.assertEqual(gm.settings_set("2000G", "30G", "ai-net-router"),
                          w + ["settings", "set", "--pool-cap", "2000G", "--private-cap", "30G",
                               "--birth-egress", "ai-net-router"])
@@ -3372,25 +2536,19 @@ class RestoredModel(GuiBase):
                          w + ["settings", "set", "--private-cap", "512M"])
         self.assertEqual(gm.settings_set(birth_egress="none"),
                          w + ["settings", "set", "--birth-egress", "none"])
-        self.assertEqual(gm.prepare_template("debian-13"), w + ["template", "prepare", "debian-13"])
         self.assertEqual(gm.restored_accept("ai-back"), w + ["restored", "accept", "ai-back"])
         self.assertEqual(gm.restored_accept(["ai-a", "ai-b"]),
                          w + ["restored", "accept", "ai-a", "ai-b"])
         self.assertEqual(gm.restored_reject("ai-back"), w + ["restored", "reject", "ai-back"])
-        self.assertEqual(gm.export_config(), w + ["export"])
-        self.assertEqual(gm.export_config(" /srv/e.json "), w + ["export", "/srv/e.json"])
-        self.assertEqual(gm.import_config("/srv/e.json"), w + ["import", "/srv/e.json"])
         self.assertEqual(gm.READS["restored"], [gm.QMCP, "restored", "list", "--json"])
         # Each parses with the real parser, as the command it names.
         parser = cli.build_parser()
-        ns = parser.parse_args(gm.settings_set("1T", None, "none")[3:])
+        ns = parser.parse_args(gm.settings_set("1T", None, "none")[1:])
         self.assertEqual((ns.cmd, ns.what, ns.pool_cap, ns.private_cap, ns.birth_egress),
                          ("settings", "set", "1T", None, "none"))
-        ns = parser.parse_args(gm.restored_accept(["ai-a", "ai-b"])[3:])
+        ns = parser.parse_args(gm.restored_accept(["ai-a", "ai-b"])[1:])
         self.assertEqual((ns.cmd, ns.what, ns.qube, ns.all),
                          ("restored", "accept", ["ai-a", "ai-b"], False))
-        ns = parser.parse_args(gm.export_config()[3:])
-        self.assertEqual((ns.cmd, ns.file), ("export", None))
 
     def test_the_builders_refuse_what_the_command_would(self):
         cases = [
@@ -3400,15 +2558,9 @@ class RestoredModel(GuiBase):
             (gm.settings_set, dict(private_cap="0")),
             (gm.settings_set, dict(private_cap="-5G")),
             (gm.settings_set, dict(birth_egress="--evil")),
-            (gm.prepare_template, dict(qube="-x")),
-            (gm.prepare_template, dict(qube=None)),
             (gm.restored_accept, dict(qubes=[])),                   # nothing to accept
             (gm.restored_accept, dict(qubes=["ai-back", "--all"])),  # an option, not a name
             (gm.restored_reject, dict(qube="--all")),
-            (gm.export_config, dict(file="relative.json")),         # where the window runs
-            (gm.export_config, dict(file="")),
-            (gm.import_config, dict(file="relative.json")),
-            (gm.import_config, dict(file=None)),
         ]
         for builder, kw in cases:
             with self.assertRaises(gm.FormError, msg=(builder.__name__, kw)):
@@ -3437,7 +2589,7 @@ class RestoredModel(GuiBase):
         shown = dict(gm.details(node, restored=self.restored()))
         self.assertTrue(shown["Why"].startswith("held for your review"))
         self.assertTrue(shown["Held for review"].startswith("yes: the rulebook refuses"))
-        self.assertTrue(shown["Its qmcp-id label"].startswith("none: no label from dom0"))
+        self.assertTrue(shown["Its qmcp-id label"].startswith("none: no label from qmcp"))
         self.assertEqual(shown["Badges it came back with"], '["ai-managed", "qmcp-proj-p01"]')
         self.assertEqual(shown["Its badges make it"], "member of p01")
         self.assertEqual(shown["Agrees with the records"], "yes, as the records are now")
@@ -3483,16 +2635,16 @@ class RestoredModel(GuiBase):
         self.gate()
         self.assertEqual([n.data["attention"] for n in self.placed("ai-copy")], ["held"])
 
-    def test_a_held_sink_outside_ai_space_is_shown(self):
-        # A sink is outside AI space and has no row in the tree; held, it does.
+    def test_a_restored_sink_is_never_held(self):
+        # A sink is outside qmcp-mgmt's scope: the restore check neither reads
+        # its label nor holds it, so it stays a plain dump sink.
         self.assertEqual(self.placed("osint-dump")[0].data["role"], "dump sink")
         vm = self.app.domains["osint-dump"]
         dict.__setitem__(vm.features, core.ID_FEATURE, "another-qubes-uuid")
         self.gate()
         [node] = self.placed("osint-dump")
-        self.assertEqual(node.data["attention"], "held")
-        ref = next(n for n in gm.walk(self.tree()) if n.key == "ref:p01:dump")
-        self.assertEqual(ref.data["role"], "dump sink (see Needs attention)")
+        self.assertIsNone(node.data["attention"])
+        self.assertEqual(node.data["role"], "dump sink")
 
     def test_a_held_qube_whose_label_is_its_own_offers_accept(self):
         # The hold stayed on after an accept, or was put on by hand: no row,
@@ -3540,6 +2692,20 @@ class RestoredModel(GuiBase):
                 gm.parse_restored(result)
         self.assertEqual(gm.parse_restored(gm.Result(argv, 0, "[]", "")), [])
 
+    def test_a_restore_check_that_could_not_run_is_a_failed_read(self):
+        """`gate --json` prints null and exits 3 when the restore check could
+        not run. That was taken as an answer, so the refresh counted as
+        complete. A pass that ran with parts unjudged (exit 3,
+        an object) is still an answer: what it held is in the reads after."""
+        argv = gm.READS["gate"]
+        with self.assertRaises(gm.ReadError) as cm:
+            gm.parse_gate(gm.Result(argv, 3, "null\n",
+                                    "qmcp gate: the restore check could not run (Unreadable)\n"))
+        self.assertIn("could not run", str(cm.exception))
+        doc = {"judged": False, "held": []}
+        self.assertEqual(gm.parse_gate(gm.Result(argv, 3, json.dumps(doc), "")), doc)
+        self.assertEqual(gm.parse_gate(gm.Result(argv, 0, json.dumps(doc), "")), doc)
+
     def test_accepting_and_rejecting_say_what_they_keep_and_take(self):
         self.came_back("ai-back")
         self.came_back("ai-rogue", tags=("ai-managed", "qmcp-lead", "qmcp-lead-p05"))
@@ -3547,20 +2713,17 @@ class RestoredModel(GuiBase):
         back, rogue = gm.restored_row(rows, "ai-back"), gm.restored_row(rows, "ai-rogue")
         self.assertIn("(ai-managed, qmcp-proj-p01), which make it member of p01",
                       gm.accept_restored_intro("ai-back", back))
-        self.assertNotIn("owner badge", gm.accept_restored_intro("ai-back", back))
-        owned = dict(back, badges=["ai-managed", "qmcp-owner_mcp-control", "qmcp-proj-p01"])
-        text = gm.accept_restored_intro("ai-back", owned)
-        self.assertIn("It keeps its other badges (ai-managed, qmcp-proj-p01)", text)
-        self.assertIn("Its owner badge (qmcp-owner_mcp-control) stays only if the restore "
-                      "check recorded it a restore", text)
+        self.assertIn("It keeps the badges it came back with (ai-managed, qmcp-proj-p01)",
+                      gm.accept_restored_intro("ai-back", back))
         self.assertEqual(gm.accept_restored_red(back), "")
         self.assertFalse(rogue["agrees"])
         red = gm.accept_restored_red(rogue)
         self.assertIn("disagree with the project records", red)
         self.assertIn("p05's record names no such project as lead", red)
         self.assertEqual(gm.reject_restored_red("ai-rogue", rogue),
-                         "Every qmcp badge comes off ai-rogue: ai-managed, qmcp-lead, "
-                         "qmcp-lead-p05. It is out of AI space and every project afterwards.")
+                         "Every qmcp badge but qmcp-guarded comes off ai-rogue: ai-managed, qmcp-lead, "
+                         "qmcp-lead-p05. It is out of AI space and every project afterwards, "
+                         "and keeps qmcp-guarded.")
         intro = gm.accept_all_intro(rows)
         self.assertIn("- ai-back: member of p01 (ai-managed, qmcp-proj-p01)", intro)
         self.assertIn("- ai-rogue: lead of p05", intro)
@@ -3579,92 +2742,21 @@ class RestoredModel(GuiBase):
         self.assertEqual(gm.held_names(changed), gm.held_names(rows))
         self.assertIn("changed since this form opened",
                       gm.held_changed(gm.held_state(rows), changed))
-        self.assertEqual(gm.held_changed([], []), "nothing is held")
-        self.assertEqual(gm.accept_all_refusal([]), "nothing is held")
+        self.assertIn("changed since this form opened", gm.held_changed(gm.held_state(rows), []))
         opened = gm.review_state("ai-back", self.read_json("list", "--all", "--json"), rows)
         self.assertEqual(opened[0], True)
         self.assertIsNone(gm.review_changed(opened, opened))
         self.assertTrue(gm.review_changed(opened, (False, None)))
 
-    def test_prepare_is_offered_on_a_template_or_standalone_the_command_takes(self):
-        self.services()
-        a = self.app
-        a.vm("ai-stand", klass="StandaloneVM", tags={"ai-managed"})
-        a.vm("ai-tpl-stopped", klass="TemplateVM", tags={"ai-managed", "qmcp-guarded",
-                                                         projects.STOPPED})
-        a.vm("ai-tpl-paused", klass="TemplateVM", tags={"ai-managed"}, power="Paused")
-        self.came_back("ai-tpl-back", tags=("ai-managed", "qmcp-guarded"), klass="TemplateVM",
-                       template=None)
-        offers = {name: "prepare" in gm.actions(self.node(f"qube:{name}"), {})
-                  for name in ("ai-debian-13", "ai-tpl-g", "ai-stand", "ai-tpl-paused",
-                               "ai-work", "ai-dvm", "ai-tpl-stopped", "ai-tpl-back")}
-        self.assertEqual(offers, {"ai-debian-13": True, "ai-tpl-g": True, "ai-stand": True,
-                                  "ai-tpl-paused": True, "ai-work": False, "ai-dvm": False,
-                                  "ai-tpl-stopped": False, "ai-tpl-back": False})
-        rows = {r["name"]: r for r in self.read_json("list", "--all", "--json")}
-        # The list has every one, outside AI space too, where the tree has none.
-        self.assertEqual(gm.prepare_choices(rows.values()),
-                         ["ai-debian-13", "ai-stand", "ai-tpl-back", "ai-tpl-g", "ai-tpl-paused",
-                          "ai-tpl-stopped", "debian-13"])
-        self.assertEqual(self.placed("debian-13"), [])
-        self.assertIsNone(gm.prepare_refusal(rows["debian-13"]))
-        self.assertEqual(gm.prepare_text(rows["debian-13"]),
-                         f"debian-13 (TemplateVM, outside AI space, {rows['debian-13']['power']})")
-        # Refused in the command's words (`inqube.prepare`), which the form shows.
-        words = {name: gm.prepare_refusal(rows[name]) for name in
-                 ("ai-work", "ai-tpl-stopped", "ai-tpl-back", "ai-tpl-paused")}
-        self.assertEqual(words["ai-work"], "'ai-work' is a AppVM, which takes its root from its "
-                                           "template: prepare the template instead")
-        self.assertTrue(words["ai-tpl-stopped"].startswith(
-            "'ai-tpl-stopped' was stopped by the anonymity gate, and preparing it would start it"))
-        self.assertEqual(words["ai-tpl-back"], "'ai-tpl-back' is held for your review: accept or "
-                                               "reject it first (qmcp restored)")
-        self.assertEqual(words["ai-tpl-paused"], "'ai-tpl-paused' is Paused: prepare it while it "
-                                                 "runs or is halted")
-        for name, why in words.items():
-            if name == "ai-work":
-                continue
-            result = self.runner.execute(gm.prepare_template(name))
-            self.assertEqual(result.rc, 1, name)
-            self.assertIn(why, result.err, name)
-        self.assertIn("cannot be prepared: is held for your review",
-                      gm.prepare_text(rows["ai-tpl-back"]))
-        self.assertEqual(gm.prepare_refusal(None), "choose a TemplateVM or a StandaloneVM")
-        self.assertIn("starts it for this and shuts it down again after",
-                      gm.prepare_power(dict(rows["debian-13"], power="Halted")))
-        self.assertIn("keeps running", gm.prepare_power(dict(rows["debian-13"], power="Running")))
-        self.assertIsNone(gm.prepare_refusal(dict(rows["debian-13"], power="unknown")))
-
-    def test_the_settings_and_import_forms_judge_what_they_can_see(self):
+    def test_the_settings_form_judges_what_it_can_see(self):
         gws = self.gateways()
         choices = gm.egress_choices(None, gws)
         self.assertEqual([i for i, _ in choices], ["unchanged", "none", "ai-net-router"])
         self.assertEqual(choices[0][1], "unchanged: not set")
         self.assertIn("is not enrolled, so the services do not use it",
                       gm.egress_choices("sys-firewall", gws)[0][1])
-        self.assertEqual(gm.pool_cap_refusal("1G", 2 * GiB),
-                         f"a pool cap of {GiB} bytes is below the {2 * GiB} AI space already uses")
-        self.assertIsNone(gm.pool_cap_refusal("3G", 2 * GiB))
-        self.assertIsNone(gm.pool_cap_refusal("1G", None))         # not read: the command reads it
-        self.assertIsNone(gm.pool_cap_refusal("lots", 2 * GiB))    # the builder refuses that one
         self.assertEqual(gm.in_use_text(2 * GiB), "AI space uses 2.0 GiB, as last read")
         self.assertIn("could not be read", gm.in_use_text(None))  # never "uses -"
-        records = {r["slot"]: r for r in self.read_json("project", "list", "--json")}
-        refused = ("this install already has projects or gateways: an import is for a fresh "
-                   "install, and changes nothing here")
-        self.assertEqual(gm.import_refusal(records, []), refused)
-        # A registry alone is the command's to judge: one that is exactly the
-        # export's is how an import that failed part-way is finished.
-        self.assertIsNone(gm.import_refusal({}, gws))
-        self.assertEqual(gm.import_refusal({"p00": {"slot": "p00", "dump": "hub-dump"}}, []),
-                         refused)
-        self.assertIsNone(gm.import_refusal({"p00": {"slot": "p00", "dump": None}}, []))
-        # The command refuses this install in the same words.
-        export = self.tmp / "e.json"
-        self.assertEqual(self.runner.execute(gm.export_config(str(export))).rc, 0)
-        result = self.runner.execute(gm.import_config(str(export)))
-        self.assertEqual(result.rc, 1)
-        self.assertIn(refused, result.err)
 
     def test_every_new_string_is_escaped(self):
         self.came_back("ai-back")
@@ -3673,128 +2765,6 @@ class RestoredModel(GuiBase):
         for _, text in gm.restored_details(hostile):
             self.assertIsInstance(text, gm.Shown)
             self.assertTrue(text.isascii() and "\n" not in text, text)
-
-
-class PackagesModel(GuiBase):
-    """Packages into a template in AI space (`template install`): where the
-    window offers it, the command it builds, and what it refuses before OK,
-    each against the real command and the fake's package manager."""
-
-    def offers(self, name) -> bool:
-        return "packages" in gm.actions(self.node(f"qube:{name}"), {})
-
-    def rows(self):
-        return {r["name"]: r for r in self.read_json("list", "--all", "--json")}
-
-    def test_offered_on_a_template_in_ai_space_the_command_takes(self):
-        a = self.app
-        a.vm("ai-stand", klass="StandaloneVM", tags={"ai-managed"})
-        a.vm("ai-tpl-stopped", klass="TemplateVM", tags={"ai-managed", "qmcp-guarded",
-                                                         projects.STOPPED})
-        a.vm("ai-tpl-paused", klass="TemplateVM", tags={"ai-managed"}, power="Paused")
-        self.came_back("ai-tpl-back", tags=("ai-managed", "qmcp-guarded"), klass="TemplateVM",
-                       template=None)
-        offers = {name: self.offers(name)
-                  for name in ("ai-debian-13", "ai-tpl-g", "ai-tpl-paused", "ai-stand", "ai-work",
-                               "ai-dvm", "ai-dvm-g", "ai-tpl-stopped", "ai-tpl-back")}
-        self.assertEqual(offers, {"ai-debian-13": True, "ai-tpl-g": True, "ai-tpl-paused": True,
-                                  "ai-stand": False, "ai-work": False, "ai-dvm": False,
-                                  "ai-dvm-g": False, "ai-tpl-stopped": False,
-                                  "ai-tpl-back": False})
-        # A template outside AI space has no row in the tree to offer it from.
-        self.assertEqual([n for n in gm.walk(self.tree()) if n.key == "qube:debian-13"], [])
-        rows = self.rows()
-        self.assertIsNone(gm.install_refusal(rows["ai-debian-13"]))
-        self.assertIsNone(gm.install_refusal(rows["ai-tpl-g"]))
-        # A power state that did not read refuses nothing: the command reads it again.
-        self.assertIsNone(gm.install_refusal(dict(rows["ai-tpl-g"], power="unknown")))
-        self.assertEqual(gm.install_refusal(None), "choose a TemplateVM in AI space")
-        self.assertEqual(gm.install_refusal(dict(rows["ai-tpl-g"], state=gm.UNREADABLE)),
-                         "'ai-tpl-g' cannot be read now; refresh")
-
-    def test_the_row_is_refused_in_the_commands_words(self):
-        a = self.app
-        a.vm("ai-tpl-stopped", klass="TemplateVM", tags={"ai-managed", "qmcp-guarded",
-                                                         projects.STOPPED})
-        a.vm("ai-tpl-paused", klass="TemplateVM", tags={"ai-managed"}, power="Paused")
-        a.vm("ai-tpl-hid", klass="TemplateVM", tags={"ai-managed", "qmcp-guarded",
-                                                     projects.HUBBLIND})
-        self.came_back("ai-tpl-back", tags=("ai-managed", "qmcp-guarded"), klass="TemplateVM",
-                       template=None)
-        rows = self.rows()
-        words = {name: gm.install_refusal(rows[name]) for name in
-                 ("ai-work", "debian-13", "ai-tpl-stopped", "ai-tpl-back", "ai-tpl-hid",
-                  "ai-tpl-paused")}
-        self.assertEqual(words["ai-work"], "'ai-work' is a AppVM: packages go into a TemplateVM, "
-                                           "whose qubes take its root at every start")
-        self.assertEqual(words["debian-13"], "'debian-13' is not in AI space: qmcp installs "
-                                             "packages only in AI space's templates")
-        self.assertTrue(words["ai-tpl-stopped"].startswith(
-            "'ai-tpl-stopped' was stopped by the anonymity gate, and an install would start it"))
-        self.assertEqual(words["ai-tpl-back"], "'ai-tpl-back' is held for your review: accept or "
-                                               "reject it first (qmcp restored)")
-        self.assertEqual(words["ai-tpl-hid"], "'ai-tpl-hid' is a hidden project's qube")
-        self.assertEqual(words["ai-tpl-paused"], "'ai-tpl-paused' is Paused: install while it "
-                                                 "runs or is halted")
-        for name, why in words.items():
-            result = self.runner.execute(gm.install_packages(name, "curl"))
-            self.assertEqual(result.rc, 1, name)
-            self.assertIn(why, result.err, name)
-            self.assertEqual(self.app.domains[name].installed_packages(), [], name)
-        self.assertEqual(self.app.vmshell_scripts, [])              # nothing ran in a qube
-
-    def test_the_builder_makes_exactly_the_typed_command(self):
-        w = ["/usr/bin/sudo", "-n", gm.QMCP]
-        self.assertEqual(gm.install_packages("ai-tpl-g", " curl\tjq\n g++ "),
-                         w + ["template", "install", "ai-tpl-g", "curl", "jq", "g++"])
-        ns = cli.build_parser().parse_args(gm.install_packages("ai-tpl-g", "curl jq")[3:])
-        self.assertEqual((ns.cmd, ns.what, ns.qube, ns.packages),
-                         ("template", "install", "ai-tpl-g", ["curl", "jq"]))
-        self.assertIn("ai-tpl-g", gm.shown(gm.install_packages("ai-tpl-g", "curl")))
-
-    def test_the_builder_refuses_what_the_command_would_in_its_words(self):
-        from qmcp import inqube
-        names = " ".join(f"p{i}" for i in range(inqube.MAX_PACKAGES + 1))
-        for text in ("", "   ", "curl curl", "sl-", "bas*", "@core", "-y", "x/y", "pkg=1.0",
-                     "pkg:amd64", "pkgconfig(x)", "curl, jq", names, chr(0x202E) + "curl"):
-            with self.assertRaises(gm.FormError, msg=ascii(text)) as cm:
-                gm.install_packages("ai-tpl-g", text)
-            why = inqube.packages_refusal(text.split())
-            self.assertEqual(str(cm.exception), why, ascii(text))
-            self.assertTrue(why.isascii(), ascii(text))          # a typed bidi override, escaped
-            words = text.split()
-            if words and not words[0].startswith("-"):            # one the parser takes
-                result = self.runner.execute([*gm.SUDO, gm.QMCP, "template", "install",
-                                              "ai-tpl-g", *words])
-                self.assertEqual(result.rc, 1, ascii(text))
-                self.assertIn(why, result.err, ascii(text))
-        for bad in (None, ["curl"], 3):
-            with self.assertRaises(gm.FormError, msg=repr(bad)):
-                gm.install_packages("ai-tpl-g", bad)
-        with self.assertRaises(gm.FormError):
-            gm.install_packages("--evil", "curl")
-        self.assertEqual(self.app.domains["ai-tpl-g"].installed_packages(), [])
-
-    def test_the_command_the_form_builds_installs_and_reports(self):
-        tpl = self.app.domains["ai-tpl-g"]
-        self.assertEqual(tpl.get_power_state(), "Halted")
-        result = self.runner.execute(gm.install_packages("ai-tpl-g", "curl jq"))
-        self.assertEqual(result.rc, 0, result.err)
-        self.assertEqual(tpl.installed_packages(), ["curl", "jq"])
-        self.assertEqual(tpl.get_power_state(), "Halted")       # started for it, shut down again
-        lines = result.out.splitlines()
-        self.assertTrue(lines[0].startswith("ai-tpl-g: installed with apt-get in "), lines[0])
-        self.assertIn("ai-tpl-g was started for this and shut down again", result.out)
-        self.assertIn("the last lines apt-get wrote in ai-tpl-g, escaped:", result.out)
-        # The template's own words arrive escaped; the window escapes them again.
-        self.assertIn("\\u001b[31mred\\u202eevil", result.out)
-        self.assertTrue(gm.esc_lines(result.out).isascii())
-        # A name its repositories do not have refuses the whole install inside it.
-        result = self.runner.execute(gm.install_packages("ai-tpl-g", "sl nosuch"))
-        self.assertEqual(result.rc, 1)
-        self.assertIn("refused inside the template before anything was installed", result.out)
-        self.assertIn("not a package name here: nosuch", result.out)
-        self.assertEqual(tpl.installed_packages(), ["curl", "jq"])
 
 
 class CliReads(GuiBase):
@@ -3825,63 +2795,15 @@ class CliReads(GuiBase):
         self.assertIn("hub: mcp-control", self.read("settings").out)
 
 
-class UninstallRotatedLogs(unittest.TestCase):
-    """`uninstall.sh --purge` removes the files `qmcp audit rotate` makes, and its
-    clean-state check names them. Found on the dev box 2026-10-02: purge left them
-    and said nothing. The helper is run out of the script itself, against names
-    made by the real `audit.rotate`, under the script's own `set -euo pipefail`."""
-
-    def helper(self, prefix):
-        text = (HERE.parent / "deploy" / "uninstall.sh").read_text()
-        glob = next(l for l in text.splitlines() if l.startswith("ROTATED_GLOB="))
-        func = next(l for l in text.splitlines() if l.startswith("rotated() {"))
-        return glob.replace("/var/log/", prefix + "/") + "\n" + func + "\n"
-
-    def run_helper(self, prefix, body):
-        script = "set -euo pipefail\n" + self.helper(prefix) + body
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
-
-    def test_it_lists_exactly_what_rotate_makes(self):
-        import tempfile
-        d = pathlib.Path(tempfile.mkdtemp(prefix="qmcp-rot-"))
-        self.addCleanup(lambda: __import__("shutil").rmtree(d))
-        log = d / "qmcp-audit.log"
-        log.write_text("")
-        made = audit.rotate(str(log))                          # the real name
-        for decoy in ("qmcp-audit.log.bak", "qmcp-audit.log.20261002", "other.log.20261002T105307Z",
-                      "qmcp-audit.log.20261002T105307Zx"):
-            (d / decoy).write_text("")
-        r = self.run_helper(str(d), 'rotated; n=$(rotated | wc -l); echo "n=$n"')
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.split(), [made, "n=1"])
-
-    def test_none_is_not_an_error_under_set_e(self):
-        import tempfile
-        d = tempfile.mkdtemp(prefix="qmcp-rot-")
-        self.addCleanup(lambda: __import__("shutil").rmtree(d))
-        r = self.run_helper(d, 'n=$(rotated | wc -l); echo "n=$n reached"')
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "n=0 reached"), r.stderr)
-
-    def test_purge_removes_them_and_the_check_names_them(self):
-        text = (HERE.parent / "deploy" / "uninstall.sh").read_text()
-        purge = text.split('if [ "$MODE" = purge ]; then', 1)[1].split("fi", 1)[0]
-        self.assertIn('for f in $(rotated); do rm -f "$f"; done', purge)
-        self.assertIn('for f in $(rotated); do report "$f"; done', text)
-        self.assertIn("$(rotated); do [ -f \"$f\" ] && cp -a \"$f\" \"$BACKUP/\"", text)
-
-
 class CliPlanAndSizes(GuiBase):
     def test_the_delete_plan_is_a_read(self):
-        result = self.read("project", "delete", "osint")          # as the user, no sudo
+        result = self.read("project", "delete", "osint")
         self.assertEqual(result.rc, 1)
         self.assertIn("this removes p01 'osint'", result.out)
         self.assertIn("Re-run with --yes", result.out)
         self.assertIsNotNone(projects.find(projects.load(), "osint"))
         result = self.read("project", "delete", "p09")
         self.assertIn("finishes a delete", result.out)
-        result = self.read("project", "delete", "osint", "--yes")  # the delete itself needs root
-        self.assertIn("run as root", result.err)
-        self.assertIsNotNone(projects.find(projects.load(), "osint"))
 
     def test_a_quota_past_one_eib_is_refused_by_the_form_and_the_command(self):
         self.assertEqual(projects.MAX_QUOTA, 1048576 * 1024 ** 4)       # 1 EiB = 1048576T
@@ -4001,7 +2923,7 @@ class Structure(unittest.TestCase):
         self.assertEqual(offenders, [], "set widget text with a helper, from esc()")
 
     def test_the_structure_check_sees_every_way_text_reaches_a_widget(self):
-        # Each of these got past the first version of the check (M2b audit).
+        # Each of these got past the first version of the check.
         for line in ('Gtk.Label.new(raw)', 'w.props.label = raw', 'store[it][1] = raw',
                      'Label(label=raw)', 'nb.set_tab_label_text(page, raw)',
                      'buf.insert_at_cursor(raw)', 'bar.set_subtitle(raw)', 'w.props.use_markup = True'):
@@ -4073,34 +2995,23 @@ class Structure(unittest.TestCase):
         self.assertEqual(hits, [])
 
     def test_the_menu_entry_and_launcher(self):
-        # Qubes' app menu (qubes-desktop-linux-menu 1.2.11, read on Qubes 4.3.1) reads
-        # only ~/.local/share/applications and /usr/share/applications, and lists
-        # under Settings > Qubes Tools an entry in X-XFCE-SettingsDialog whose file
-        # name contains "qubes". The first build installed under /usr/local, and the
-        # operator could not find it.
-        desktop = (HERE.parent / "deploy" / "qubes-mcp.desktop").read_text()
-        self.assertIn("Exec=/usr/local/bin/qmcp-gui\n", desktop)
+        # The window runs in qmcp-mgmt; its template installs the entry where a
+        # qube's application menu reads it, and the command where the window
+        # runs it.
+        mgmt = HERE.parent / "deploy" / "mgmt"
+        desktop = (mgmt / "qubes-mcp.desktop").read_text()
+        self.assertIn("Exec=/usr/bin/qmcp-gui\n", desktop)
         self.assertIn("Terminal=false", desktop)
-        categories = next(l for l in desktop.splitlines() if l.startswith("Categories=")).split("=", 1)[1]
-        self.assertIn("X-XFCE-SettingsDialog", categories.split(";"))
-        install_lines = [l for l in (HERE.parent / "deploy" / "install.sh").read_text().splitlines()
-                         if "qubes-mcp.desktop" in l and l.startswith("install ")]
-        self.assertEqual(install_lines, ['install -m 0644 "$SRC/deploy/qubes-mcp.desktop" '
-                                         '/usr/share/applications/qubes-mcp.desktop'])
-        # The name the menu reads is the installed file's, not a literal here.
-        self.assertIn("qubes", pathlib.PurePosixPath(shlex.split(install_lines[0])[-1]).name)
-        # The window runs the command where the installer puts it.
-        command = [shlex.split(l)[-1] for l in (HERE.parent / "deploy" / "install.sh").read_text()
-                   .splitlines() if l.startswith('install -m 0755 "$SRC/dom0/bin/qmcp" ')]
+        install = (mgmt / "install-in-template.sh").read_text().splitlines()
+        self.assertIn('install -m 0644 "$M/qubes-mcp.desktop" /usr/share/applications/qubes-mcp.desktop',
+                      install)
+        command = [shlex.split(l)[-1] for l in install
+                   if l.startswith('install -m 0755 "$SRC/dom0/bin/qmcp" ')]
         self.assertEqual(command, [gm.QMCP])
+        self.assertIn('install -m 0755 "$SRC/dom0/bin/qmcp-gui" /usr/bin/qmcp-gui', install)
         launcher = (HERE.parent / "dom0" / "bin" / "qmcp-gui").read_text()
-        self.assertIn('sys.path.insert(0, "/usr/local/lib/qmcp")', launcher)
+        self.assertIn('sys.path.insert(0, "/usr/lib/qmcp")', launcher)
         self.assertTrue(os.access(HERE.parent / "dom0" / "bin" / "qmcp-gui", os.X_OK))
-        install = (HERE.parent / "deploy" / "install.sh").read_text()
-        uninstall = (HERE.parent / "deploy" / "uninstall.sh").read_text()
-        for path in ("/usr/local/bin/qmcp-gui", "/usr/share/applications/qubes-mcp.desktop"):
-            self.assertIn(path, install)
-            self.assertIn(path, uninstall.split("OTHER_PATHS=", 1)[1].split('"', 2)[1])
 
 
 # ======================================================================= the GTK window
@@ -4172,10 +3083,6 @@ class Widgets(GuiBase):
         self.assertEqual(form.ok.get_sensitive(), ok, form.get_title())
         self.assertTrue(form.error.get_style_context().has_class("qmcp-note"))
 
-    def registry(self):
-        """The Gateways tab's buttons that are on."""
-        return {k for k, b in self.win.gateway_buttons.items() if b.get_sensitive()}
-
     def grid(self, grid):
         """A details grid, heading -> text."""
         return {grid.get_child_at(0, i).get_text(): grid.get_child_at(1, i).get_text()
@@ -4217,8 +3124,7 @@ class Widgets(GuiBase):
                 "label": "label_entry", "lead_source": "source", "lead_origin": "origin",
                 "lead_name": "lead_name", "lead_netvm": "lead_netvm", "templates": "templates",
                 "networks": "nets", "quota": "quota", "dump": "dump", "model": "model",
-                "model_qube": "model_qube", "anonymous": "anonymous", "hub_sees": "hub_sees",
-                "note": "note", "lead_class": "standalone"}),
+                "model_qube": "model_qube", "lead_class": "standalone"}),
             gm.edit_project: (self.gui.EditForm(self.win, self.win.fleet, self.win.gateways,
                                                 record), {
                 "key": "record", "templates": "templates", "networks": "nets", "quota": "quota"}),
@@ -4228,14 +3134,6 @@ class Widgets(GuiBase):
                 "lead_name": "lead_name", "lead_netvm": "lead_netvm", "keep_old": "old_lead",
                 "model": "model", "add_old_network": "add_old", "model_qube": "model_qube",
                 "lead_class": "standalone"}),
-            # The registry's forms; the qube and its current values come from the row.
-            gm.enroll_gateway: (self.gui.EnrollForm(self.win, self.win.fleet, self.win.gateways,
-                                                    HUB), {
-                "qube": "qube", "anonymising": "anonymising", "label": "label_entry",
-                "updates": "updates"}),
-            gm.change_gateway: (self.gui.GatewayForm(self.win, self.win.gateways[0]), {
-                "qube": "row_data", "anonymising": "anonymising", "label": "label_entry",
-                "updates": "updates"}),
             # A lead firewall's: the project comes from the view the form opened on.
             gm.set_lead_model: (self.gui.ModelForm(self.win, view), {"key": "doc",
                                                                      "model": "model"}),
@@ -4253,24 +3151,14 @@ class Widgets(GuiBase):
             gm.role: (self.gui.RevokeForm(self.win, "ai-work2"), {
                 "action": "build", "qube": "qube_name", "keep_running": "keep",
                 "remove": "remove"}),
-            gm.open_qube: (self.gui.OpenForm(self.win, {"name": "ai-tpl-g"}), {
-                "qube": "qube_name", "duration": "duration", "firewall": "firewall"}),
             # The Settings tab's: what was read, and the gateways it may name.
             gm.settings_set: (self.gui.SettingsForm(self.win, self.win.settings,
                                                     self.win.gateways), {
                 "pool_cap": "pool_cap", "private_cap": "private_cap",
                 "birth_egress": "birth_egress", "audit_keep_days": "keep_days"}),
-            # A project's: the project from the selection, the mode from its combo.
-            gm.project_audit: (self.gui.AuditModeForm(self.win, "osint", record),
-                               {"key": "key", "mode": "mode"}),
-            gm.export_config: (self.gui.ExportForm(self.win), {"file": "file"}),
-            gm.import_config: (self.gui.ImportForm(self.win, {}, []), {"file": "file"}),
-            # The Check tab's list of every template; a template's row has a
-            # confirmation for itself (test_prepare_from_a_row_or_the_list).
-            gm.prepare_template: (self.gui.PrepareForm(self.win, self.win.fleet), {"qube": "qube"}),
-            # A template's row: the template comes from it, the names are typed.
-            gm.install_packages: (self.gui.InstallForm(self.win, self.node("qube:ai-tpl-g").data),
-                                  {"template": "row_data", "packages": "packages"}),
+            # The Settings tab's one-time setup: both caps are typed.
+            gm.setup: (self.gui.SetupForm(self.win, {}),
+                       {"pool_cap": "pool_cap", "private_cap": "private_cap"}),
         }
         for builder, (form, fields) in forms.items():
             params = set(inspect.signature(builder).parameters)
@@ -4279,10 +3167,9 @@ class Widgets(GuiBase):
                 self.assertTrue(hasattr(form, attr), (builder.__name__, attr))
             form.destroy()
         for ident in ("remove_lead", "delete_project", "add_to_ai_space", "manage", "guard",
-                      "open", "seal", "set_model", "set_rules", "accept_rules", "set_model_qube"):
+                      "set_model", "set_rules", "accept_rules", "set_model_qube"):
             self.assertIn(ident, dict(self.gui.Window.ACTIONS))
-        self.assertEqual(set(self.win.gateway_buttons),
-                         {"enroll_gateway", "change_gateway", "remove_gateway"})
+        self.assertFalse(hasattr(self.win, "gateway_buttons"))    # the list is a read
         self.assertTrue(self.win.proposal_tick.get_visible())
         # Close runs reject_proposal too, from its own form (test_a_proposal_that_needs_closing...).
         self.assertEqual(set(self.win.proposal_buttons),
@@ -4292,15 +3179,17 @@ class Widgets(GuiBase):
             # show_lead_firewall when a project or its lead is, as delete_plan
             # runs before the delete form. The others are confirmations.
             self.assertIn(builder.__name__, {"remove_lead", "delete_plan", "delete_project",
-                                             "audit_rotate", "show_proposal", "remove_gateway",
-                                             "show_lead_firewall", "unblock_project",
-                                             "seal_qube", "guard_qube", "restored_accept",
+                                             "audit_rotate", "show_proposal",
+                                             "show_lead_firewall",
+                                             "guard_qube", "restored_accept",
                                              "restored_reject", "audit_tail"},
                           "a builder without a form")
-        for ident in ("prepare", "packages", "accept_restored", "reject_restored"):
+        for ident in ("accept_restored", "reject_restored"):
             self.assertIn(ident, dict(self.gui.Window.ACTIONS))
-        self.assertEqual(set(self.win.check_buttons), {"prepare_template", "accept_all_restored"})
-        self.assertEqual(set(self.win.settings_buttons), {"edit_settings", "export", "import"})
+        for gone in ("prepare", "packages"):
+            self.assertNotIn(gone, dict(self.gui.Window.ACTIONS))
+        self.assertEqual(set(self.win.check_buttons), {"accept_all_restored"})
+        self.assertEqual(set(self.win.settings_buttons), {"edit_settings", "set_up"})
 
     def test_refresh_fills_every_page_from_the_command(self):
         keys = [r[0] for r in self.rows(self.win.store)]
@@ -4309,7 +3198,8 @@ class Widgets(GuiBase):
         self.assertTrue(self.rows(self.win.check_store))
         settings = [c.get_text() for c in self.win.settings_grid.get_children()]
         self.assertIn(HUB, settings)
-        self.assertEqual({tuple(c[:1]) for c in self.runner.calls}, {(gm.QMCP,)})   # reads: no sudo
+        self.assertEqual({tuple(c[:1]) for c in self.runner.calls}, {(gm.QMCP,)})
+        self.assertEqual(self.runner.writes(), [])                  # a refresh only reads
 
     def test_every_cell_on_screen_is_escaped(self):
         self.call("qmcp.LifecycleAIManaged", {"name": HOSTILE[:120], "action": "start"})
@@ -4319,7 +3209,7 @@ class Widgets(GuiBase):
                 for cell in row[1:]:
                     self.assertTrue(cell.isascii() and "\n" not in cell, cell)
         newest = self.rows(self.win.audit_store)[0]
-        self.assertIn("\\u202e", newest[6])
+        self.assertIn("\\u202e", newest[5])
         self.win.audit_view.get_selection().select_path(Gtk.TreePath.new_first())
         buf = self.win.audit_detail.get_buffer()
         text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
@@ -4371,8 +3261,8 @@ class Widgets(GuiBase):
             "newp", "template", "ai-debian-13", None, None, ["ai-dvm"],
             ["ai-net-router", "none"], "5G", True))
         result = self.submit(form)
-        self.assertEqual(result.argv[:2], list(gm.SUDO))
-        self.assertEqual(gm.SUDO[0], "/usr/bin/sudo")      # pinned, not found on PATH
+        self.assertEqual(result.argv[0], gm.QMCP)
+        self.assertEqual(gm.QMCP, "/usr/bin/qmcp")         # pinned, not found on PATH
         p = projects.find(projects.load(), "newp")
         self.assertEqual((p.lead, p.networks, p.dump), ("ai-newp-lead", ("ai-net-router", None), "newp-dump"))
         self.assertIn(f"project:{p.slot}", [r[0] for r in self.rows(self.win.store)])   # refreshed
@@ -4394,78 +3284,42 @@ class Widgets(GuiBase):
         form.update()
         return form
 
-    def test_the_project_forms_refuse_sharing_a_hidden_projects_disposable_template(self):
-        # 0.9.38's refusal, before OK: a disposable template a hidden project
-        # approves (and so wears qmcp-hubblind) for a project the hub sees.
-        self.tor()
-        fleet.create_project(self.app, None, "template", "ai-tpl-g", ["ai-dvm-g"],
-                             ["ai-net-tor"], "5G", "ai-net-tor", False, None,
-                             "api.example.org:443", None, True, False, None)
-        self.assertIn(projects.HUBBLIND, self.app.domains["ai-dvm-g"].tags.raw())
-        self.win.refresh()
-        self.assertTrue(self.win.changes_on())
-        form = self.win.act("new_project")
-        form.label_entry.set_text("newp")
-        form.source["template"].set_active(True)
-        form.origin.set_active_id("ai-debian-13")
-        form.templates["ai-dvm-g"].set_active(True)
-        form.nets["none"].set_active(True)
-        form.quota.set_text("5G")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("the disposable template ai-dvm-g is the hidden project",
-                      form.error.get_text())
-        form.templates["ai-dvm-g"].set_active(False)
-        form.destroy()
-        self.select("project:p01")
-        form = self.gui.EditForm(self.win, self.win.fleet, self.win.gateways,
-                                 self.win.node().data, self.win.project_rows)
-        form.templates["ai-dvm-g"].set_active(True)
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("the disposable template ai-dvm-g is the hidden project",
-                      form.error.get_text())
-        argv = gm.edit_project(self.win.node().data["label"],
-                               templates=[*self.win.node().data["templates"], "ai-dvm-g"])
-        result = self.runner.execute(argv)                      # the command, in its words
-        self.assertEqual(result.rc, 1)
-        self.assertIn("the disposable template ai-dvm-g is the hidden project", result.err)
-        form.destroy()
+    def refused_at_ok(self, form, words):
+        """OK runs the command, which refuses: its report holds `words`, the
+        command's own refusal."""
+        result = self.submit(form, ok=False)
+        self.assertIn(words, result.err)
+        return result
 
-    def test_new_project_refuses_before_ok_what_the_view_shows_the_command_refuses(self):
+    def test_new_project_runs_and_shows_what_the_command_refuses(self):
         a = self.app
-        form = self.project_form()                               # the control: it would run
-        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
-        form.destroy()
         a.vm("ai-newz-x", template=a.domains["ai-debian-13"])
         a.vm("newy-dump", template=a.domains["debian-13"])
         self.win.refresh()
-        for label, origin, dump in (("osint", "ai-debian-13", False),   # the label is taken
-                                    ("newz", "ai-debian-13", False),    # a qube in its space
-                                    ("newy", "ai-debian-13", True),     # its sink's name exists
-                                    ("neww", "debian-13", False)):      # no approved template
+        for label, dump, words in (("osint", False, "label 'osint' is taken"),
+                                   ("newz", False, "ai-newz-x"),       # a qube in its space
+                                   ("newy", True, "newy-dump")):       # its sink's name exists
             with self.subTest(label):
-                form = self.project_form(label, origin, dump)
-                self.assertFalse(form.ok.get_sensitive())
-                self.assertEqual(form.error.get_text(), self.refusal(gm.create_project(
-                    label, "template", origin, lead_netvm=None, networks=["none"], quota="1G",
-                    dump=dump)))
-                form.destroy()
-        form = self.project_form("neww", "debian-13")            # a ticked template is one
-        form.templates["ai-dvm"].set_active(True)
-        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
+                self.refused_at_ok(self.project_form(label, "ai-debian-13", dump), words)
+        self.assertIsNone(projects.find(projects.load(), "newz"))
+        # A template outside AI space is never offered, and the command refuses it.
+        form = self.win.act("new_project")
+        form.source["template"].set_active(True)
+        self.assertFalse(form.origin.set_active_id("debian-13"))
+        self.assertNotIn("debian-13", form.templates)
         form.destroy()
-        # Fifteen projects: the form says so before OK, as the command does.
+        self.assertIn("no TemplateVM named 'debian-13' in AI space", self.refusal(gm.create_project(
+            "neww", "template", "debian-13", lead_netvm=None, networks=["none"], quota="1G")))
+        # Fifteen projects: the command refuses the sixteenth.
         records = json.loads(pathlib.Path(projects.PROJECTS_PATH).read_text())
         for slot in projects.PROJECT_SLOTS:
             records["slots"].setdefault(slot, dict(records["slots"]["p02"], label=f"x{slot}",
                                                    lead=None, dump=None))
         self.write_records(records)
         self.win.refresh()
-        form = self.project_form("newv")
-        self.assertEqual(form.error.get_text(), self.refusal(gm.create_project(
-            "newv", "template", "ai-debian-13", networks=["none"], quota="1G")))
-        self.assertIn("all 15 project slots are in use", form.error.get_text())
+        self.refused_at_ok(self.project_form("newv"), "all 15 project slots are in use")
 
-    def test_lead_dump_and_edit_forms_refuse_before_ok_what_the_view_shows(self):
+    def test_lead_dump_and_edit_forms_run_and_show_what_the_command_refuses(self):
         # A lead name that exists.
         self.select("project:p02")
         form = self.win.act("change_lead")
@@ -4474,36 +3328,66 @@ class Widgets(GuiBase):
         form.old_lead.set_active_id("remove")
         form.lead_name.set_text("ai-other-w1")
         form.update()
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertEqual(form.error.get_text(), self.refusal(gm.change_lead(
-            "other", "template", "ai-debian-13", lead_name="ai-other-w1")))
-        form.lead_name.set_text(OTHER_LEAD)                     # the old lead, removed first
-        form.update()
-        self.assertNotIn("exists", form.error.get_text())
-        form.destroy()
+        self.refused_at_ok(form, "'ai-other-w1' exists")
+        self.assertEqual(projects.find(projects.load(), "other").lead, OTHER_LEAD)
         # A sink inside the prefix, and one whose name exists.
         for name in ("ai-other-sink", "personal"):
             with self.subTest(name):
+                self.select("project:p02")
                 form = self.win.act("add_dump")
                 form.sink_name.set_text(name)
                 form.update()
-                self.assertFalse(form.ok.get_sensitive())
-                self.assertEqual(form.error.get_text(), self.refusal(gm.add_dump("other", name)))
-                form.destroy()
+                self.refused_at_ok(form, name if name == "personal" else "outside")
         # A network a worker still sits on.
         self.select("project:p01")
         form = self.win.act("edit_project")
         form.nets["ai-net-router"].set_active(False)
         form.update()
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertEqual(form.error.get_text(), self.refusal(gm.edit_project("osint",
-                                                                             networks=["none"])))
+        self.refused_at_ok(form, "ai-net-router")
+        self.assertIn("ai-net-router", projects.find(projects.load(), "osint").networks)
 
     def test_a_promoted_lead_has_no_name_field(self):
         form = self.win.act("new_project")
         form.source["promote"].set_active(True)
         self.assertFalse(form.lead_name.get_sensitive())
         self.assertEqual(form.origin.get_active_id(), gm.hubs_own_qubes(self.win.fleet, HUB)[0])
+
+    def test_a_re_entered_lead_brings_its_slot_and_members(self):
+        # The migration's step 4: a 1.x lead and member still wear p05's
+        # badges, with no record. The form offers only such a lead, and the
+        # project comes back in p05 with both as they are.
+        a = self.app
+        a.vm("ai-old-lead", template=a.domains["ai-debian-13"], netvm=None, power="Halted",
+             tags={"ai-managed", "qmcp-lead", "qmcp-lead-p05"})
+        a.vm("ai-old-w1", template=a.domains["ai-debian-13"], netvm=None, power="Halted",
+             tags={"ai-managed", "qmcp-proj-p05"})
+        # One blocked or held is not offered (the command refuses both).
+        a.vm("zz-old-blk", netvm=None, tags={"ai-managed", "qmcp-lead", "qmcp-lead-p06", "qmcp-blocked"})
+        a.vm("zz-old-hld", netvm=None, tags={"ai-managed", "qmcp-lead", "qmcp-lead-p07", "qmcp-quarantine"})
+        self.win.refresh()
+        self.assertEqual(gm.existing_leads(self.win.fleet, self.win.project_rows), ["ai-old-lead"])
+        for n in ("zz-old-blk", "zz-old-hld"):
+            a.domains[n].tags.clear()
+        self.win.refresh()
+        form = self.win.act("new_project")
+        form.label_entry.set_text("old")
+        form.source["existing"].set_active(True)
+        self.assertFalse(form.lead_name.get_sensitive())
+        self.assertEqual(form.origin.get_active_id(), "ai-old-lead")
+        form.nets["none"].set_active(True)
+        form.quota.set_text("5G")
+        form.update()
+        self.assertEqual(form.argv(), gm.create_project("old", "existing", "ai-old-lead",
+                                                        networks=["none"], quota="5G"))
+        self.submit(form)
+        p = projects.find(projects.load(), "old")
+        self.assertEqual((p.slot, p.lead), ("p05", "ai-old-lead"))
+        self.assertEqual(set(self.app.domains["ai-old-w1"].tags), {"ai-managed", "qmcp-proj-p05"})
+        self.assertEqual(gm.existing_leads(self.win.fleet, self.win.project_rows), [])
+        # A lead change never re-enters, and the builder refuses it.
+        with self.assertRaises(gm.FormError):
+            gm.change_lead("old", "existing", "ai-old-lead")
+        self.assertNotIn("existing", self.gui.LeadForm.SOURCES and dict(self.gui.LeadForm.SOURCES))
 
     def test_edit_sends_only_what_changed(self):
         self.select("project:p01")
@@ -4572,83 +3456,31 @@ class Widgets(GuiBase):
         self.submit(form)
         self.assertLessEqual({"ai-managed", "qmcp-guarded"}, self.tags("ai-work"))
 
-    def test_add_and_manage_refuse_before_ok_what_the_command_refuses(self):
+    def test_add_and_manage_run_and_show_what_the_command_refuses(self):
         a = self.app
         self.routers()                                           # sys-ai-net provides network
         a.vm("stray-dump", template=a.domains["debian-13"], tags={"ai-dump"}, netvm=None)
         a.vm("ai-ref", template=a.domains["ai-debian-13"], tags={"ai-managed", "qmcp-guarded"},
              netvm=a.domains["sys-firewall"])
         self.win.refresh()
-
-        def refused(argv):
-            result = self.runner.execute(argv)
-            self.assertEqual(result.rc, 1, result.out)
-            return result.err.strip().split(": ", 1)[1]
-        for name, managed in (("sys-ai-net", True), ("personal", False), ("stray-dump", False)):
+        for name, managed, words in (("sys-ai-net", True, "gateways are always guarded"),
+                                     ("personal", False, "not an enrolled gateway"),
+                                     ("stray-dump", False, "drop box")):
             with self.subTest(name):
                 form = self.win.act("add_to_ai_space")
                 form.qube.set_active_id(name)
                 (form.managed if managed else form.guarded).set_active(True)
                 form.update()
-                self.assertFalse(form.ok.get_sensitive())
-                self.assertEqual(form.error.get_text(),
-                                 refused(gm.role("manage" if managed else "guard", name)))
-                form.destroy()
+                self.refused_at_ok(form, words)
         self.select("qube:ai-ref")
-        form = self.win.act("manage")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertEqual(form.error.get_text(), refused(gm.role("manage", "ai-ref")))
-        # The control: one the command takes is not refused.
+        self.refused_at_ok(self.win.act("manage"), "not an enrolled gateway")
+        self.assertIn("qmcp-guarded", self.tags("ai-ref"))
+        # The control: one the command takes runs.
         form = self.win.act("add_to_ai_space")
         form.qube.set_active_id("sys-ai-net")
         form.guarded.set_active(True)
         form.update()
-        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
-
-    def test_a_held_gateway_is_refused_by_both_gateway_forms(self):
-        from qmcp import core
-        self.routers()
-        self.assertEqual(self.runner.execute(gm.enroll_gateway("sys-ai-tor")).rc, 0)
-        self.win.refresh()
-        self.gateway_select("sys-ai-tor")
-        form = self.win.act("change_gateway")
-        form.label_entry.set_text("x")
-        form.argv()                                         # the positive: not held
-        self.app.domains["sys-ai-tor"].tags.add(core.QUARANTINE)
-        self.win.refresh()
-        self.gateway_select("sys-ai-tor")
-        form = self.win.act("change_gateway")
-        form.label_entry.set_text("x")
-        with self.assertRaisesRegex(gm.FormError, "held for your review"):
-            form.argv()
-        row = dict(next(r for r in self.win.fleet if r["name"] == "sys-ai-tor"))
-        self.assertIn("held for your review", gm._enroll_why(row, HUB))
-
-    def test_a_label_shown_escaped_is_never_sent_with_its_escapes(self):
-        self.routers()
-        label = 'say "hi" C:\\x'
-        self.assertEqual(self.runner.execute(gm.enroll_gateway("sys-ai-tor", label=label)).rc, 0)
-        self.win.refresh()
-        self.gateway_select("sys-ai-tor")
-        form = self.win.act("change_gateway")
-        self.assertEqual(form.label_entry.get_text(), "")       # never the escaped text
-        form.label_entry.set_text(label + "!")
-        self.assertEqual(form.argv()[-2:], ["--label", label + "!"])
         self.submit(form)
-        self.assertEqual(gateways.load()["sys-ai-tor"].label, label + "!")
-        self.win.refresh()
-        self.gateway_select("sys-ai-tor")
-        form = self.win.act("change_gateway")
-        self.assertFalse(form.ok.get_sensitive())                # nothing changed yet
-        form.clear_label.set_active(True)
-        self.assertEqual(form.argv()[-2:], ["--label", ""])
-        form.label_entry.set_text("Tor")
-        self.assertFalse(form.ok.get_sensitive())                # one or the other
-        form.destroy()
-        # A label the field shows as it is is put in it, as before.
-        self.gateway_select("ai-net-router")
-        self.assertEqual(self.win.act("change_gateway").label_entry.get_text(),
-                         gateways.load()["ai-net-router"].label or "")
 
     def test_delete_shows_the_commands_own_plan_first(self):
         self.select("project:p02")
@@ -4664,37 +3496,27 @@ class Widgets(GuiBase):
         self.assertIsNone(projects.find(projects.load(), "other"))
         self.assertNotIn("project:p02", [r[0] for r in self.rows(self.win.store)])
 
-    def test_normal_mode_unblocks_badges_left_from_anonymous_mode(self):
-        a = self.app
-        for name in ("ai-hubq", "ai-osint-w1"):
-            a.domains[name].tags.update({projects.BLOCKED, projects.STOPPED})
-        self.win.refresh()
-        self.assertEqual(self.win.settings.get("mode"), "normal")
-        for name in ("ai-hubq", "ai-osint-w1"):
-            self.select(f"qube:{name}")
-            self.assertIn("unblock", self.sensitive())
-        self.select("qube:ai-osint-w2")                          # nothing on it to take off
-        self.assertNotIn("unblock", self.sensitive())
-        self.select("qube:ai-hubq")
-        form = self.win.act("unblock")
-        self.assertEqual(form.argv()[-2:], ["unblock", "p00"])
-        self.assertIn("Normal mode", form.intro.get_text())
-        self.submit(form)
-        for name in ("ai-hubq", "ai-osint-w1"):
-            self.assertFalse({projects.BLOCKED, projects.STOPPED} & set(a.domains[name].tags), name)
-        self.select("qube:ai-hubq")
-        self.assertNotIn("unblock", self.sensitive())
+    def sink_out_of_sight(self, key="other"):
+        recs = projects.load()
+        p = projects.find(recs, key)
+        p.dump = "removed-sink"
+        projects.save(recs)
 
-    def test_unblock_is_never_offered_for_an_anonymous_projects_qube_without_a_verdict(self):
-        rec = self.anonymous()
-        a = self.app
-        a.domains[rec.lead].tags.update({projects.BLOCKED})
-        tree = self.tree()
-        node = next(n for n in gm.walk(tree) if n.key == f"qube:{rec.lead}")
-        self.assertTrue(gm.stopped_qube(node.data))
-        self.assertIsNone(gm.leftover_block(node, {r["slot"]: r for r in
-                                                   self.read_json("project", "list", "--json")},
-                                            "normal"))
+    def test_a_removed_sink_is_forgotten_only_through_its_own_plan(self):
+        self.sink_out_of_sight()
+        self.select("project:p02")
+        self.win.act("delete_project")
+        self.assertEqual(self.runner.calls[-1], gm.delete_plan("other"))
+        form = self.win.last_form
+        self.assertEqual(form.argv(), gm.delete_plan("other", sink_removed=True))
+        self.assertIn("Only if you removed it", form.warning.get_text())
+        form.response(Gtk.ResponseType.OK)                      # the plan: a read
+        self.assertIsNotNone(projects.find(projects.load(), "other"))
+        form = self.win.last_form
+        self.assertEqual(form.argv(), gm.delete_project("other", sink_removed=True))
+        self.assertIn("removed-sink", form.intro.get_text())
+        self.submit(form)
+        self.assertIsNone(projects.find(projects.load(), "other"))
 
     def test_one_command_at_a_time(self):
         self.runner.hold = True
@@ -4757,8 +3579,8 @@ class Widgets(GuiBase):
         self.assertIn("delete_project", self.sensitive())
 
     def test_a_read_that_acts_is_never_killed(self):
-        # The gate badges and kills, and check runs it: cut off at the window's
-        # timeout, a stop would end half-way. Every other read is killed.
+        # The gate holds restored qubes, and check runs it: cut off at the
+        # window's timeout, a hold would end half-way. Every other read is killed.
         self.runner.calls.clear(), self.runner.kills.clear()
         self.win.refresh()
         kills = {tuple(c): k for c, k in zip(self.runner.calls, self.runner.kills)}
@@ -4812,7 +3634,7 @@ class Widgets(GuiBase):
         self.win.act("guard").response(Gtk.ResponseType.OK)
         self.runner.release()                                   # the change; its refresh starts
         self.assertFalse(self.win.fresh)
-        writes = lambda: [c for c in self.runner.calls if c[:2] == list(gm.SUDO)]  # noqa: E731
+        writes = self.runner.writes
         before = writes()
         form.response(Gtk.ResponseType.OK)
         self.assertIn("a refresh is running", form.error.get_text())
@@ -4825,24 +3647,17 @@ class Widgets(GuiBase):
         self.release_all()
         self.runner.hold = False
 
-    def test_remove_is_refused_before_ok_where_the_view_shows_the_command_refuses(self):
-        # The form refuses Remove where the view already shows the command's
-        # refusal (a guarded template, a gateway), in the command's words, and
-        # leaves it on for a worker, which the command removes.
+    def test_remove_runs_and_shows_what_the_command_refuses(self):
+        # Remove of a guarded template or a gateway: OK runs the command, which
+        # refuses in its words and removes nothing; a worker's Remove is on too.
         for key in ("qube:ai-tpl-g", "qube:ai-net-router"):
             self.select(key)
             self.assertIn("revoke", self.sensitive(), key)
             name = self.win.node().data["name"]
             form = self.win.act("revoke")
             form.remove.set_active(True)
-            self.assertFalse(form.ok.get_sensitive(), key)
-            self.assertIn("qmcp removes no guarded qube or gateway", form.error.get_text())
-            result = self.runner.execute(gm.role("revoke", name, remove=True))
-            self.assertEqual(result.rc, 1)
-            self.assertIn("qmcp removes no guarded qube or gateway", result.err)
-            form.remove.set_active(False)                       # a plain revoke stays on
-            self.assertTrue(form.ok.get_sensitive(), key)
-            form.destroy()
+            self.refused_at_ok(form, "qmcp removes no guarded qube or gateway")
+            self.assertIn(name, {v.name for v in self.app.domains})
         self.select("qube:ai-osint-w1")
         form = self.win.act("revoke")
         form.remove.set_active(True)
@@ -4867,7 +3682,7 @@ class Widgets(GuiBase):
         self.assertEqual(self.sensitive(), {"revoke"})
         self.select("qube:ai-gw-unbadged")                      # refused on a revoked qube
         self.assertEqual(self.sensitive(), {"guard"})
-        writes = lambda: [c for c in self.runner.calls if c[:2] == list(gm.SUDO)]  # noqa: E731
+        writes = self.runner.writes
         before = writes()
         edit.response(Gtk.ResponseType.OK)
         self.assertIn("a refresh is running", edit.error.get_text())
@@ -4936,8 +3751,8 @@ class Widgets(GuiBase):
         self.select("qube:ai-tpl-g")
         self.submit(self.win.act("manage"))
         by_call = list(zip(self.runner.calls, self.runner.timeouts))
-        writes = [t for c, t in by_call if c[:2] == list(gm.SUDO)]
-        reads = [t for c, t in by_call if c[:2] != list(gm.SUDO)]
+        writes = [t for c, t in by_call if c[:3] == [gm.QMCP, "manage", "ai-tpl-g"]]
+        reads = [t for c, t in by_call if c[:3] != [gm.QMCP, "manage", "ai-tpl-g"]]
         self.assertEqual(writes, [None])
         self.assertTrue(reads and all(t == self.gui.READ_TIMEOUT_S for t in reads))
 
@@ -4976,7 +3791,7 @@ class Widgets(GuiBase):
         # The parity test proves each builder can make every option; this one
         # proves the forms make them, by filling each form every way.
         parser = cli.build_parser()
-        argvs = list(gm.READS.values()) + [gm.AUDIT_VERIFY]
+        argvs = list(gm.READS.values())
         # The Audit tab's Caller chooser makes `audit tail --caller`.
         self.win.refresh()
         n = len(self.runner.calls)
@@ -4986,19 +3801,22 @@ class Widgets(GuiBase):
         model_qube(self.app)                    # a qube the hub set up to serve a model
         # A qube to add, on no network: on one not enrolled, Add refuses before OK.
         self.app.domains["personal"].netvm = None
+        # A 1.x lead with no record, for --lead-existing.
+        self.app.vm("ai-old-lead", template=self.app.domains["ai-debian-13"], netvm=None,
+                    power="Halted", tags={"ai-managed", "qmcp-lead", "qmcp-lead-p09"})
         self.win.refresh()
         rows = self.win.fleet
 
         gws = self.win.gateways
 
         def project(source, origin, name):
-            f = self.gui.ProjectForm(self.win, rows, gws, HUB)
+            f = self.gui.ProjectForm(self.win, rows, gws, HUB, project_rows=self.win.project_rows)
             f.label_entry.set_text("newp")
             f.source[source].set_active(True)
             f.origin.set_active_id(origin)
             if name:
                 f.lead_name.set_text(name)
-            if source == "promote":             # it keeps its own network (none), or takes none
+            if source in ("promote", "existing"):   # it keeps its own network (none), or takes none
                 f.lead_netvm.set_active_id("none")
             else:
                 f.lead_netvm.set_active_id("ai-net-router")
@@ -5009,20 +3827,13 @@ class Widgets(GuiBase):
             f.dump.set_active(True)
             return f
         forms = [project("template", "ai-debian-13", "ai-newp-boss"),
-                 project("clone", "ai-work2", "ai-newp-boss"), project("promote", "ai-work2", None)]
+                 project("clone", "ai-work2", "ai-newp-boss"), project("promote", "ai-work2", None),
+                 project("existing", "ai-old-lead", None)]
         forms[0].standalone.set_active(True)            # a standalone lead from the template
         f = project("template", "ai-debian-13", None)    # its model a self-hosted qube
         f.model.set_text("")
         f.model_kind["qube"].set_active(True)
         f.model_qube.set_active_id(MODEL)
-        forms.append(f)
-        f = self.gui.ProjectForm(self.win, rows, gws, HUB)  # anonymous, seen by the hub, a note
-        f.anonymous.set_active(True)
-        f.hub_sees.set_active(True)
-        f.note.set_text("-a note")
-        f.origin.set_active_id("ai-tpl-g")
-        f.nets["none"].set_active(True)
-        f.quota.set_text("1G")
         forms.append(f)
         self.select("project:p01")
         record = self.win.node().data
@@ -5052,28 +3863,10 @@ class Widgets(GuiBase):
         f.model_kind["qube"].set_active(True)
         f.model_qube.set_active_id(MODEL)
         forms.append(f)
-        # The registry: enroll a router, change one, remove one no project uses.
+        # The operator's routers, enrolled by their tag: no form writes them.
         self.routers()
-        self.assertEqual(self.runner.execute(gm.enroll_gateway("sys-ai-net")).rc, 0)
         self.win.refresh()
         rows, gws = self.win.fleet, self.win.gateways
-        f = self.gui.EnrollForm(self.win, rows, gws, HUB)
-        f.qube.set_active_id("sys-ai-tor")
-        f.anonymising.set_active(True)
-        f.updates.set_active(True)
-        f.label_entry.set_text("Tor")
-        forms.append(f)
-        f = self.gui.GatewayForm(self.win, next(r for r in gws if r["name"] == "ai-net-router"))
-        f.anonymising.set_active_id("yes")
-        f.updates.set_active(True)
-        f.label_entry.set_text("clearnet")
-        forms.append(f)
-        # The mark and the updates tick taken off an anonymising gateway no project uses.
-        f = self.gui.GatewayForm(self.win, {"name": "sys-ai-tor", "anonymising": True,
-                                            "updates": True, "upstream": "sys-whonix",
-                                            "recorded_upstream": "sys-whonix"})
-        f.anonymising.set_active_id("no")
-        forms.append(f)
         f = self.gui.DumpForm(self.win, "other", "other-dump")
         f.sink_name.set_text("other-sink")
         forms.append(f)
@@ -5092,18 +3885,11 @@ class Widgets(GuiBase):
         f.remove.set_active(True)
         forms.append(f)
         for kind in ("managed", "guarded"):
-            f = self.gui.AddForm(self.win, rows, HUB, [], gws)
+            f = self.gui.AddForm(self.win, rows, HUB, [])
             f.qube.set_active_id("personal")
             getattr(f, kind).set_active(True)
             forms.append(f)
-        # The window on a guarded qube: the firewall half is the one option a
-        # form has to be able to make, since the command keys its own policy
-        # lines on the second badge.
-        f = self.gui.OpenForm(self.win, self.node("qube:ai-tpl-g").data)
-        f.firewall.set_active(True)
-        forms.append(f)
-        # The Settings tab's: every part changed, an export to a named file and
-        # one to the command's default, and an import as a fresh install has it.
+        # The Settings tab's: every part changed.
         f = self.gui.SettingsForm(self.win, self.win.settings, gws)
         f.pool_cap.set_text("2000G")
         f.private_cap.set_text("30G")
@@ -5113,42 +3899,22 @@ class Widgets(GuiBase):
             f = self.gui.SettingsForm(self.win, self.win.settings, gws)
             f.keep_days.set_text(keep)
             forms.append(f)
-        # A project's audit log, every way: from the record's disk, then back.
-        for old, new in (("disk", "ram"), ("disk", "off"), ("ram", "disk")):
-            f = self.gui.AuditModeForm(self.win, "osint", dict(record, audit=old))
-            f.mode.set_active_id(new)
-            forms.append(f)
-        f = self.gui.ExportForm(self.win)
-        f.file.set_text(str(self.tmp / "qmcp-export.json"))
-        forms.append(f)
-        forms.append(self.gui.ExportForm(self.win))
-        f = self.gui.ImportForm(self.win, {}, [])
-        f.file.set_text(str(self.tmp / "qmcp-export.json"))
-        forms.append(f)
-        # Any template, from the Check tab's list: here one outside AI space.
-        f = self.gui.PrepareForm(self.win, rows)
-        f.qube.set_active_id("debian-13")
+        # The one-time setup, both caps.
+        f = self.gui.SetupForm(self.win, {})
+        f.pool_cap.set_text("2000G")
+        f.private_cap.set_text("30G")
         forms.append(f)
         for argv in forms:
             self.one_line(argv)
             argvs.append(argv.argv())
             argv.destroy()
-        # Seal shows only while a badge is on, so put one on and refresh: the
-        # buttons come from the badges the rulebook routes on, as the tree does.
-        self.app.domains["ai-dvm-g"].tags.add("qmcp-open")
-        self.win.refresh()
-        for ident in ("manage", "guard", "open", "seal", "remove_lead", "rotate"):
+        for ident in ("manage", "guard", "remove_lead", "rotate"):
             self.select({"manage": "qube:ai-tpl-g", "guard": "qube:ai-work2",
-                         "open": "qube:ai-tpl-g", "seal": "qube:ai-dvm-g",
                          "remove_lead": "project:p01", "rotate": "project:p01"}[ident])
             form = self.win.act(ident)
             self.one_line(form)
             argvs.append(form.argv())
             form.destroy()
-        self.gateway_select("sys-ai-net")
-        form = self.win.act("remove_gateway")
-        argvs.append(form.argv())
-        form.destroy()
         # A lead's firewall: the read when its project is selected, then each form.
         self.select("qube:ai-work2")
         self.runner.calls.clear()
@@ -5168,6 +3934,12 @@ class Widgets(GuiBase):
         self.win.act("delete_project")
         argvs.append(self.runner.calls[-1])                     # the plan, a read
         argvs.append(self.win.last_form.argv())                 # the delete itself
+        self.win.last_form.destroy()
+        self.sink_out_of_sight()                                # the removed-sink path
+        self.win.act("delete_project")
+        self.win.last_form.response(Gtk.ResponseType.OK)
+        argvs.append(self.win.last_form.argv())
+        self.win.last_form.destroy()
         self.runner.calls.clear()
         self.propose("delete")                                  # it needs the second tick
         argvs.append(self.runner.calls[-1])                     # the show, a read
@@ -5176,27 +3948,8 @@ class Widgets(GuiBase):
             form = self.win.act(ident)
             argvs.append(form.argv())
             form.destroy()
-        # Unblock: an anonymous project the gate stopped, and finds sound again.
-        p = self.anonymous()
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-firewall"]
-        self.win.refresh()                                  # the gate stops it
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-whonix"]
-        self.win.refresh()                                  # sound again, still stopped
-        self.select(f"project:{p.slot}")
-        form = self.win.act("unblock")
-        self.one_line(form)
-        argvs.append(form.argv())
-        form.destroy()
-        # Normal mode: the badges anonymous mode left on a qube of p00.
-        self.app.domains["ai-hubq"].tags.add(projects.BLOCKED)
-        self.win.refresh()
-        self.select("qube:ai-hubq")
-        form = self.win.act("unblock")
-        self.one_line(form)
-        argvs.append(form.argv())
-        form.destroy()
         # A qube back from a backup, accepted or rejected from its row and with
-        # every other held one from the Check tab; a template prepared from its row.
+        # every other held one from the Check tab.
         self.came_back("ai-back")
         self.win.refresh()
         for ident in ("accept_restored", "reject_restored"):
@@ -5205,17 +3958,7 @@ class Widgets(GuiBase):
             self.one_line(form)
             argvs.append(form.argv())
             form.destroy()
-        for ident, key in (("accept_all_restored", None), ("prepare", "qube:ai-debian-13")):
-            if key:
-                self.select(key)
-            form = self.win.act(ident)
-            self.one_line(form)
-            argvs.append(form.argv())
-            form.destroy()
-        # Packages into a template, from its row, by the names typed.
-        self.select("qube:ai-tpl-g")
-        form = self.win.act("packages")
-        form.packages.set_text("curl jq")
+        form = self.win.act("accept_all_restored")
         self.one_line(form)
         argvs.append(form.argv())
         form.destroy()
@@ -5226,52 +3969,27 @@ class Widgets(GuiBase):
         missing = {k for k in cli_keys(parser) - covered if not any(k[:len(e)] == e for e in exempt)}
         self.assertEqual(missing, set(), "a form cannot make these")
 
-    def test_the_light_says_a_window_is_open(self):
-        """Drawn on the dev box, the light read a plain GREEN while a guarded
-        qube was open, though the Open form's own text promised it would show
-        amber. A warning the operator must act on within hours is not one to
-        leave behind a tab."""
+    def test_the_light_says_the_checks_result(self):
         green = {"result": "GREEN", "findings": [
-            {"status": "pass", "check": "open windows", "detail": "no guarded qube is open"}]}
+            {"status": "pass", "check": "passes", "detail": "every unit runs"}]}
         self.assertEqual(gm.light_text(green), "qmcp check: GREEN")
-        self.assertEqual(gm.open_window_note(green), "")
-        opened = {"result": "GREEN", "findings": [
-            {"status": "warn", "check": "open windows",
-             "detail": "open to the hub: ai-tpl-g (14 min left)"}]}
-        self.assertEqual(gm.light_text(opened), f"qmcp check: GREEN — {gm.OPEN_NOTE}")
-        self.assertTrue(gm.open_window_note(opened))
-        # A failure is still a failure, and says so first.
-        bad = {"result": "FAILED", "findings": opened["findings"]}
+        bad = {"result": "FAILED", "findings": green["findings"]}
         self.assertTrue(gm.light_text(bad).startswith("qmcp check: FAILED"))
         self.assertEqual(gm.light_text(None), "qmcp check: UNKNOWN")
 
-    def test_the_details_pane_reads_a_window_as_a_person_does(self):
-        """Drawn on the dev box before this was wired, the pane showed the
-        command's own answer — "899" — where a person reads a duration, and
-        "-" for a sealed qube. A helper that formats it is no use until the
-        pane calls it."""
-        for value, want in ((899, "14 min left"), (30, "30 s left"), (None, "sealed")):
-            self.assertEqual(str(gm.field_text("open", value)), want)
-        self.assertIn("ran out", str(gm.field_text("open", -5)))
-        self.assertIn("qmcp check fails", str(gm.field_text("open", gm.UNREADABLE)))
-        # And through the pane itself, on a row as `qmcp list --json` gives it.
-        node = self.node("qube:ai-tpl-g")
-        node.data["open"] = 899
-        rows = dict(gm.details(node, {}))
-        self.assertEqual(str(rows.get("Open window")), "14 min left")
-
-    def test_keeping_the_old_lead_asks_for_a_new_name_first(self):
-        # Checklist step 9, 2026-10-02: the form ran, and the command refused the
-        # default name the kept lead still had. The form now says so before OK.
+    def test_keeping_the_old_lead_under_the_default_name_is_the_commands_refusal(self):
+        # Checklist step 9, 2026-10-02: the command refuses the default name
+        # the kept lead still has; OK runs it and its report says so.
         self.select("project:p01")
         form = self.win.act("change_lead")
         form.source["template"].set_active(True)
         form.origin.set_active_id("ai-debian-13")
         form.old_lead.set_active_id("keep")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn(f"keeps the name {LEAD}", form.error.get_text())
-        form.lead_name.set_text("boss")
-        self.assertTrue(form.ok.get_sensitive())
+        self.refused_at_ok(form, f"keeps the name {LEAD}")
+        self.assertEqual(projects.find(projects.load(), "osint").lead, LEAD)
+        self.select("project:p01")
+        form = self.win.act("change_lead")
+        form.old_lead.set_active_id("keep")
         form.source["promote"].set_active(True)               # a promoted lead keeps its own name
         form.origin.set_active_id("ai-work2")
         self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
@@ -5343,51 +4061,25 @@ class Widgets(GuiBase):
         self.assertIn("Every qube this plan says it removes is removed",
                       self.win.last_form.warning.get_text())
 
-    def test_the_move_form_shows_whether_the_network_fits(self):
-        # Checklist step 8, 2026-10-02: a qube on another network was refused only
-        # after OK. The form now shows the qube's network beside the project's list.
-        self.select("qube:ai-work")                              # on ai-net-router
-        form = self.win.act("move")
-        form.target.set_active_id("other")                      # other takes only none
-        info = form.netinfo.get_text()
-        self.assertIn("ai-work is on ai-net-router; other takes qubes on: none.", info)
-        self.assertIn("will refuse it", info)
-        form.target.set_active_id("osint")
-        self.assertNotIn("refuse", form.netinfo.get_text())
-        form.target.set_active_id("p00")
-        self.assertIn("take any network", form.netinfo.get_text())
-
-    def test_the_move_form_refuses_a_running_qube_before_ok(self):
+    def test_moving_a_running_qube_across_slots_is_the_commands_refusal(self):
         # The command moves a qube across slots only shut down and never kills
-        # it; the form says so before OK. Between p00 and no slot it moves.
+        # it; OK runs it and its report says so.
         self.select("qube:ai-work")                              # running, in no slot
         form = self.win.act("move")
         form.target.set_active_id("osint")
         form.update()
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("only when shut down, and it is Running", form.error.get_text())
-        self.assertIn("qvm-shutdown ai-work", form.error.get_text())
-        form.target.set_active_id("p00")
-        form.update()
-        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
-        form.destroy()
-        self.app.domains["ai-work"].shutdown()
-        self.win.refresh()
-        self.select("qube:ai-work")
-        form = self.win.act("move")
-        form.target.set_active_id("osint")
-        form.update()
-        self.assertNotIn("shut down", form.error.get_text())
+        self.refused_at_ok(form, "only when shut down")
+        self.assertNotIn("qmcp-proj-p01", self.tags("ai-work"))
 
-    def test_a_lead_form_refuses_to_promote_a_running_qube_before_ok(self):
+    def test_promoting_a_running_qube_is_the_commands_refusal(self):
         self.select("project:p01")
         form = self.win.act("change_lead")
         form.old_lead.set_active_id("remove")
         form.source["promote"].set_active(True)
         form.origin.set_active_id("ai-work")                    # running
         form.update()
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("into a lead's place only when shut down", form.error.get_text())
+        self.refused_at_ok(form, "only when shut down")
+        self.assertEqual(projects.find(projects.load(), "osint").lead, LEAD)
 
     def test_revoke_says_it_leaves_ai_space(self):
         self.select("qube:ai-work")
@@ -5395,26 +4087,32 @@ class Widgets(GuiBase):
         intro = form.intro.get_text()
         self.assertIn("out of AI space", intro)
         self.assertIn("not removed", intro)
+        # 2.0: qmcp-guarded stays, qmcp no longer sees it, and coming back is
+        # the operator's step in dom0; a refused remove leaves it revoked.
+        self.assertIn("qmcp-guarded, which stays", intro)
+        self.assertIn("qmcp no longer sees it", intro)
+        self.assertIn("a step you take in dom0", intro)
+        self.assertIn("leaves it revoked and killed", intro)
 
     def test_the_audit_pane_says_whose_calls_it_shows(self):
         buf = self.win.audit_detail.get_buffer()
         text = lambda: buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)  # noqa: E731
         self.assertIn("Nothing on the install's audit log yet", text())
         self.assertIn("every command of yours that changes something", text())
-        self.assertIn("(caller operator)", self.win.verify_label.get_text())
-        self.assertNotIn("not on", self.win.verify_label.get_text() + text())
-        # The operator's own commands are on the audit chain, as caller operator.
+        self.assertIn("(caller operator)", self.win.audit_label.get_text())
+        self.assertNotIn("not on", self.win.audit_label.get_text() + text())
+        # The operator's own commands are on the audit log, as caller operator.
         self.select("qube:ai-tpl-g")
         self.submit(self.win.act("manage"))
         newest = self.rows(self.win.audit_store)[0]
-        self.assertEqual((newest[3], newest[4]), ("operator", "qmcp manage"))
+        self.assertEqual((newest[2], newest[3]), ("operator", "qmcp manage"))
         self.submit(self.win.act("rotate"))
         self.assertIn("This log starts at a rotation", text())
-        self.assertIn("--path /var/log/", text())
-        self.assertEqual(self.rows(self.win.audit_store)[0][3], "operator")
+        self.assertIn(f"--path {os.path.dirname(audit.LOG_PATH)}/", text())
+        self.assertEqual(self.rows(self.win.audit_store)[0][2], "operator")
 
     def test_a_failed_refresh_keeps_the_whole_previous_view(self):
-        # From the M2b release gate: after one good read, a failed project read
+        # After one good read, a failed project read once
         # judged the fresh fleet against old records. Now a refresh is whole.
         before = [r[0] for r in self.rows(self.win.store)]
         self.runner.execute(gm.create_project("late", "template", "ai-debian-13",
@@ -5429,9 +4127,25 @@ class Widgets(GuiBase):
         self.assertIn("qube:ai-late-lead", self.win.nodes)
         self.assertEqual(self.win.nodes["qube:ai-late-lead"].data["role"], "lead")
 
+    def test_a_restore_check_that_could_not_run_turns_changes_off(self):
+        # Every refresh runs the restore check first; a run that raised is no
+        # refresh, so the bar must not say "Up to date" with every change on.
+        # Driven through the real `qmcp gate --json`.
+        self.win.refresh()
+        self.assertTrue(self.win.complete)
+        self.assertEqual(self.win.status.get_text(), "Up to date")
+        with mock.patch.object(restored, "hold", side_effect=RuntimeError("qubesd")):
+            self.win.refresh()
+        self.assertFalse(self.win.complete)
+        self.assertIn("the restore check could not run", self.win.status.get_text())
+        self.assertNotIn("Up to date", self.win.status.get_text())
+        self.assertEqual(self.sensitive(), set())
+        self.win.refresh()
+        self.assertTrue(self.win.complete)
+
     def test_an_unreadable_audit_log_is_a_failed_read_not_an_empty_one(self):
         log = pathlib.Path(audit.LOG_PATH)
-        log.write_text('{"seq": 1}\n')
+        log.write_text('{"caller": "operator"}\n')
         os.chmod(log, 0)
         self.addCleanup(os.chmod, log, 0o600)
         if os.access(log, os.R_OK):
@@ -5450,13 +4164,6 @@ class Widgets(GuiBase):
         self.win.act("delete_project")
         plan = [t for c, t in zip(self.runner.calls, self.runner.timeouts) if c == gm.delete_plan("other")]
         self.assertEqual(plan, [self.gui.READ_TIMEOUT_S])
-
-    def test_verify(self):
-        self.win.verify()
-        self.assertTrue(self.win.verify_label.get_text().startswith("chain OK"))
-        pathlib.Path(audit.LOG_PATH).write_text('{"seq": 1, "hash": "x"}\n')
-        self.win.verify()
-        self.assertIn("BROKEN", self.win.verify_label.get_text())
 
     # ------------------------------------------------------------------ proposals
 
@@ -5502,7 +4209,7 @@ class Widgets(GuiBase):
         self.assertEqual(answered, len(gm.READS) + 1)             # the reads, then the re-show
         title, result = self.reports[-1]
         self.assertEqual((title, result.argv, result.rc), (f"Accept proposal {reply['id']}", argv, 0))
-        self.assertEqual(argv[:2], list(gm.SUDO))
+        self.assertEqual(argv[:3], [gm.QMCP, "proposal", "accept"])
         self.assertIn(f"proposal {reply['id']}: accepted", result.out)
         p = projects.find(projects.load(), "newp")
         self.assertEqual((p.lead, p.networks, p.quota), ("ai-newp-lead", ("ai-net-router",), 5 * GiB))
@@ -5517,11 +4224,10 @@ class Widgets(GuiBase):
                              calls)
 
     def test_the_settings_tab_wraps_a_long_value(self):
-        # Drawn on the dev box (2026-10-09): the mode's line ran off the right
-        # edge and the note under it too, behind a sideways scrollbar. Measured
-        # as laid out: the grid is no wider than the scrolled part showing it.
+        # Drawn on a test machine: a long line ran off the right edge and the note
+        # under it too, behind a sideways scrollbar. Measured as laid out: the
+        # grid is no wider than the scrolled part showing it.
         Gtk = self.gui.Gtk
-        pathlib.Path(core.MODE_PATH).write_text("anonymous\n")
         self.win.refresh()
         nb = self.win.notebook
         nb.set_current_page(next(i for i in range(nb.get_n_pages())
@@ -5535,26 +4241,15 @@ class Widgets(GuiBase):
         sw = self.win.settings_scroll
         grid = self.win.settings_grid
         row = next(i for i in range(len(grid.get_children()) // 2)
-                   if grid.get_child_at(0, i).get_text() == "Mode (fixed at install)")
+                   if grid.get_child_at(0, i).get_text() == "Audit log (/etc/qmcp/audit-mode)")
         value = grid.get_child_at(1, row)
         try:
-            self.assertEqual(value.get_text(), gm.MODE_TEXT["anonymous"])
+            self.assertEqual(value.get_text(), gm.AUDIT_MODE_TEXT["disk"])
             self.assertGreater(sw.get_allocated_width(), 100)         # it was laid out
             self.assertLessEqual(grid.get_allocated_width(), sw.get_allocated_width())
             self.assertGreater(value.get_layout().get_line_count(), 1)  # it wrapped
         finally:
             self.win.hide()
-
-    def test_the_move_form_says_a_qube_with_no_network_fits_anywhere(self):
-        # Drawn on the dev box: it said the command would refuse a qube with no
-        # network for a project that does not list none. The command takes it.
-        self.select("qube:ai-work2")                       # no network
-        form = self.win.act("move")
-        form.target.set_active_id("osint")
-        self.assertIn("has no network: any project takes it", form.netinfo.get_text())
-        form.destroy()
-        report = fleet.move(self.app, "ai-work2", "osint", confirm=True)
-        self.assertIn("ai-work2: p01", report)
 
     def test_the_second_tick_and_ok_stay_on_the_screen(self):
         # A shared model qube's reasons are long (the operator's click-through,
@@ -5615,32 +4310,23 @@ class Widgets(GuiBase):
             form.get_title(), adj.get_upper(), adj.get_page_size(), room)
 
     def test_a_form_opens_tall_enough_for_what_it_says(self):
-        # On the dev box (2026-10-08) forms opened shorter than their scrolled
-        # part: a line of the intro cut in half, a row sliced, a hidden project's
-        # red paragraph below the fold. Up to the screen's room it all shows; only
-        # beyond that does it scroll. Also after a change makes a refusal longer.
-        p = self.anonymous()
+        # On a test machine forms opened shorter than their scrolled part: a line
+        # of the intro cut in half, a row sliced, a red paragraph below the
+        # fold. Up to the screen's room it all shows; only beyond that does it
+        # scroll. Also after a change makes a refusal longer.
         model_qube(self.app)
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-firewall"]
         self.win.refresh()
-        self.select(f"project:{p.slot}")
         for ident, change in (
-                ("unblock", None),
                 ("set_model_qube", None),
                 ("change_lead", None),
                 ("edit_project", None),
                 ("add_to_ai_space", None)):
-            self.select(f"project:{p.slot}")
+            self.select("project:p01")
             form = self.win.act(ident)
             self.assertIsNotNone(form, ident)
             ok, why = self.shown_whole(form, change)
             self.assertTrue(ok, why)
             form.destroy()
-        self.gateway_select("ai-net-tor")
-        form = self.win.act("change_gateway")
-        ok, why = self.shown_whole(form, lambda f: f.anonymising.set_active_id("no"))
-        self.assertTrue(ok, why)
-        form.destroy()
 
     def test_accept_is_off_until_the_tick_when_reasons_exist(self):
         reply = self.propose("delete", project="other")
@@ -5694,7 +4380,7 @@ class Widgets(GuiBase):
         form = self.win.act("accept_proposal")
         path = pathlib.Path(proposals.PROPOSALS_DIR) / f"{reply['id']:06d}.json"
         record = json.loads(path.read_text())
-        record["proposal"]["networks"] = ["none"]               # still a proposal dom0 could store
+        record["proposal"]["networks"] = ["none"]               # still a proposal qmcp-mgmt could store
         path.write_bytes(proposals.canonical(record))
         result = self.submit(form, ok=False)
         self.assertIn("its fingerprint differs", result.err)
@@ -5764,12 +4450,12 @@ class Widgets(GuiBase):
         # A refresh starts with the form open. While it reads, OK refuses...
         self.runner.hold = True
         self.win.refresh()
-        writes = lambda: [c for c in self.runner.calls if c[:2] == list(gm.SUDO)]  # noqa: E731
+        writes = self.runner.writes
         before = writes()
         form.response(Gtk.ResponseType.OK)
         self.assertIn("the proposal changed since this form opened", form.error.get_text())
         self.assertFalse(form.ok.get_sensitive())
-        # ...and once the lead has changed under it, from a dom0 terminal, the
+        # ...and once the lead has changed under it, from a terminal in qmcp-mgmt, the
         # re-show reads other reasons: OK still runs nothing.
         self.assertEqual(self.runner.execute(gm.change_lead("other", "clone", "ai-work2",
                                                             "ai-other-l2", None, True)).rc, 0)
@@ -5836,7 +4522,7 @@ class Widgets(GuiBase):
 
     def test_one_proposal_command_at_a_time(self):
         first = self.submit_proposal("create")
-        second = self.submit_proposal("dump")
+        second = self.submit_proposal("room")
         self.win.refresh()
         self.select_proposal(first["id"])
         form = self.win.act("accept_proposal")
@@ -5962,35 +4648,24 @@ class Widgets(GuiBase):
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
 
     def test_the_gateways_tab(self):
-        self.routers()
         self.win.refresh()
         rows = self.rows(self.win.gateway_store)
         self.assertEqual([r[0] for r in rows], ["ai-net-router"])
         self.assertEqual(rows[0][1:], gm.gateway_cells(self.gateways()[0]))
-        self.assertEqual(self.registry(), {"enroll_gateway"})              # nothing selected
         self.gateway_select("ai-net-router")
-        self.assertEqual(self.registry(), {"enroll_gateway", "change_gateway", "remove_gateway"})
         pane = self.grid(self.win.gateway_details)
         self.assertEqual(list(pane), [h for _, h in gm.GATEWAY_FIELDS])
         self.assertEqual(pane["Problem"], "none: AI space may use it")
         self.assertEqual(self.grid(self.win.settings_grid)["Gateways enrolled"], "1")
-        # Enroll: the form offers every qube that provides network and is not
-        # enrolled, and refuses what the command would, where it can see why.
-        form = self.win.act("enroll_gateway")
-        self.assertIsNone(form.qube.get_active_id())
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertNotIn("ai-net-router", [row[1] for row in form.qube.get_model()])
-        form.qube.set_active_id("ai-gw-unbadged")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("is in AI space without qmcp-guarded", form.error.get_text())
-        form.qube.set_active_id("sys-ai-tor")
-        form.anonymising.set_active(True)
-        form.label_entry.set_text("Tor, CH")
-        self.assertEqual(form.argv(), gm.enroll_gateway("sys-ai-tor", True, "Tor, CH"))
-        self.submit(form)
-        self.assertEqual(gateways.load()["sys-ai-tor"].label, "Tor, CH")
-        self.assertEqual([r[0] for r in self.rows(self.win.gateway_store)], ["ai-net-router", "sys-ai-tor"])
-        self.assertEqual(self.grid(self.win.settings_grid)["Gateways enrolled"], "2")
+        # The operator's tags enroll them; the tab only reads.
+        self.routers()
+        self.win.refresh()
+        self.assertEqual([r[0] for r in self.rows(self.win.gateway_store)],
+                         ["ai-net-router", "sys-ai-net", "sys-ai-tor", "sys-whonix"])
+        self.assertEqual(self.grid(self.win.settings_grid)["Gateways enrolled"], "4")
+        # A Whonix gateway itself is enrolled by its tag and marked not usable.
+        whonix = next(r for r in self.rows(self.win.gateway_store) if r[0] == "sys-whonix")
+        self.assertTrue(whonix[-1].startswith("NOT USABLE: is a Whonix gateway"), whonix)
         # A router behind a Whonix gateway is marked on its row and beside its fields.
         tor = next(r for r in self.rows(self.win.gateway_store) if r[0] == "sys-ai-tor")
         self.assertEqual(tor[-1], MARK)
@@ -5999,51 +4674,29 @@ class Widgets(GuiBase):
         self.assertTrue(self.win.gateway_warning.get_style_context().has_class("qmcp-note"))
         self.assertTrue(self.grid(self.win.gateway_details)["Its upstream ignores its firewall rules"]
                         .startswith("yes: " + MARK))
-        # Change: only what changed is sent.
-        form = self.win.act("change_gateway")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertEqual(form.error.get_text(), "nothing changed")
-        form.anonymising.set_active_id("no")
-        self.assertEqual(form.argv(), gm.change_gateway("sys-ai-tor", anonymising=False))
-        form.label_entry.set_text("Tor")
-        self.submit(form)
-        g = gateways.load()["sys-ai-tor"]
-        self.assertEqual((g.anonymising, g.label), (False, "Tor"))
-        # Remove: the form refuses one still in use, in the command's words; it
-        # removes authority, never a qube, so no red line.
-        self.gateway_select("ai-net-router")
-        form = self.win.act("remove_gateway")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("'ai-net-router' is in use: projects ['osint']", form.error.get_text())
-        self.assertEqual(form.warning.get_text(), "")
-        form.destroy()
-        self.gateway_select("sys-ai-tor")
-        result = self.submit(self.win.act("remove_gateway"))
-        self.assertEqual(result.argv, gm.remove_gateway("sys-ai-tor"))
-        self.assertNotIn("sys-ai-tor", gateways.load())
-        self.assertEqual([r[0] for r in self.rows(self.win.gateway_store)], ["ai-net-router"])
+        # Its tag taken off in dom0: gone from the tab at the next read.
+        self.app.domains["sys-ai-tor"].tags.discard(core.USE_TAG)
+        self.win.refresh()
+        self.assertEqual([r[0] for r in self.rows(self.win.gateway_store)],
+                         ["ai-net-router", "sys-ai-net", "sys-whonix"])
         self.assertIsNone(self.win.gateway_selected)
-        self.assertEqual(self.registry(), {"enroll_gateway"})
         for row in self.rows(self.win.gateway_store):
             for cell in row[1:]:
                 self.assertTrue(cell.isascii() and "\n" not in cell, cell)
 
-    def test_a_failed_registry_read_turns_changes_off(self):
-        self.assertIsNone(self.win.act("change_gateway"))       # nothing selected: no form
-        self.assertIsNone(self.win.act("remove_gateway"))
+    def test_a_failed_gateway_read_turns_changes_off(self):
         self.gateway_select("ai-net-router")
-        pathlib.Path(gateways.GATEWAYS_PATH).write_text("{")
+        self.app.fail.add("tag.List:sys-firewall")      # it may wear qmcp-use: no list
         self.win.refresh()
         self.assertFalse(self.win.complete)
         self.assertIn("gateway list --json failed", self.win.status.get_text())
-        self.assertEqual((self.sensitive(), self.registry()), (set(), set()))
+        self.assertEqual(self.sensitive(), set())
         self.assertEqual([r[0] for r in self.rows(self.win.gateway_store)], ["ai-net-router"])  # last good
-        for ident in ("enroll_gateway", "change_gateway", "remove_gateway"):
-            self.assertIsNone(self.win.act(ident), ident)       # no form opens while changes are off
 
-    def test_the_edit_form_refuses_a_network_that_is_not_enrolled(self):
-        # Listed before the registry existed (an upgrade), or removed from it since.
+    def test_the_edit_form_runs_a_network_that_is_not_enrolled_and_shows_the_refusal(self):
+        # On a project's list while enrolled; its qmcp-use taken off since.
         self.routers()
+        self.app.domains["sys-ai-net"].tags.discard(core.USE_TAG)
         doc = json.loads(pathlib.Path(projects.PROJECTS_PATH).read_text())
         doc["slots"]["p02"]["networks"] = [None, "sys-ai-net"]
         self.write_records(doc)
@@ -6054,25 +4707,21 @@ class Widgets(GuiBase):
         form.quota.set_text("11G")
         self.assertTrue(form.ok.get_sensitive(), form.error.get_text())   # networks unchanged
         form.default_net.set_active_id("sys-ai-net")
-        self.assertFalse(form.ok.get_sensitive())
-        why = "'sys-ai-net' is not an enrolled gateway (qmcp gateway enroll sys-ai-net)"
-        self.assertEqual(form.error.get_text(), why)
-        result = self.runner.execute(gm.edit_project("other", networks=["sys-ai-net", "none"]))
-        self.assertEqual(result.rc, 1)
-        self.assertIn(why, result.err)                          # the command's refusal
+        why = ("'sys-ai-net' is not an enrolled gateway (in dom0: qvm-tags sys-ai-net add "
+               "qmcp-use, on a qube that provides network)")
+        self.refused_at_ok(form, why)                           # OK runs; the command refuses
+        self.select("project:p02")
+        form = self.win.act("edit_project")
+        form.quota.set_text("11G")
         form.nets["sys-ai-net"].set_active(False)               # off the list: no worker is on it
         self.assertEqual(form.argv(), gm.edit_project("other", networks=["none"], quota="11G"))
         self.submit(form)
         self.assertEqual(projects.find(projects.load(), "other").networks, (None,))
 
     def test_a_refusal_takes_the_commands_line_never_one_below_it(self):
-        # The 0.9.21 click-through: ticking a gateway that no longer qualifies
-        # emptied the line under "Runs:" and put the reason one line lower, in
-        # the command's own style, where it reads as the command.
-        self.routers()
-        self.assertEqual(self.runner.execute(gm.enroll_gateway("sys-ai-net")).rc, 0)
-        self.app.domains["debian-13"].features.pop("qubes-firewall")
-        self.win.refresh()
+        # The 0.9.21 click-through: a refusal emptied the line under "Runs:"
+        # and put the reason one line lower, in the command's own style, where
+        # it reads as the command.
         form = self.win.act("new_project")
         self.one_line(form, ok=False)                           # empty: no label yet
         form.label_entry.set_text("newp")
@@ -6080,85 +4729,70 @@ class Widgets(GuiBase):
         form.nets["none"].set_active(True)
         self.one_line(form)
         command = form.preview.get_text()
-        self.assertTrue(command.startswith("/usr/bin/sudo -n "), command)
-        form.nets["sys-ai-net"].set_active(True)
+        self.assertTrue(command.startswith(f"{gm.QMCP} project create "), command)
+        form.label_entry.set_text("")                           # a field missing
         self.one_line(form, ok=False)
-        self.assertTrue(form.error.get_text().startswith("'sys-ai-net' is enrolled but not usable: "))
+        self.assertTrue(form.error.get_text())
         self.assertEqual(form.preview.get_text(), "")           # no command left behind
-        form.nets["sys-ai-net"].set_active(False)
+        form.label_entry.set_text("newp")
         self.one_line(form)
         self.assertEqual((form.preview.get_text(), form.error.get_text()), (command, ""))
         form.destroy()
 
-    def test_the_forms_refuse_a_gateway_that_no_longer_qualifies(self):
+    def test_the_forms_run_a_gateway_that_no_longer_qualifies_and_show_the_refusal(self):
         # Enrolled and on other's list while it qualified; then its template
-        # lost Qubes' firewall marker.
+        # lost Qubes' firewall marker. The forms mark it; OK runs the command,
+        # which refuses it, and the report says why.
         self.routers()
-        self.assertEqual(self.runner.execute(gm.enroll_gateway("sys-ai-net")).rc, 0)
         self.assertEqual(self.runner.execute(gm.edit_project("other", networks=["none",
                                                                                 "sys-ai-net"])).rc, 0)
         self.app.domains["debian-13"].features.pop("qubes-firewall")
         self.win.refresh()
         problem = next(r for r in self.win.gateways if r["name"] == "sys-ai-net")["problem"]
         why = f"'sys-ai-net' is enrolled but not usable: {problem}"
-        # A new project: as a worker network, or as the lead's.
         form = self.win.act("new_project")
         form.label_entry.set_text("newp")
         form.quota.set_text("1G")
         form.nets["none"].set_active(True)
-        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
         self.assertTrue(form.nets["sys-ai-net"].get_label().startswith("sys-ai-net (NOT USABLE: "))
         form.nets["sys-ai-net"].set_active(True)
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertEqual(form.error.get_text(), why)
-        form.nets["sys-ai-net"].set_active(False)
-        form.lead_netvm.set_active_id("sys-ai-net")
-        form.model.set_text("api.anthropic.com:443")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertEqual(form.error.get_text(), why)
-        form.destroy()
-        # Editing other: the quota alone changes, the list keeping it does not,
-        # and taking it off the list does.
+        self.assertIn(why, self.submit(form, ok=False).err)
+        self.assertIsNone(projects.find(projects.load(), "newp"))
+        # Editing other: the list keeping it is refused; taking it off is not.
         self.select("project:p02")
         form = self.win.act("edit_project")
         form.quota.set_text("11G")
-        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
         form.default_net.set_active_id("sys-ai-net")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertEqual(form.error.get_text(), why)
+        self.assertIn(why, self.submit(form, ok=False).err)
+        self.select("project:p02")
+        form = self.win.act("edit_project")
         form.nets["sys-ai-net"].set_active(False)
-        self.assertEqual(form.argv(), gm.edit_project("other", networks=["none"], quota="11G"))
+        self.assertEqual(form.argv(), gm.edit_project("other", networks=["none"]))
         self.submit(form)
         self.assertEqual(projects.find(projects.load(), "other").networks, (None,))
-        # A new lead on it, from the change-lead form.
-        self.select("project:p02")
-        form = self.win.act("change_lead")
-        form.lead_name.set_text("l2")
-        form.old_lead.set_active_id("keep")
-        form.lead_netvm.set_active_id("sys-ai-net")
-        form.model.set_text("api.anthropic.com:443")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertEqual(form.error.get_text(), why)
-        form.destroy()
 
     def test_the_project_forms_offer_the_enrolled_gateways_marked(self):
         self.routers()
         self.enroll("sys-firewall")          # by hand: no qubes-firewall marker, so not usable
         self.win.refresh()
         form = self.win.act("new_project")
-        self.assertEqual(list(form.nets), ["none", "ai-net-router", "sys-firewall"])
+        enrolled = ["ai-net-router", "sys-ai-net", "sys-ai-tor", "sys-firewall", "sys-whonix"]
+        self.assertEqual(list(form.nets), ["none"] + enrolled)
         labels = {n: cb.get_label() for n, cb in form.nets.items()}
         self.assertEqual(labels["ai-net-router"], "ai-net-router")
         self.assertTrue(labels["sys-firewall"].startswith("sys-firewall (NOT USABLE: "))
+        self.assertTrue(labels["sys-whonix"].startswith("sys-whonix (NOT USABLE: "))
         self.assertEqual([row[1] for row in form.lead_netvm.get_model()],
-                         ["", "none", "ai-net-router", "sys-firewall"])
+                         ["", "none"] + enrolled)
         form.destroy()
         self.select("project:p01")
         form = self.win.act("edit_project")
-        self.assertEqual(set(form.nets), {"none", "ai-net-router", "sys-firewall"})
+        self.assertEqual(set(form.nets), {"none"} | set(enrolled))
         form.destroy()
 
     def test_a_lead_with_a_network_needs_its_model(self):
+        # The line under the fields says what the lead's network asks of the
+        # model; whether it has one is the command's to judge when OK runs it.
         form = self.win.act("new_project")
         form.label_entry.set_text("newp")
         form.nets["none"].set_active(True)
@@ -6166,14 +4800,13 @@ class Widgets(GuiBase):
         self.assertTrue(form.ok.get_sensitive(), form.error.get_text())    # no network, no model
         self.assertIn("will have no network", form.lead_info.get_text())
         form.model.set_text("api.anthropic.com:443")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("reaches no model endpoint", form.error.get_text())
+        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())    # the command judges
         form.lead_netvm.set_active_id("ai-net-router")
         self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
         self.assertIn("will be on ai-net-router", form.lead_info.get_text())
         form.model.set_text("")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("needs its model endpoint", form.error.get_text())
+        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
+        self.assertNotIn("--model", form.argv())
         form.model.set_text("api.anthropic.com:443")
         self.assertEqual(form.argv(), gm.create_project(
             "newp", "template", "ai-debian-13", None, "ai-net-router", [], ["none"], "5G", False,
@@ -6200,9 +4833,8 @@ class Widgets(GuiBase):
         form.origin.set_active_id("ai-hubq")
         form.nets["none"].set_active(True)
         form.quota.set_text("1G")
-        self.assertIn("needs its model endpoint", form.error.get_text())
         self.assertIn("will be on ai-net-router", form.lead_info.get_text())
-        form.destroy()
+        self.refused_at_ok(form, "needs its model endpoint")
 
     def test_the_lead_form_says_what_happens_to_the_old_leads_network(self):
         self.app.domains[OTHER_LEAD].netvm = self.app.domains["ai-net-router"]   # other lists none only
@@ -6229,8 +4861,6 @@ class Widgets(GuiBase):
         form.add_old.set_active(True)
         # A network for the new lead, and other has no model on record.
         form.lead_netvm.set_active_id("ai-net-router")
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("needs its model endpoint", form.error.get_text())
         self.assertIn("The project has no model on record", form.lead_info.get_text())
         form.model.set_text("api.anthropic.com:443")
         self.assertEqual(form.argv(), gm.change_lead("other", "clone", "ai-work2", "ai-other-l2",
@@ -6296,39 +4926,28 @@ class Widgets(GuiBase):
         lines = [r for r in self.win.audit_rows if r.get("service") == "qmcp project firewall"]
         self.assertEqual([r["caller"] for r in lines], ["operator"] * 3)
 
-    def test_set_lead_model_is_off_for_a_lead_with_no_network(self):
+    def test_set_lead_model_runs_and_shows_the_commands_refusal(self):
+        # A lead with no network takes no model endpoint: the window offers
+        # Set lead model, OK runs the command, and its report shows the
+        # command's refusal; nothing changes.
         why = (f"{OTHER_LEAD} has no network, so it reaches no model endpoint; set its rules, or "
                f"give the project a new lead on a network")
-        for key in ("project:p02", f"qube:{OTHER_LEAD}"):        # the project, and its lead's row
-            self.select(key)
-            self.assertIn("set_rules", self.sensitive())
-            self.assertNotIn("set_model", self.sensitive())
-            self.assertEqual(self.grid(self.win.details)["Set lead model"], f"off: {why}")
-            self.assertIsNone(self.win.act("set_model"))           # no form opens
-        # On a network, it is on, and the line saying why is gone.
-        self.app.domains[OTHER_LEAD].netvm = self.app.domains["ai-net-router"]
-        self.win.refresh()
         self.select("project:p02")
         self.assertIn("set_model", self.sensitive())
         self.assertNotIn("Set lead model", self.grid(self.win.details))
         form = self.win.act("set_model")
         form.model.set_text("api.anthropic.com:443")
-        self.assertTrue(form.ok.get_sensitive(), form.error.get_text())
-        # The lead loses its network while the form is open (the hub may clear
-        # a qube's network): after a refresh, OK refuses in the command's words,
-        # and runs nothing. The command refuses the same.
-        self.app.domains[OTHER_LEAD].netvm = None
-        self.win.refresh()
-        writes = lambda: [c for c in self.runner.calls if c[:2] == list(gm.SUDO)]  # noqa: E731
-        before = writes()
-        form.response(Gtk.ResponseType.OK)
-        self.assertEqual(writes(), before)
-        self.assertEqual(form.error.get_text(), why)
-        result = self.runner.execute(form.argv())
-        self.assertEqual(result.rc, 1)
+        result = self.submit(form, ok=False)
         self.assertIn(why, result.err)
         self.assertIsNone(projects.find(projects.load(), "other").model)
-        self.assertNotIn("set_model", self.sensitive())
+        # On a network, the same form succeeds.
+        self.app.domains[OTHER_LEAD].netvm = self.app.domains["ai-net-router"]
+        self.win.refresh()
+        self.select("project:p02")
+        form = self.win.act("set_model")
+        form.model.set_text("api.anthropic.com:443")
+        self.submit(form)
+        self.assertEqual(projects.find(projects.load(), "other").model, "api.anthropic.com:443")
 
     def test_a_failed_firewall_read_keeps_the_view_and_turns_its_buttons_off(self):
         fw = {"set_model", "set_rules", "accept_rules"}
@@ -6359,10 +4978,10 @@ class Widgets(GuiBase):
     def test_an_open_firewall_form_runs_nothing_once_the_view_reads_differently(self):
         self.select("project:p01")
         form = self.win.act("set_rules")
-        # The firewall changes from a dom0 terminal, and a refresh reads it.
+        # The firewall changes from a terminal in qmcp-mgmt, and a refresh reads it.
         self.assertEqual(self.runner.execute(gm.set_lead_model("osint", "api.anthropic.com:443")).rc, 0)
         self.win.refresh()
-        writes = lambda: [c for c in self.runner.calls if c[:2] == list(gm.SUDO)]  # noqa: E731
+        writes = self.runner.writes
         before = writes()
         form.response(Gtk.ResponseType.OK)
         self.assertEqual(writes(), before)
@@ -6397,11 +5016,6 @@ class Widgets(GuiBase):
         self.select("project:p01")
         self.submit(self.win.act("accept_rules"))
         self.assertNotIn("lead firewalls not accepted", checks())
-        self.assertEqual(checks()["lead firewalls"], "PASS")
-        self.app.domains[LEAD].__dict__["_firewall"] = ["action=drop"]     # by hand, in dom0
-        self.win.refresh()
-        self.assertEqual(checks()["lead firewalls"], "FAIL")
-        self.assertIn("accept_rules", self.sensitive())
 
     # ------------------------------------------------------------------ model qubes
 
@@ -6503,16 +5117,12 @@ class Widgets(GuiBase):
         self.submit(form)
         self.assertIsNone(self.app.domains[LEAD].netvm)
         self.assertIn("qmcp-model-p01", self.tags(MODEL))
-        # The view says the model is a qube, and why Set lead model is off.
+        # The view says the model is a qube; the command judges the rest.
         self.select("project:p01")
         details = self.grid(self.win.details)
         self.assertEqual(details["Lead's model qube"], MODEL)
         self.assertEqual(details["Model qube"], MODEL)
-        self.assertTrue(details["Set lead model"].startswith(f"off: the model of osint is the qube "
-                                                             f"{MODEL}"))
-        self.assertTrue(details["Lead rules"].startswith("Set lead rules and Accept current rules "
-                                                         "are off: the model of osint is the qube"))
-        self.assertFalse({"set_model", "set_rules", "accept_rules"} & self.sensitive())
+        self.assertNotIn("Lead rules", details)
         self.assertIn("set_model_qube", self.sensitive())
         # Taking it away: offered now, and nothing in red.
         form = self.win.act("set_model_qube")
@@ -6547,7 +5157,7 @@ class Widgets(GuiBase):
     def test_red_text_that_changed_after_the_form_opened_runs_nothing(self):
         model_qube(self.app)
         self.win.refresh()
-        writes = lambda: [c for c in self.runner.calls if c[:2] == list(gm.SUDO)]  # noqa: E731
+        writes = self.runner.writes
         # Opened on other, whose lead has no network: no red. Then it gets one.
         self.select("project:p02")
         form = self.win.act("set_model_qube")
@@ -6617,8 +5227,7 @@ class Widgets(GuiBase):
         form.model_kind["remote"].set_active(True)
         self.assertTrue(form.lead_netvm.get_sensitive())
         form.lead_netvm.set_active_id("ai-net-router")
-        self.one_line(form, ok=False)
-        self.assertIn("needs its model endpoint", form.error.get_text())
+        self.one_line(form)
         self.assertIn(f"a remote model replaces the project's model qube {MODEL}",
                       form.lead_info.get_text())
         form.model.set_text("api.anthropic.com:443")
@@ -6637,10 +5246,10 @@ class Widgets(GuiBase):
         details = self.grid(self.win.details)
         self.assertEqual(details["Role"], "model qube of p01")
         self.assertTrue(details["Maintenance"].startswith("guarded: the hub cannot operate it"))
-        # Open is the bounded form of this qube's maintenance window:
-        # Manage opens one that lasts until the operator remembers to Guard.
+        # Manage opens its maintenance window, which lasts until the operator
+        # Guards it again.
         self.assertEqual(self.sensitive() - {"new_project", "add_to_ai_space"},
-                         {"manage", "open", "revoke"})
+                         {"manage", "revoke"})
         form = self.win.act("manage")
         intro = form.intro.get_text()
         self.assertIn("this opens its maintenance window", intro)
@@ -6674,8 +5283,7 @@ class Widgets(GuiBase):
         self.assertEqual(node.data["attention"], "model_lead")
         self.assertEqual(self.win.nodes["ref:p02:lead"].cells[1], "lead (see Needs attention)")
         self.select("project:p02")
-        self.assertEqual(self.sensitive() & {"set_model", "set_rules", "accept_rules",
-                                             "set_model_qube"}, {"set_model_qube"})
+        self.assertIn("set_model_qube", self.sensitive())
         form = self.win.act("set_model_qube")
         self.assertEqual(dict((row[1], row[0]) for row in form.model_qube.get_model())[MODEL],
                          f"{MODEL} (guarded; p02's model qube now)")
@@ -6729,135 +5337,11 @@ class Widgets(GuiBase):
         self.assertFalse(form.ok.get_sensitive())               # no such name reaches the command
         form.destroy()
 
-    # ------------------------------------------------------------------ anonymous projects
-    def gate_select(self, slot):
-        def visit(model, path, it):
-            if model[it][0] == slot:
-                self.win.gate_list.get_selection().select_iter(it)
-                return True
-            return False
-        self.win.gate_store.foreach(visit)
-        self.assertEqual(self.win.gate_selected, slot)
-
-    def gate_on(self):
-        """The Anonymity tab's buttons that are on."""
-        return {k for k, b in self.win.gate_buttons.items() if b.get_sensitive()}
-
-    def gate_cells(self, slot):
-        row = next(r for r in self.rows(self.win.gate_store) if r[0] == slot)
-        return dict(zip([k for k, _ in gm.GATE_COLUMNS], row[1:]))
-
-    def test_anonymous_mode_in_the_window(self):
-        self.routers()
-        self.tor()
-        pathlib.Path(core.MODE_PATH).write_text("anonymous\n")
-        self.win.refresh()
-        self.assertTrue(self.grid(self.win.settings_grid)["Mode (fixed at install)"]
-                        .startswith("anonymous: every project is anonymous"))
-        # The hub is on clearnet and wears no qmcp-anon here: the refresh's gate
-        # run stops it, and the tab shows the hub's verdict with Unblock on.
-        cells = self.gate_cells("p00")
-        self.assertEqual((cells["label"], cells["kind"], cells["status"]),
-                         ("the hub", "the hub and the rest of AI space (anonymous mode)",
-                          "RED: not anonymous"))
-        self.assertIn(projects.BLOCKED, self.tags(HUB))
-        self.gate_select("p00")
-        self.assertIn("mcp-control", self.grid(self.win.gate_details)["Qubes in violation"])
-        self.assertEqual(self.gate_on(), {"gate_unblock"})
-        form = self.win.act("gate_unblock")
-        self.one_line(form, ok=False)
-        self.assertIn("the gate still finds the hub unsound", form.error.get_text())
-        form.destroy()
-        # Every project is anonymous: the tick is on and cannot come off.
-        form = self.gui.ProjectForm(self.win, self.win.fleet, self.win.gateways, HUB,
-                                    mode=self.win.settings.get("mode"))
-        self.assertTrue(form.anonymous.get_active())
-        self.assertFalse(form.anonymous.get_sensitive())
-        form.destroy()
-        # A clearnet gateway is refused, in the command's words.
-        form = self.gui.EnrollForm(self.win, self.win.fleet, self.win.gateways, HUB,
-                                   self.win.settings.get("mode"))
-        form.qube.set_active_id("sys-ai-net")
-        self.one_line(form, ok=False)
-        self.assertIn(fleet.MODE_CLEARNET, form.error.get_text())
-        form.anonymising.set_active(True)
-        form.updates.set_active(True)
-        self.one_line(form)
-        self.assertIn("--updates", form.argv())
-        form.destroy()
-
-    def test_the_anonymity_tab(self):
-        # No anonymous project: said in words, never only an empty list.
-        self.assertEqual(self.rows(self.win.gate_store), [])
-        self.assertEqual(self.win.gate_tab.get_text(), "Anonymity (0)")
-        self.assertIn("No anonymous project", self.win.gate_note.get_text())
-        p = self.anonymous(note="the tor one")
-        self.win.refresh()
-        self.assertEqual([r[0] for r in self.rows(self.win.gate_store)], [p.slot])
-        cells = self.gate_cells(p.slot)
-        self.assertEqual((cells["label"], cells["note"], cells["kind"], cells["status"],
-                          cells["blocked"], cells["fails"]),
-                         (p.label, "the tor one", "hidden", "green: sound", "no", "-"))
-        self.assertTrue(self.win.gate_note.get_text().startswith("Judged at "))
-        self.gate_select(p.slot)
-        self.assertEqual(list(self.grid(self.win.gate_details))[:3],
-                         ["Project", "Note (dom0 only)", "Slot"])
-        self.assertEqual((self.gate_on(), self.win.gate_warning.get_text()), (set(), ""))
-        # Its router moved to clearnet, outside qmcp: the refresh's own gate run stops it.
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-firewall"]
-        self.win.refresh()
-        self.assertIn(projects.BLOCKED, self.tags(p.lead))
-        cells = self.gate_cells(p.slot)
-        self.assertEqual((cells["status"], cells["blocked"], cells["fails"]),
-                         ("RED: not anonymous", "yes", "its networks"))
-        self.assertEqual(self.win.gate_tab.get_text(), "Anonymity (1)")
-        self.assertEqual(self.win.gate_selected, p.slot)                 # kept across a refresh
-        pane = self.grid(self.win.gate_details)
-        self.assertIn(f"{p.lead}: blocked", pane["What this run did"].split("\n"))
-        self.assertTrue(pane["What fails"].startswith("its networks: ai-net-tor is on sys-firewall"))
-        warning = self.win.gate_warning
-        self.assertTrue(warning.get_text().startswith("RED: not anonymous: its networks ("))
-        self.assertTrue(warning.get_style_context().has_class("qmcp-FAILED"))
-        # Unblock is on for a stopped project; its form says why the command refuses.
-        self.assertEqual(self.gate_on(), {"gate_unblock"})
-        form = self.win.act("gate_unblock")
-        self.one_line(form, ok=False)
-        self.assertIn(f"the gate still finds {p.label} unsound", form.error.get_text())
-        form.destroy()
-        # The Qubes tab marks it, and Unblock's form there refuses in the command's words.
-        role = [k for k, _ in gm.COLUMNS].index("role") + 1
-        tree = {r[0]: r for r in self.rows(self.win.store)}
-        self.assertIn("BLOCKED by the gate", tree[f"project:{p.slot}"][role])
-        self.assertIn("BLOCKED by the gate", tree[f"qube:{p.lead}"][role])
-        self.select(f"qube:{p.lead}")
-        self.assertIn("unblock", self.sensitive())
-        form = self.win.act("unblock")
-        self.one_line(form, ok=False)
-        self.assertIn(f"the gate still finds {p.label} unsound, so it stays blocked",
-                      form.error.get_text())
-        form.destroy()
-        # Put back: sound, still stopped. Unblock from the tab runs the command.
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-whonix"]
-        self.win.refresh()
-        self.assertEqual(self.gate_cells(p.slot)["status"], "green: sound")
-        self.assertEqual(self.win.gate_tab.get_text(), "Anonymity (1)")      # still stopped
-        self.assertEqual(self.gate_on(), {"gate_unblock"})
-        form = self.win.act("gate_unblock")
-        self.one_line(form)
-        self.assertEqual(form.argv(), gm.unblock_project(p.label))
-        self.assertIn("autostart stays off", form.intro.get_text())
-        self.submit(form)
-        self.assertNotIn(projects.BLOCKED, self.tags(p.lead))
-        self.assertEqual(self.gate_cells(p.slot)["blocked"], "no")
-        self.assertEqual((self.win.gate_tab.get_text(), self.gate_on()), ("Anonymity (0)", set()))
-        for row in self.rows(self.win.gate_store):
-            for cell in row[1:]:
-                self.assertTrue(cell.isascii() and "\n" not in cell, cell)
-
+    # ------------------------------------------------------------------ the restore gate
     def test_the_gate_runs_first_and_alone_so_the_reads_after_it_show_what_it_did(self):
         # On a real runner the reads answer in any order. The gate acts (the
-        # badge, the kill), so nothing else is read until it has answered: a
-        # list read beside it could show a project it just stopped as running.
+        # hold badge), so nothing else is read until it has answered: a list
+        # read beside it could show a qube it just held as not held.
         self.runner.hold = True
         self.win.refresh()
         self.assertEqual([c for c, _ in self.runner.held], [gm.READS["gate"]])
@@ -6868,278 +5352,6 @@ class Widgets(GuiBase):
         self.runner.hold = False
         self.assertTrue(self.win.complete)
         self.assertEqual(gm.FIRST_READS, ("gate",))
-
-    def test_a_failed_gate_read_keeps_the_last_verdicts_and_turns_changes_off(self):
-        p = self.anonymous()
-        self.win.refresh()
-        self.runner.fail.add(tuple(gm.READS["gate"]))
-        self.win.refresh()
-        self.assertFalse(self.win.complete)
-        self.assertEqual([r[0] for r in self.rows(self.win.gate_store)], [p.slot])   # last good
-        self.assertIn("did not answer on this refresh", self.win.gate_note.get_text())
-        self.assertIn("gate --json failed", self.win.status.get_text())
-        self.assertEqual((self.sensitive(), self.gate_on()), (set(), set()))
-        # The gate failing to read (another run held its lock) keeps Revoke on.
-        self.select("qube:ai-osint-w1")
-        self.assertEqual(self.sensitive(), {"revoke"})
-        # Never read: never "no anonymous project", and no project's status is guessed.
-        runner = CliRunner(self.app)
-        runner.fail.add(tuple(gm.READS["gate"]))
-        win = self.gui.Window(runner=runner, show_forms=False, report=lambda *a: None)
-        self.addCleanup(win.destroy)
-        win.refresh()
-        self.assertEqual(win.gate_tab.get_text(), "Anonymity (?)")
-        self.assertTrue(win.gate_note.get_text().startswith("The anonymity gate did not answer"))
-        self.assertNotIn("No anonymous project", win.gate_note.get_text())
-        self.assertEqual(self.rows(win.gate_store), [])
-        details = gm.details(win.nodes[f"project:{p.slot}"], win.project_rows, win.fleet,
-                             win.gate_view())
-        self.assertEqual(dict(details)["Anonymity gate"],
-                         "not known: the anonymity gate has not been read")
-
-    def test_the_new_project_form_for_an_anonymous_project(self):
-        self.tor()
-        self.win.refresh()
-        form = self.win.act("new_project")
-        form.label_entry.set_text("typed")
-        self.assertFalse(form.hub_sees.get_sensitive() or form.note.get_sensitive())
-        form.anonymous.set_active(True)
-        self.assertEqual((form.label_entry.get_text(), form.label_entry.get_sensitive()),
-                         ("", False))
-        self.assertEqual(form.label_entry.get_placeholder_text(), "picked by dom0 at random")
-        self.assertTrue(form.hub_sees.get_sensitive() and form.note.get_sensitive())
-        self.assertTrue(form.source["template"].get_active())
-        self.assertFalse(form.source["clone"].get_sensitive() or form.source["promote"].get_sensitive())
-        self.assertFalse(form.lead_name.get_sensitive())
-        self.assertEqual(form.lead_space.get_text(), "ai-<picked by dom0>-")
-        # The one red warning of a hidden project, the command's own; none for one the hub sees.
-        self.assertEqual(form.warning.get_text(), gm.hidden_warning())
-        self.assertTrue(form.warning.get_style_context().has_class("qmcp-FAILED"))
-        form.hub_sees.set_active(True)
-        self.assertEqual(form.warning.get_text(), "")
-        form.hub_sees.set_active(False)
-        # Refused where the fields show why, in the command's words (AnonModel compares them).
-        form.origin.set_active_id("ai-debian-13")              # a template the hub manages
-        form.nets["none"].set_active(True)
-        form.quota.set_text("1G")
-        self.one_line(form, ok=False)
-        self.assertIn("the lead's template 'ai-debian-13' is managed", form.error.get_text())
-        form.origin.set_active_id("ai-tpl-g")
-        self.one_line(form)
-        form.nets["ai-net-router"].set_active(True)
-        self.assertIn("'ai-net-router' is not an anonymising gateway", form.error.get_text())
-        form.nets["ai-net-router"].set_active(False)
-        form.templates["ai-debian-13"].set_active(True)
-        self.assertIn("the template 'ai-debian-13' is managed", form.error.get_text())
-        form.templates["ai-debian-13"].set_active(False)
-        form.note.set_text("x" * 81)
-        self.assertEqual(form.error.get_text(), projects.note_refusal("x" * 81))
-        # Marked anonymising in the form; behind Whonix, so its own rules do nothing upstream.
-        self.assertEqual(form.nets["ai-net-tor"].get_label(),
-                         f"ai-net-tor (anonymising; {MARK})")
-        form.nets["ai-net-tor"].set_active(True)
-        form.lead_netvm.set_active_id("ai-net-tor")
-        form.model.set_text("api.example.org:443")
-        form.note.set_text("osint, the Tor one")
-        self.one_line(form)
-        argv = form.argv()
-        self.assertEqual(argv[:6], [*gm.SUDO, gm.QMCP, "project", "create", "--anonymous"])
-        self.assertEqual(argv[argv.index("--note") + 1], "osint, the Tor one")
-        self.assertNotIn("--hub-sees", argv)
-        self.assertNotIn("--lead-name", argv)
-        result = self.submit(form)
-        self.assertIn(f"WARNING: {fleet.HIDDEN_WARNING}", result.out)
-        p = next(p for p in projects.load().values() if p.anonymous)
-        self.assertEqual((p.hidden, p.note, p.lead), (True, "osint, the Tor one",
-                                                      f"ai-{p.label}-lead"))
-        self.select(f"project:{p.slot}")
-        pane = self.grid(self.win.details)
-        self.assertEqual((pane["Anonymous"], pane["Hidden from the hub"], pane["Anonymity gate"]),
-                         ("yes", "yes", "green: sound"))
-        # Unticked, the typed label comes back, and nothing greyed out is sent.
-        form = self.win.act("new_project")
-        form.label_entry.set_text("typed")
-        form.anonymous.set_active(True)
-        form.hub_sees.set_active(True)
-        form.note.set_text("kept")
-        form.anonymous.set_active(False)
-        self.assertEqual(form.label_entry.get_text(), "typed")
-        self.assertFalse(form.hub_sees.get_active() or form.hub_sees.get_sensitive())
-        form.nets["none"].set_active(True)
-        form.quota.set_text("1G")
-        self.assertFalse({"--anonymous", "--hub-sees", "--note"} & set(form.argv()))
-
-    def test_a_hidden_project_sharing_a_router_is_warned_in_red(self):
-        self.anonymous(hub_sees=True)                    # another project on ai-net-tor
-        self.win.refresh()
-        form = self.win.act("new_project")
-        form.anonymous.set_active(True)
-        form.origin.set_active_id("ai-tpl-g")
-        form.nets["none"].set_active(True)
-        form.quota.set_text("1G")
-        self.assertEqual(form.warning.get_text(), gm.hidden_warning())
-        form.nets["ai-net-tor"].set_active(True)
-        self.assertEqual(form.warning.get_text().split("\n"),
-                         [gm.hidden_warning(), gm.shared_router_warning(["ai-net-tor"])])
-        form.hub_sees.set_active(True)                   # a visible one is warned about nothing
-        self.assertEqual(form.warning.get_text(), "")
-        form.hub_sees.set_active(False)
-        result = self.submit(form)
-        self.assertIn(f"WARNING: it shares ai-net-tor with another project or the hub: "
-                      f"{fleet.SHARED_ROUTER_WARNING}", result.out)
-        hidden = next(p for p in projects.load().values() if p.hidden)
-        self.select(f"project:{hidden.slot}")
-        self.assertEqual(self.grid(self.win.details)["Shares a router"],
-                         gm.shared_router_warning(["ai-net-tor"]))
-        # What the red text said is checked again at OK: the hub moved onto a
-        # router no project uses meanwhile, so it says something else now.
-        self.tor("ai-net-tor2")
-        self.win.refresh()
-        form = self.win.act("new_project")
-        form.anonymous.set_active(True)
-        form.origin.set_active_id("ai-tpl-g")
-        form.nets["ai-net-tor2"].set_active(True)
-        form.quota.set_text("1G")
-        self.assertEqual(form.warning.get_text(), gm.hidden_warning())
-        self.app.domains[HUB].netvm = self.app.domains["ai-net-tor2"]
-        self.win.refresh()
-        before = len(self.reports)
-        form.response(Gtk.ResponseType.OK)
-        self.assertEqual(len(self.reports), before)
-        self.assertIn("what this form says in red has changed", form.error.get_text())
-        form.destroy()
-        form = self.win.act("new_project")                 # opened again: it says so before OK
-        form.anonymous.set_active(True)
-        form.origin.set_active_id("ai-tpl-g")
-        form.nets["ai-net-tor2"].set_active(True)
-        self.assertEqual(form.warning.get_text().split("\n")[-1],
-                         gm.shared_router_warning(["ai-net-tor2"]))
-
-    def test_the_model_qube_form_of_a_hidden_project_warns_in_red(self):
-        p = self.anonymous()
-        model_qube(self.app)
-        self.win.refresh()
-        self.select(f"project:{p.slot}")
-        form = self.win.act("set_model_qube")
-        self.assertEqual(form.warning.get_text(), gm.hidden_warning())
-        self.assertTrue(form.warning.get_style_context().has_class("qmcp-FAILED"))
-        form.model_qube.set_active_id(MODEL)
-        lines = form.warning.get_text().split("\n")
-        self.assertTrue(lines[0].startswith(f"{p.lead} loses its network (ai-net-tor)"), lines)
-        self.assertEqual((lines[-1], lines.count(gm.hidden_warning())), (gm.hidden_warning(), 1))
-        form.destroy()
-        self.select("project:p01")                       # not hidden: no such warning
-        form = self.win.act("set_model_qube")
-        form.model_qube.set_active_id(MODEL)
-        self.assertNotIn(gm.hidden_warning(), form.warning.get_text())
-
-    def test_the_lead_and_edit_forms_of_an_anonymous_project(self):
-        p = self.anonymous()
-        self.win.refresh()
-        self.select(f"project:{p.slot}")
-        form = self.win.act("change_lead")
-        self.assertTrue(form.source["template"].get_active())
-        self.assertFalse(form.source["clone"].get_sensitive() or form.source["promote"].get_sensitive())
-        self.assertFalse(form.lead_name.get_sensitive())
-        self.assertIn("dom0 names it", form.intro.get_text())
-        form.origin.set_active_id("ai-debian-13")
-        form.old_lead.set_active_id("keep")
-        self.one_line(form, ok=False)
-        self.assertIn("the lead's template 'ai-debian-13' is managed", form.error.get_text())
-        form.origin.set_active_id("ai-tpl-g")
-        form.lead_netvm.set_active_id("ai-net-router")
-        self.assertIn("'ai-net-router' is not an anonymising gateway", form.error.get_text())
-        form.lead_netvm.set_active_id("ai-net-tor")
-        self.one_line(form)                               # kept: dom0 names the new one
-        self.assertNotIn("--lead-name", form.argv())
-        self.submit(form)
-        rec = projects.find(projects.load(), p.label)
-        self.assertEqual(rec.lead, f"ai-{p.label}-lead2")
-        self.assertIn(projects.member_badge(p.slot), self.tags(p.lead))   # kept as a worker
-        self.select(f"project:{p.slot}")
-        form = self.win.act("edit_project")
-        form.nets["ai-net-router"].set_active(True)
-        self.one_line(form, ok=False)
-        self.assertIn("'ai-net-router' is not an anonymising gateway", form.error.get_text())
-        form.nets["ai-net-router"].set_active(False)
-        form.templates["ai-debian-13"].set_active(True)
-        self.assertIn("the template 'ai-debian-13' is managed", form.error.get_text())
-
-    def test_the_gateway_forms_record_the_upstream(self):
-        p = self.anonymous()
-        self.win.refresh()
-        self.gateway_select("ai-net-tor")
-        pane = self.grid(self.win.gateway_details)
-        self.assertEqual(pane["Upstream recorded when marked anonymising"],
-                         "sys-whonix, where it is now")
-        form = self.win.act("change_gateway")
-        self.assertIn("records the network it is on now", form.intro.get_text())
-        self.assertTrue(form.remark.get_sensitive())
-        self.assertEqual(form.error.get_text(), "nothing changed")
-        form.remark.set_active(True)
-        self.assertEqual(form.argv(), gm.change_gateway("ai-net-tor", anonymising=True))
-        form.anonymising.set_active_id("no")
-        self.assertFalse(form.remark.get_sensitive() or form.remark.get_active())
-        self.one_line(form, ok=False)
-        self.assertIn(f"carries the anonymous project(s) {p.label}", form.error.get_text())
-        form.destroy()
-        # Moved on purpose, marked on its row, then marked again: the record follows.
-        self.app.vm("sys-vpn", provides_network=True, netvm=self.app.domains["sys-firewall"])
-        self.app.domains["ai-net-tor"].netvm = self.app.domains["sys-vpn"]
-        self.win.refresh()
-        row = next(r for r in self.rows(self.win.gateway_store) if r[0] == "ai-net-tor")
-        self.assertTrue(row[-1].startswith("MOVED: it is on sys-vpn, not on sys-whonix"))
-        self.gateway_select("ai-net-tor")
-        form = self.win.act("change_gateway")
-        form.remark.set_active(True)
-        self.submit(form)
-        self.assertEqual(gateways.load()["ai-net-tor"].upstream, "sys-vpn")
-        # Enroll: marking a router with no network anonymising is refused.
-        self.app.vm("sys-bare", provides_network=True, netvm=None,
-                    tags={"ai-managed", "qmcp-guarded"}, features={"qubes-firewall": "1"})
-        self.win.refresh()
-        form = self.win.act("enroll_gateway")
-        self.assertIn("records the network it is on now", form.intro.get_text())
-        form.qube.set_active_id("sys-bare")
-        self.one_line(form)
-        self.assertEqual(form.upstream.get_text(), "sys-bare is on no network now")
-        form.anonymising.set_active(True)
-        self.one_line(form, ok=False)
-        self.assertIn("'sys-bare' has no network of its own", form.error.get_text())
-
-    def test_a_move_into_or_out_of_an_anonymous_project_warns_and_needs_the_tick(self):
-        p = self.anonymous(hub_sees=True)
-        worker = f"ai-{p.label}-w1"
-        r = self.lcall("qmcp.SpawnAIManagedQube", {"name": worker, "template": "ai-tpl-g"},
-                       lead=p.lead)
-        self.assertTrue(r["ok"], r)
-        self.win.refresh()
-        self.select(f"qube:{worker}")
-        self.assertIn("move", self.sensitive())
-        form = self.win.act("move")
-        form.target.set_active_id("none")
-        self.assertIn(fleet.MOVE_PAST_WARNING, form.warning.get_text().lower())
-        self.assertFalse(form.ok.get_sensitive())                       # the tick first
-        form.confirm.set_active(True)
-        self.assertTrue(form.ok.get_sensitive())
-        self.assertEqual(form.argv(), gm.move(worker, "none", confirm=True))
-        form.destroy()
-        # Into one: offered and marked; the command still refuses what the gate
-        # would stop (here, a template the hub manages), and says so.
-        self.select("qube:ai-work2")
-        form = self.win.act("move")
-        self.assertIn(p.label, [row[1] for row in form.target.get_model()])
-        self.assertIn(f"{p.slot} {p.label}, anonymous", [row[0] for row in form.target.get_model()])
-        form.destroy()
-        result = self.runner.execute(gm.move("ai-work2", p.label, confirm=True))
-        self.assertIn("the anonymity gate would stop", result.err)
-        self.assertIn("ai-debian-13 is managed", result.err)
-        self.assertIn("nothing was moved", result.err)
-        # Without the tick the command refuses, with the same warning.
-        result = self.runner.execute(gm.move(worker, "none"))
-        self.assertIn(fleet.MOVE_PAST_WARNING, result.err)
-        self.assertEqual(self.runner.execute(gm.move(worker, "none", confirm=True)).rc, 0)
-        self.assertNotIn(projects.ANON, self.tags(worker))
 
     # ------------------------------------------------------------------ restored qubes, settings
 
@@ -7164,7 +5376,7 @@ class Widgets(GuiBase):
         self.assertTrue(details["Held for review"].startswith("yes: the rulebook refuses"))
         self.assertIn(("WARN", "restored qubes"),
                       {(r[1], r[2]) for r in self.rows(self.win.check_store)})
-        self.assertEqual(self.checks_on(), {"prepare_template", "accept_all_restored"})
+        self.assertEqual(self.checks_on(), {"accept_all_restored"})
         form = self.win.act("accept_restored")
         self.one_line(form)
         self.assertEqual(form.argv(), gm.restored_accept("ai-back"))
@@ -7176,7 +5388,7 @@ class Widgets(GuiBase):
         self.assertNotIn(core.QUARANTINE, self.tags("ai-back"))
         # Where its badges put it, a worker of p01; nothing is held now.
         self.assertIn("qube:ai-back", {c.key for c in self.win.nodes["project:p01"].children})
-        self.assertEqual(self.checks_on(), {"prepare_template"})
+        self.assertEqual(self.checks_on(), set())
 
     def test_accepting_badges_the_records_do_not_back_is_red_first(self):
         self.came_back("ai-rogue", tags=("ai-managed", "qmcp-lead", "qmcp-lead-p05"))
@@ -7191,11 +5403,13 @@ class Widgets(GuiBase):
         self.one_line(form)
         self.assertEqual(form.argv(), gm.restored_reject("ai-rogue"))
         self.assertEqual(form.warning.get_text(),
-                         "Every qmcp badge comes off ai-rogue: ai-managed, qmcp-lead, "
-                         "qmcp-lead-p05. It is out of AI space and every project afterwards.")
+                         "Every qmcp badge but qmcp-guarded comes off ai-rogue: ai-managed, qmcp-lead, "
+                         "qmcp-lead-p05. It is out of AI space and every project afterwards, "
+                         "and keeps qmcp-guarded.")
         self.submit(form)
         self.assertEqual({t for t in self.tags("ai-rogue")
-                          if t.startswith("qmcp-") or t in ("ai-managed", "ai-dump")}, set())
+                          if t.startswith("qmcp-") or t in ("ai-managed", "ai-dump")},
+                         {"qmcp-guarded"})
         self.assertNotIn("qube:ai-rogue", self.win.nodes)       # out of AI space
 
     def test_a_review_that_changed_after_its_form_opened_runs_nothing(self):
@@ -7211,20 +5425,6 @@ class Widgets(GuiBase):
         self.assertFalse(form.ok.get_sensitive())
         self.assertIn("review changed since this form opened", form.error.get_text())
         self.assertIn("ai-managed", self.tags("ai-back"))       # not rejected
-        form.destroy()
-
-    def test_a_prepare_whose_qube_changed_after_its_form_opened_runs_nothing(self):
-        self.services()
-        self.select("qube:ai-tpl-g")
-        form = self.win.act("prepare")
-        self.one_line(form)
-        self.app.domains["ai-tpl-g"].tags.add(projects.STOPPED)     # the gate stopped it meanwhile
-        self.win.refresh()
-        before = len(self.reports)
-        form.response(Gtk.ResponseType.OK)
-        self.assertEqual(len(self.reports), before)
-        self.assertIn("was stopped by the anonymity gate", form.error.get_text())
-        self.assertNotIn("qmcp-services", dict(self.app.domains["ai-tpl-g"].features))
         form.destroy()
 
     def test_accept_every_held_qube_from_the_check_tab(self):
@@ -7256,131 +5456,6 @@ class Widgets(GuiBase):
         self.assertEqual(self.win.nodes["qube:ai-rogue"].data["attention"], "lead")
         self.assertNotIn("accept_all_restored", self.checks_on())
 
-    def test_prepare_from_a_row_or_the_list(self):
-        from qmcp import inqube
-        self.services()
-        # The check's item for them is on the Check tab, beside Prepare a template.
-        self.assertIn("in-qube services", {r[2] for r in self.rows(self.win.check_store)})
-        self.select("qube:ai-debian-13")
-        self.assertIn("prepare", self.sensitive())
-        form = self.win.act("prepare")
-        self.one_line(form)
-        self.assertEqual(form.argv(), gm.prepare_template("ai-debian-13"))
-        intro = form.intro.get_text()
-        self.assertIn("A halted qube is started for this and shut down again after", intro)
-        self.assertTrue(intro.endswith("ai-debian-13 is halted: the command starts it for this "
-                                       "and shuts it down again after."))
-        result = self.submit(form)
-        self.assertIn("ai-debian-13: prepared", result.out)
-        version = inqube.installed_version()
-        self.assertEqual(dict.get(self.app.domains["ai-debian-13"].features, inqube.LABEL),
-                         version)
-        # The Check tab's list: the selection preselected, any template on it,
-        # one outside AI space too, which has no row in the tree.
-        self.select("qube:ai-tpl-g")
-        form = self.win.act("prepare_template")
-        self.assertEqual(form.qube.get_active_id(), "ai-tpl-g")
-        form.qube.set_active_id("debian-13")
-        self.one_line(form)
-        self.assertEqual(form.argv(), gm.prepare_template("debian-13"))
-        self.assertIn("debian-13 is halted", form.power.get_text())
-        self.submit(form)
-        self.assertEqual(dict.get(self.app.domains["debian-13"].features, inqube.LABEL), version)
-        # Nothing chosen, nothing runs; a held one is listed, and refused in the
-        # command's words, and its row offers no Prepare.
-        self.came_back("ai-tpl-back", tags=("ai-managed", "qmcp-guarded"), klass="TemplateVM")
-        self.win.refresh()
-        self.select("project:p01")
-        form = self.win.act("prepare_template")
-        self.assertIsNone(form.qube.get_active_id())
-        self.one_line(form, ok=False)
-        form.destroy()
-        self.select("qube:ai-tpl-back")
-        self.assertNotIn("prepare", self.sensitive())
-        form = self.win.act("prepare_template")
-        self.assertEqual(form.qube.get_active_id(), "ai-tpl-back")
-        self.one_line(form, ok=False)
-        self.assertEqual(form.error.get_text(), "'ai-tpl-back' is held for your review: accept "
-                                                "or reject it first (qmcp restored)")
-        form.destroy()
-
-    def test_install_packages_from_a_templates_row(self):
-        self.select("qube:ai-work")                             # an AppVM: its template's root
-        self.assertNotIn("packages", self.sensitive())
-        self.select("qube:ai-tpl-g")
-        self.assertIn("packages", self.sensitive())
-        form = self.win.act("packages")
-        self.assertEqual(form.get_title(), "Install packages into ai-tpl-g")
-        intro = form.intro.get_text()
-        self.assertEqual(intro, gm.INSTALL_INTRO)
-        for words in ("a package's exact name", "one name that fails refuses the whole install",
-                      "pacman -Sy, then -Su with the names", "and what they depend on",
-                      "each package and each dependency run as root",
-                      "read the names", "decides on the install's exit status alone",
-                      "the window waits for it", "stops waiting and reports a failed step",
-                      "the install may still be running"):
-            self.assertIn(words, intro)
-        self.assertEqual(form.power.get_text(), "ai-tpl-g is halted: the command starts it for "
-                                                "this and shuts it down again after.")
-        # Refused before OK in the command's words, and the line follows the names.
-        self.one_line(form, ok=False)
-        self.assertEqual(form.error.get_text(), "name 1 to 32 packages")
-        form.packages.set_text("curl sl-")
-        self.one_line(form, ok=False)
-        self.assertEqual(form.error.get_text(),
-                         "'sl-' ends in '-', which apt reads as removing the package")
-        form.packages.set_text("curl jq")
-        self.one_line(form)
-        self.assertEqual(form.preview.get_text(), "/usr/bin/sudo -n /usr/local/bin/qmcp template "
-                                                  "install ai-tpl-g curl jq")
-        self.runner.calls.clear()
-        self.runner.timeouts.clear()
-        result = self.submit(form)
-        # As shown, it ran, with no time limit: an install may take many minutes.
-        self.assertEqual((self.runner.calls[0], self.runner.timeouts[0]), (result.argv, None))
-        self.assertEqual(self.reports[-1][0], "Install packages")
-        self.assertIn("ai-tpl-g: installed with apt-get", result.out)
-        self.assertIn("\\u001b[31mred\\u202eevil", result.out)  # the template's words, escaped
-        self.assertEqual(self.app.domains["ai-tpl-g"].installed_packages(), ["curl", "jq"])
-        # A name its repositories do not have: refused inside it, nothing installed.
-        self.select("qube:ai-tpl-g")
-        form = self.win.act("packages")
-        form.packages.set_text("sl nosuch")
-        result = self.submit(form, ok=False)
-        self.assertIn("refused inside the template before anything was installed", result.out)
-        self.assertNotIn("sl", self.app.domains["ai-tpl-g"].installed_packages())
-
-    def test_a_refused_template_keeps_ok_off_whatever_is_typed(self):
-        self.app.vm("ai-tpl-paused", klass="TemplateVM", tags={"ai-managed"}, power="Paused")
-        self.win.refresh()
-        self.select("qube:ai-tpl-paused")
-        self.assertIn("packages", self.sensitive())
-        form = self.win.act("packages")
-        for text in ("", "curl"):
-            form.packages.set_text(text)
-            self.one_line(form, ok=False)
-            self.assertEqual(form.error.get_text(),
-                             "'ai-tpl-paused' is Paused: install while it runs or is halted")
-        form.destroy()
-
-    def test_an_install_whose_template_changed_after_its_form_opened_runs_nothing(self):
-        self.select("qube:ai-tpl-g")
-        form = self.win.act("packages")
-        form.packages.set_text("curl")
-        self.one_line(form)
-        self.app.domains["ai-tpl-g"].tags.add(projects.STOPPED)     # the gate stopped it meanwhile
-        self.win.refresh()
-        before = len(self.reports)
-        form.response(Gtk.ResponseType.OK)
-        self.assertEqual(len(self.reports), before)
-        self.assertFalse(form.ok.get_sensitive())
-        self.assertIn("was stopped by the anonymity gate", form.error.get_text())
-        self.assertEqual(self.app.domains["ai-tpl-g"].installed_packages(), [])
-        self.assertEqual(self.app.vmshell_scripts, [])
-        form.destroy()
-        self.select("qube:ai-tpl-g")
-        self.assertNotIn("packages", self.sensitive())
-
     def test_the_hubs_qube_proposals_from_the_tab_to_the_fleet(self):
         # Each always takes the second tick, and runs the command's own code.
         self.app.vm("scratch", netvm=None)                      # outside AI space
@@ -7390,9 +5465,7 @@ class Widgets(GuiBase):
         cases = (("manage", {"qube": "scratch"}, "Qube to manage", "scratch: managed",
                   lambda: "ai-managed" in self.tags("scratch")),
                  ("revoke", {"shutdown": True}, "Qube to revoke", "ai-work2: revoked",
-                  lambda: "ai-managed" not in self.tags("ai-work2")),
-                 ("install", {}, "Template to install into", "ai-tpl-g: installed with apt-get",
-                  lambda: self.app.domains["ai-tpl-g"].installed_packages() == ["curl", "jq"]))
+                  lambda: "ai-managed" not in self.tags("ai-work2")))
         for name, changes, heading, line, done in cases:
             reply = self.propose(name, **changes)
             self.assertIn(heading, self.pane(), name)
@@ -7410,7 +5483,7 @@ class Widgets(GuiBase):
         self.assertEqual(self.app.domains["ai-work2"].get_power_state(), "Halted")
 
     def test_settings_from_the_form_to_the_files(self):
-        self.assertEqual(self.settings_on(), {"edit_settings", "export", "import"})
+        self.assertEqual(self.settings_on(), {"edit_settings"})
         form = self.win.act("edit_settings")
         self.assertEqual((form.pool_cap.get_text(), form.private_cap.get_text(),
                           form.birth_egress.get_active_text()),
@@ -7419,9 +5492,6 @@ class Widgets(GuiBase):
         self.assertEqual(form.error.get_text(), "nothing changed")
         self.assertEqual(form.used.get_text(),
                          gm.in_use_text(self.read_json("settings", "--json")["ai_space_bytes"]))
-        form.pool_cap.set_text("1G")                            # below what AI space uses
-        self.one_line(form, ok=False)
-        self.assertIn("bytes is below the", form.error.get_text())
         form.pool_cap.set_text("lots")
         self.assertIn("'lots' is not a size", form.error.get_text())
         form.pool_cap.set_text("1000G")                         # as read: not sent
@@ -7442,35 +5512,10 @@ class Widgets(GuiBase):
         self.assertEqual(form.argv(), gm.settings_set(birth_egress="none"))
         self.submit(form)
         self.assertIsNone(self.read_json("settings", "--json")["birth_egress"])
-
-    def test_export_and_import_from_the_settings_tab(self):
-        form = self.win.act("export")
-        self.one_line(form)
-        self.assertEqual(form.argv(), gm.export_config())        # the command's own default
-        form.file.set_text("export.json")
-        self.one_line(form, ok=False)
-        self.assertIn("give the full path", form.error.get_text())
-        path = self.tmp / "e.json"
-        form.file.set_text(str(path))
-        self.assertIn(f"wrote {path}", self.submit(form).out)
-        self.assertEqual(json.loads(path.read_text())["files"]["hub"], HUB + "\n")
-        form = self.win.act("export")
-        form.file.set_text(str(path))
-        self.assertIn("exists", self.submit(form, ok=False).err)  # never over a file
-        # Import: for a fresh install, which this is not; in red before OK.
-        form = self.win.act("import")
-        self.assertEqual(form.warning.get_text(), gm.IMPORT_RED)
-        self.assertTrue(form.warning.get_style_context().has_class("qmcp-FAILED"))
-        form.file.set_text(str(path))
-        self.one_line(form, ok=False)
-        self.assertEqual(form.error.get_text(), gm.import_refusal(self.win.records,
-                                                                  self.win.gateways))
-        form.destroy()
-        form = self.gui.ImportForm(self.win, {}, [])            # as a fresh install shows it
-        form.file.set_text(str(path))
-        self.one_line(form)
-        self.assertEqual(form.argv(), gm.import_config(str(path)))
-        form.destroy()
+        form = self.win.act("edit_settings")
+        form.pool_cap.set_text("1G")                            # below what AI space uses
+        self.refused_at_ok(form, "bytes is below the")
+        self.assertEqual(self.read_json("settings", "--json")["pool_cap"], 1000 * GiB)
 
     def test_a_failed_restore_list_keeps_the_last_view_and_turns_changes_off(self):
         self.came_back("ai-back")
@@ -7487,7 +5532,35 @@ class Widgets(GuiBase):
         self.win.refresh()
         self.select("qube:ai-back")
         self.assertIn("accept_restored", self.sensitive())
-        self.assertEqual(self.settings_on(), {"edit_settings", "export", "import"})
+        self.assertEqual(self.settings_on(), {"edit_settings"})
+
+    def test_set_up_from_the_form_to_the_files_once(self):
+        # Set up: off while the settings name a hub.
+        self.assertNotIn("set_up", self.settings_on())
+        form = self.win.act("set_up")
+        self.one_line(form, ok=False)
+        self.assertIn("set up already", form.error.get_text())
+        form.destroy()
+        # A fresh qmcp-mgmt: no hub file, no caps.
+        for path in (core.HUB_PATH, budget.CAP_PATH, budget.PRIVATE_CAP_PATH):
+            pathlib.Path(path).unlink()
+        self.win.refresh()
+        self.assertEqual(self.settings_on(), {"edit_settings", "set_up"})
+        form = self.win.act("set_up")
+        self.one_line(form, ok=False)                      # nothing typed
+        self.assertIn("give the pool cap", form.error.get_text())
+        form.pool_cap.set_text("2000G")
+        form.private_cap.set_text("lots")
+        self.assertIn("'lots' is not a size", form.error.get_text())
+        form.private_cap.set_text("30G")
+        self.one_line(form)
+        self.assertEqual(form.argv(), gm.setup("2000G", "30G"))
+        self.submit(form)
+        s = self.read_json("settings", "--json")
+        self.assertEqual((s["hub"], s["pool_cap"], s["private_cap"]), (HUB, 2000 * GiB, 30 * GiB))
+        self.assertNotIn("set_up", self.settings_on())
+        # The command refuses a second run all the same.
+        self.assertEqual(self.runner.execute(gm.setup("1T", "1G")).rc, 1)
 
     def test_the_new_forms_open_tall_enough_for_what_they_say(self):
         # The same bound as every other form's (test_a_form_opens_tall_enough...):
@@ -7496,8 +5569,7 @@ class Widgets(GuiBase):
             self.came_back(f"ai-back{i}")
         self.win.refresh()
         self.select("qube:ai-debian-13")
-        for ident in ("edit_settings", "export", "import", "prepare_template", "prepare",
-                      "packages", "accept_all_restored"):
+        for ident in ("edit_settings", "accept_all_restored"):
             form = self.win.act(ident)
             self.assertIsNotNone(form, ident)
             ok, why = self.shown_whole(form)
@@ -7510,8 +5582,8 @@ class Widgets(GuiBase):
         self.assertEqual((self.checks_on(), self.settings_on()), (set(), set()))
         self.runner.hold = False
         self.runner.release()
-        self.assertEqual(self.checks_on(), {"prepare_template"})
-        self.assertEqual(self.settings_on(), {"edit_settings", "export", "import"})
+        self.assertEqual(self.checks_on(), set())
+        self.assertEqual(self.settings_on(), {"edit_settings"})
 
     def test_it_never_runs_as_root(self):
         # If the refusal ever goes, main() must fail here, fast and invisibly,
@@ -7601,10 +5673,10 @@ class AuditWindow(GuiBase):
         self.assertEqual(self.win.selected, key)
 
     def test_the_tab_and_rotate_follow_the_install_mode(self):
-        # Mode none: no log anywhere, and Rotate is refused as the command
-        # refuses it. Mode ram: both name the RAM chain. The header says which
-        # chain the tab shows, and where a project's own lines are.
-        self.assertIn("/run/qmcp/audit", self.win.verify_label.get_text())
+        # Mode none: no log anywhere, and OK runs Rotate, which the command
+        # refuses. Mode ram: both name the RAM log. The header says which
+        # log the tab shows.
+        self.assertIn("The install's audit log", self.win.audit_label.get_text())
         for mode in ("none", "ram"):
             pathlib.Path(audit.MODE_PATH).write_text(mode + "\n")
             os.chmod(audit.MODE_PATH, 0o644)
@@ -7616,25 +5688,21 @@ class AuditWindow(GuiBase):
             if mode == "none":
                 if not self.win.audit_rows:
                     self.assertIn("keeps no audit log", hint)
-                self.assertFalse(form.ok.get_sensitive())
-                self.assertIn("keeps no audit log (mode none)", form.error.get_text())
+                self.assertTrue(form.ok.get_sensitive())
                 self.assertEqual(result.rc, 1)
                 self.assertIn("keeps no audit log (mode none)", result.err)
             else:
                 self.assertTrue(form.ok.get_sensitive())
-                self.assertIn("RAM chain", form.intro.get_text())
+                self.assertIn("RAM log", form.intro.get_text())
                 self.assertEqual(result.rc, 0)
             form.destroy()
-        self.assertEqual(gm.rotate_refusal({"mode": None}),
-                         "the install's audit mode cannot be read; nothing was rotated")
-        self.assertIsNone(gm.rotate_refusal(None))                # not read: the command judges
         self.assertIn("keeps no audit log", gm.audit_hint([], {"mode": "none"}))
-        self.assertIn("RAM chain", gm.audit_hint([], {"mode": "ram"}))
+        self.assertIn("RAM log", gm.audit_hint([], {"mode": "ram"}))
 
     def test_a_busy_hub_never_hides_the_operators_lines_from_its_caller_view(self):
         result = self.runner.execute(gm.role("manage", "ai-tpl-g"))   # an operator line
         self.assertEqual(result.rc, 0, result.err)
-        for i in range(gm.AUDIT_TAIL + 5):                      # the hub floods the chain
+        for i in range(gm.AUDIT_TAIL + 5):                      # the hub floods the log
             self.call("qmcp.SetPropertyAIManaged", {"name": "ai-work2", "property": "memory",
                                                     "value": 900 + i % 2})
         self.win.refresh()
@@ -7744,14 +5812,14 @@ class AuditWindow(GuiBase):
         doc = self.read_json("audit", "status", "--json")
         self.assertEqual(set(doc), {k for k, _ in gm.AUDIT_STATUS_FIELDS})
 
-    def test_the_gauge_shows_the_log_the_floor_and_each_budget(self):
+    def test_the_gauge_shows_the_log_and_each_budget(self):
         text = self.gauge()
         self.assertIn("Budget: mcp-control", text)
         self.assertIn("1 of 20000 lines this day", text)
-        self.assertTrue(any("the services refuse changes below 64.0 MiB" in s for s in text), text)
+        self.assertFalse(any("refuse changes below" in s for s in text), text)   # no floor
         bars = [c for c in self.win.audit_gauge.get_children()
                 if isinstance(c, self.gui.Gtk.LevelBar)]
-        self.assertEqual(len(bars), 2)                  # the free space, and the hub's budget
+        self.assertEqual(len(bars), 1)                  # the hub's budget
 
     def test_a_status_read_that_fails_is_never_shown_as_state(self):
         before = self.gauge()
@@ -7769,32 +5837,9 @@ class AuditWindow(GuiBase):
         self.assertIn("not read: Refresh", texts)
         self.assertNotIn("Budget: mcp-control", texts)
 
-    def test_the_project_form_says_the_old_lines_stay_on_disk(self):
-        self.select("project:p01")
-        self.assertIn("audit_mode", {k for k, b in self.win.buttons.items() if b.get_sensitive()})
-        form = self.win.act("audit_mode")
-        self.addCleanup(form.destroy)
-        with self.assertRaises(gm.FormError):          # disk already
-            form.argv()
-        form.mode.set_active_id("ram")
-        argv = form.argv()
-        self.assertEqual(argv, gm.write_cmd("project", "audit", "osint", "ram"))
-        self.assertIn("is not erasing it", form.warning.get_text())
-        self.assertEqual(self.runner.execute(argv).rc, 0)
-        self.assertEqual(projects.load()["p01"].audit, "ram")
-        self.win.refresh()
-        self.select("project:p01")
-        shown = dict(gm.details(self.win.node()))
-        self.assertIn("own chain under /run", shown["Audit log"])
-        form = self.win.act("audit_mode")
-        self.addCleanup(form.destroy)
-        form.mode.set_active_id("disk")
-        form.argv()
-        self.assertEqual(form.warning.get_text(), "")   # back to disk: nothing to warn of
-
     def test_settings_show_both_and_the_form_sends_keep_days_only_when_changed(self):
         rows = dict(gm.settings_rows(self.win.settings))
-        self.assertIn("disk: /var/log/qmcp-audit.log", rows["Audit log (set at install)"])
+        self.assertIn("disk: /var/log/qmcp/qmcp-audit.log", rows["Audit log (/etc/qmcp/audit-mode)"])
         self.assertIn("90 days", rows["Keep rotated audit logs"])
         form = self.gui.SettingsForm(self.win, self.win.settings, self.win.gateways)
         self.addCleanup(form.destroy)

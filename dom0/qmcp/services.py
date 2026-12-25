@@ -1,7 +1,7 @@
-"""qmcp.services — the twelve qmcp.* qrexec services.
+"""qmcp.services — the eleven qmcp.* qrexec services.
 
-Each one is installed in dom0 under its service name by `dom0/rpc/qmcp-service`,
-which calls `main(<name>)`. Every call runs the same funnel: the caller holds
+Each one is installed in qmcp-mgmt's template under its service name, as a
+shim that runs `dom0/rpc/qmcp-service`, which calls `main(<name>)`. Every call runs the same funnel: the caller holds
 one of its concurrency slots, sends at most 64 KiB, must then be a principal
 (the hub, or a lead whose badges and record agree), and gets exactly one JSON
 reply. State-changing services leave one audit line.
@@ -9,7 +9,7 @@ reply. State-changing services leave one audit line.
 The hub operates all of AI space. A lead operates its own project's members,
 spawns only from its project's approved templates, puts new workers only on
 its project's worker networks, creates only inside its project's name space
-and disk quota, and has no event stream. Every network a create gives a qube,
+and disk quota. Every network a create gives a qube,
 for the hub or a lead, is an enrolled gateway (`qmcp.gateways`) or none. Everything else a lead names answers
 like a qube that does not exist.
 
@@ -30,7 +30,8 @@ import sys
 import time
 
 from qmcp import audit as audit_mod
-from qmcp import birth, budget, core, gateways, inqube, projects, proposals, restored, scope
+from qmcp import (birth, budget, core, gateways, names, projects,
+                  proposals, restored, scope)
 from qmcp.core import refuse
 
 LABELS = frozenset({"red", "orange", "yellow", "green", "gray", "blue", "purple", "black"})
@@ -53,9 +54,9 @@ MAX_FEATURE_VALUE = 4096
 LIFECYCLE_ACTIONS = frozenset({"start", "shutdown", "kill", "pause", "unpause", "remove"})
 #: DispVMTemplate is here because the hub may build disposable templates. A
 #: StandaloneVM is made from a TemplateVM and keeps its own copy of its root.
-SPAWN_KLASSES = frozenset({"AppVM", "StandaloneVM", "DispVMTemplate", "DispVM"})
+SPAWN_KLASSES = frozenset({"AppVM", "StandaloneVM", "DispVMTemplate"})
 #: A lead builds workloads only: disposable templates are never project members.
-LEAD_SPAWN_KLASSES = frozenset({"AppVM", "StandaloneVM", "DispVM"})
+LEAD_SPAWN_KLASSES = frozenset({"AppVM", "StandaloneVM"})
 #: The classes a spawn may make a project proxy of (`provides_network`).
 PROXY_KLASSES = frozenset({"AppVM", "StandaloneVM"})
 #: The classes that join a slot.
@@ -64,13 +65,6 @@ WORKLOAD_KLASSES = frozenset({"AppVM", "StandaloneVM", "DispVM"})
 #: How long a failed rollback keeps retrying the removal of a disposable.
 DISPOSE_TRIES = 20
 DISPOSE_WAIT_S = 0.5
-
-EVENTS_MIN_S, EVENTS_MAX_S = 1, 120
-#: An Events filter is bounded so one call cannot make dom0 match
-#: every event against an unbounded list.
-EVENTS_MAX_FILTERS = 16
-EVENTS_MAX_FILTER_LEN = 64
-TAG_EVENT_BASES = ("domain-tag-add", "domain-tag-delete")
 
 _PROP_RE = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
 
@@ -96,16 +90,9 @@ def _string(req: dict, key: str) -> str:
     return value
 
 
-def _name_of(value):
-    if value is None:
-        return None
-    return str(getattr(value, "name", value))
-
-
 def _local_app():
     try:
-        import qubesadmin.app
-        return qubesadmin.app.QubesLocal()
+        return core.admin_app()
     except Exception:
         raise refuse("qubesadmin unavailable") from None
 
@@ -135,13 +122,13 @@ def _create_name_refusal(name, who) -> str | None:
     return birth.name_refusal(name, space)
 
 
-def _slot_badge(who, new_klass: str, template_for_dispvms: bool = False):
+def _slot_badge(who, new_klass: str):
     """The slot badge a spawned qube wears. A lead's workloads join its
     project. The hub's AppVMs and standalones join p00; its disposables do
     not, since one often opens hostile content and in p00 it could drop files
     into the hub's other qubes without a dialog. Templates and disposable
     templates join no slot."""
-    if new_klass not in WORKLOAD_KLASSES or template_for_dispvms:
+    if new_klass not in WORKLOAD_KLASSES:
         return None
     if not who.is_hub():
         return projects.member_badge(who.slot)
@@ -165,27 +152,6 @@ def _clone_slot(source_tags, src_is_template: bool) -> str | None:
     return next(iter(slots)) if len(slots) == 1 else None
 
 
-def _hub_mode() -> bool:
-    """Anonymous mode, for a hub's call; a mode file that cannot be read refuses."""
-    try:
-        return core.anonymous_mode()
-    except core.ModeUnreadable:
-        raise refuse("anonymous mode cannot be read") from None
-
-
-def _project_badges(who, project=None) -> set:
-    """What a new qube wears besides its slot badge: a lead's, its project's
-    anonymous badges; the hub's, `qmcp-anon` in anonymous mode (so the
-    rulebook's OpenURL and OpenInVM denies cover it, and a disposable template
-    passes it to its disposables) and nothing otherwise, plus `project`'s
-    anonymous badges when its clone lands in a project. Read before the
-    create, so a mode that cannot be read makes nothing."""
-    if who.is_hub():
-        return ({projects.ANON} if _hub_mode() else set()) \
-            | (project.badges() if project is not None else set())
-    return who.project.badges()
-
-
 def _recheck(app, call, template=None, netvm=None, slot=None) -> None:
     """Under the create lock or a qube's lock, the caller must still be what it
     was: a project command holds the same lock, so a call that waited for one
@@ -197,7 +163,10 @@ def _recheck(app, call, template=None, netvm=None, slot=None) -> None:
     if not call.acting:
         call.fds.append(core.hold_acting(call.caller))
         call.acting = True
-    who = core.principal(app, call.caller, core.read_hub())
+    # The same qube, not only the same name: a lead change reuses the old
+    # lead's name, and a call of the old lead's may have waited for this lock
+    # while the command replaced it (`core.principal`'s `sender`).
+    who = core.principal(app, call.caller, core.read_hub(), sender=call.principal.uuid)
     if who.kind != call.principal.kind or who.slot != call.principal.slot:
         raise core.Refusal(core.NOT_AUTHORIZED)
     call.principal = who
@@ -206,26 +175,11 @@ def _recheck(app, call, template=None, netvm=None, slot=None) -> None:
     # (`_birth_netvm` re-runs `_proxy_netvm`), on the record as it is now. A
     # network that was listed (or, for the hub, enrolled) when the call was
     # judged and is not enrolled now is refused as such.
-    proxy = netvm is not None and not gateways.is_enrolled(netvm) and slot is not None \
+    enrolled = netvm is not None and gateways.usable(app, netvm)
+    proxy = netvm is not None and not enrolled and slot is not None \
         and (who.is_hub() or netvm not in who.project.named_networks())
-    if netvm is not None and not proxy and not gateways.is_enrolled(netvm):
+    if netvm is not None and not proxy and not enrolled:
         raise refuse("netvm must be an enrolled gateway")
-    if netvm is not None and not proxy and who.is_hub() and _hub_mode():
-        try:
-            g = gateways.load()[netvm]
-        except (gateways.GatewaysUnreadable, KeyError):
-            g = None
-        if g is None or not g.anonymising:
-            raise refuse("anonymous mode: netvm must be an anonymising gateway")
-        # Still on the network recorded for it: a router moved to clearnet is
-        # one the gate is about to stop; nothing new is born on it meanwhile.
-        router = core.lookup(app, netvm)
-        try:
-            now = None if router is None else core.netvm_of(router)
-        except core.Unreadable:
-            now = core.UNREADABLE
-        if g.upstream is None or now != g.upstream:
-            raise refuse("anonymous mode: netvm is not on the network recorded for it")
     if not who.is_hub():
         if template is not None and template not in who.project.templates:
             raise refuse("template is not on this project's approved list")
@@ -241,49 +195,29 @@ def _netvm_refusal(who) -> core.Refusal:
                   else "netvm must be one of this project's worker networks")
 
 
-def _hub_roots(app, call) -> frozenset:
-    """Where a chain of p00's proxies may end: the hub's own birth network (the
-    one its spawns get, `birth.resolve_egress`), in anonymous mode only when it
-    is an anonymising gateway still on its recorded network; else nowhere but
-    on no network. A proxy never lets the hub reach a gateway it could not
-    put a qube on directly."""
-    caller_vm = core.lookup(app, call.caller)
-    if caller_vm is None:
-        return frozenset()
-    resolved, rule = birth.resolve_egress(app, caller_vm, None, False)
-    if rule == "unresolved" or resolved is None:
-        return frozenset()
-    if _hub_mode():
-        try:
-            g = gateways.load()[resolved]
-        except (gateways.GatewaysUnreadable, KeyError):
-            return frozenset()
-        router = core.lookup(app, resolved)
-        try:
-            now = None if router is None else core.netvm_of(router)
-        except core.Unreadable:
-            return frozenset()
-        if not g.anonymising or g.upstream is None or now != g.upstream:
-            return frozenset()
-    return frozenset({resolved})
+NO_BIRTH_EGRESS = ("no birth egress is set: the operator sets one (qmcp settings set "
+                   "--birth-egress), or ask for netvm null")
 
 
 def _proxy_netvm(app, call, name, slot, project, refusal: core.Refusal) -> str:
     """`name` as the network of a new qube joining `slot` (None: the new qube
     joins no slot, so no proxy may serve it): a sound proxy of that slot,
     `core.proxy_problem`, whose chain ends on a network the slot may use (a
-    project's worker list, p00's `_hub_roots`) or on none. The first read is
+    project's worker list; for p00 any enrolled gateway that still qualifies,
+    since enrolling a router is the operator's word that AI may use it, and
+    the router's own rules stay the ceiling; a list that does not read gives
+    none) or on none. The first read is
     one by-name member read, so a name outside the slot answers as one that
     does not exist; what the chain holds is never said."""
     if slot is None or not isinstance(name, str):
         raise refusal
     core._resolve_member(app, name, slot, refusal)
     if slot == projects.HUB_SLOT:
-        roots = _hub_roots(app, call)
+        roots = gateways.usable_names(app)
     elif project is None:
         raise refusal
     else:
-        roots = frozenset(project.named_networks()) & gateways.enrolled_names()
+        roots = gateways.usable_names(app, project.named_networks())
     if core.proxy_problem(app, name, slot, roots) is not None:
         raise refusal
     return name
@@ -389,19 +323,9 @@ def svc_pool_stats(app, call, req):
         if cap is None:
             raise refuse(budget.ERR_CAP_MISSING)
         try:
-            hidden = _hidden_quotas()
-        except projects.ProjectsUnreadable:
-            hidden = None
-        if hidden is None:
-            # A hidden project counts at its quota: without the records that
-            # cannot be told, and the real sum would show its size. The
-            # figures are null, as the projects are; the rest still answers.
-            used = None
-        else:
-            try:
-                used = budget.hub_sum(app, hidden)
-            except Exception:
-                raise refuse(budget.ERR_STATS_UNAVAILABLE) from None
+            used = budget.persistent_sum(app)
+        except Exception:
+            raise refuse(budget.ERR_STATS_UNAVAILABLE) from None
     else:
         cap = who.project.quota
         try:
@@ -418,38 +342,33 @@ def svc_pool_stats(app, call, req):
         # hub's own space, which no project shares.
         out["reserved_prefix"] = prefix
         out["projects"] = _project_rows(app)
-        out["gateways"] = _gateway_rows()
+        out["gateways"] = _gateway_rows(app)
+        # What a spawn from a TemplateVM is born on unless it asks otherwise:
+        # an enrolled gateway that still qualifies, which `gateways` already
+        # names to the hub, or None (unset, unreadable or no longer usable).
+        out["birth_egress"] = birth.resolve_egress(app, None, False)[0]
     else:
         p = who.project
         # A model qube that left AI space is redacted, as every read redacts one.
         mq = p.model_qube
         if mq is not None and not core.in_ai_space_by_name(app, mq):
             mq = scope.OUT_OF_SCOPE
-        # Never the operator's note: it is for the window and the command only.
         out.update({"project": p.label, "name_prefix": p.space(prefix),
                     "templates": list(p.templates), "networks": list(p.networks),
                     "dump": p.dump, "model": p.model, "model_qube": mq,
-                    "model_port": projects.MODEL_PORT if p.model_qube else None,
-                    "anonymous": p.anonymous, "hub_sees": not p.hidden})
+                    "model_port": projects.MODEL_PORT if p.model_qube else None})
     return out
 
 
-def _hidden_quotas() -> dict:
-    """Member badge -> quota of every hidden project. Raises ProjectsUnreadable."""
-    return {projects.member_badge(slot): p.quota
-            for slot, p in projects.load().items() if p.hidden}
-
-
-def _gateway_rows():
-    """The registry as the hub reads it, so it can propose networks by name:
-    each enrolled gateway's name, whether it is anonymising, and its label.
-    Null when the registry cannot be read, never an empty list."""
+def _gateway_rows(app):
+    """The enrolled gateways as the hub reads them, so it can propose networks
+    by name: each one's name. Null when whether a qube is enrolled cannot be
+    read, never an empty list."""
     try:
-        registry = gateways.load()
+        enrolled = gateways.load(app)
     except gateways.GatewaysUnreadable:
         return None
-    return [{"name": g.name, "anonymising": g.anonymising, "label": g.label}
-            for g in sorted(registry.values(), key=lambda g: g.name)]
+    return [{"name": name} for name in sorted(enrolled)]
 
 
 def _project_rows(app):
@@ -478,68 +397,27 @@ def _project_rows(app):
             continue
         if core.UMBRELLA not in tags:
             continue
-        if projects.HUBBLIND not in tags:
-            in_scope.add(vm.name)
+        in_scope.add(vm.name)
         for slot in projects.member_slots(tags):
             try:
                 used[slot] = used.get(slot, 0) + budget.persistent_bytes(vm)
             except Exception:
                 unreadable.add(slot)
-    enrolled = gateways.enrolled_names()
+    enrolled = gateways.enrolled_names(app)
     shown = lambda name: (name if name is None or name in in_scope or name in enrolled  # noqa: E731
                           else scope.OUT_OF_SCOPE)
     out = []
     for slot, p in sorted(records.items()):
-        if p.hidden:
-            continue                        # a hidden anonymous project is not the hub's to see
         out.append({"slot": slot, "label": p.label, "lead": shown(p.lead),
                     "templates": [shown(t) for t in p.templates],
                     "networks": [shown(n) for n in p.networks], "quota": p.quota,
                     "used": None if slot in unreadable else used.get(slot, 0),
                     "has_dump": p.dump is not None, "model": p.model,
-                    "model_qube": None if p.model_qube is None else shown(p.model_qube),
-                    "anonymous": p.anonymous})
+                    "model_qube": None if p.model_qube is None else shown(p.model_qube)})
     return out
 
 
 # ------------------------------------------------------------------ writes
-
-def _reach(call, name, judge, *args):
-    """`judge(*args)`, the check that lets the call act on or build from the
-    qube `name`, with what it found kept on `call.reached`: the qubes a
-    refused call's line may be placed by and may name (`audit.refused_place`).
-    Not reached until the check passes, again each time it runs, so a qube a
-    later check refuses (one hidden or moved while the call waited) is not."""
-    call.reached.discard(name)
-    try:
-        vm = judge(*args)
-    except core.Refusal as r:
-        if r.payload in _VISIBLE_REFUSALS:
-            _name_if_in_no_slot(call, name, args[0])
-        raise
-    call.reached.add(name)
-    return vm
-
-
-#: Refusals of a qube the caller can see, for a state it is in (guarded,
-#: stopped by the gate, held): it resolved, and the reply already says so.
-_VISIBLE_REFUSALS = (core.GUARDED_REFUSAL, core.BLOCKED_REFUSAL, core.QUARANTINE_REFUSAL)
-
-
-def _name_if_in_no_slot(call, name, app):
-    """A qube refused for its state is named on the line, never placing it,
-    when it wears no slot badge (a template, a gateway, another guarded
-    qube): what was refused is worth keeping, and no project's mode covers
-    that name. A project's qube stays `<out-of-reach>`, so a project logging
-    to RAM or nowhere never has its qubes' names on another chain. A tag
-    read that fails keeps it masked."""
-    try:
-        tags = core.tags_of(core.lookup(app, name))
-    except Exception:
-        return
-    if not any(projects.is_slot_tag(t) for t in tags):
-        call.proposed.add(name)
-
 
 def _operate(app, call, name):
     """The qube a call operates, under its lock: resolved as `core.operand`
@@ -549,13 +427,13 @@ def _operate(app, call, name):
     The lock is taken only once the qube resolves, so a name the caller cannot
     see never waits on a lock and contention is no oracle; it is held until
     the reply (`call.fds`)."""
-    _reach(call, name, core.operand, app, name, call.principal)
+    core.operand(app, name, call.principal)
     fd = core.acquire_qube_lock(name, core.QUBE_WAIT_S)
     if fd is None:
         raise core.Refusal(core.BUSY_REFUSAL)
     call.fds.append(fd)
     _recheck(app, call)
-    return _reach(call, name, core.operand, app, name, call.principal)
+    return core.operand(app, name, call.principal)
 
 
 
@@ -580,7 +458,7 @@ def svc_set_property(app, call, req):
     try:
         # A value still following its default is not the same: the set pins it.
         same = (not vm.property_is_default(prop)
-                and _name_of(getattr(vm, prop)) == _name_of(value))
+                and core.ref_name(getattr(vm, prop)) == core.ref_name(value))
     except Exception:
         same = False                # not read: the set goes on, as a change
     if same:
@@ -595,7 +473,7 @@ def svc_set_property(app, call, req):
         # qubesd may have applied the write before the call raised: unless the
         # old value reads back, its line is a change's, never withheld.
         try:
-            landed = _name_of(getattr(vm, prop)) == _name_of(value)
+            landed = core.ref_name(getattr(vm, prop)) == core.ref_name(value)
         except Exception:
             landed = True
         call.landed = call.landed or landed
@@ -670,7 +548,7 @@ def _start_chain_open(app, vm) -> None:
             tags = core.tags_of(up)
             if core.PROXY not in tags:
                 return
-            if tags & {projects.BLOCKED, projects.STOPPED}:
+            if projects.BLOCKED in tags:
                 raise core.Refusal(core.BLOCKED_REFUSAL)
             if core.QUARANTINE in tags:
                 raise core.Refusal(core.QUARANTINE_REFUSAL)
@@ -682,50 +560,28 @@ def _start_chain_open(app, vm) -> None:
 def svc_lifecycle(app, call, req):
     name, action = _string(req, "name"), _string(req, "action")
     call.summary.update({"name": _clip(name), "action": _clip(action)})
-    # The qube first: a refused call's line is placed by a qube only once the
-    # call has judged it in reach, so an action refused before that would
-    # lose the line's place for a qube the caller may act on.
     vm = _operate(app, call, name)
     if action not in LIFECYCLE_ACTIONS:
         raise refuse(f"action must be one of: {sorted(LIFECYCLE_ACTIONS)}")
     if action == "remove":
-        # One strict read for both: a read that fails raises, so neither
-        # refusal is skipped on it.
+        # A strict read: a read that fails raises, so the refusal is not
+        # skipped on it.
         tags = core.tags_of(vm)
-        # A lead is a project's identity: removing one takes the operator's approval.
-        if projects.LEAD in tags:
+        # A lead is a project's identity: removing one takes the operator's
+        # approval, whichever of its badges it still wears. So does a model
+        # qube (one the operator un-guarded is operable): a record names it.
+        kinds = {parts[0] for parts in map(projects.slot_badge_parts, tags) if parts}
+        if projects.LEAD in tags or "lead" in kinds:
             raise refuse("removing a lead takes the operator's approval")
-        # A qube with no owner badge (brought in with qmcp manage, say) is
-        # removed only by the operator: their own command, or a proposal they
-        # accept (a qube-revoke with remove, a project-delete). The badge gates
-        # here in one direction only: lacking it takes authority away, and only
-        # dom0 writes tags, so AI space cannot add one.
-        if not any(t.startswith(birth.OWNER_PREFIX) for t in tags):
-            raise refuse("removing a qube qmcp did not create takes the operator's approval")
-        # A qube the restore check would hold on its next pass (a hand copy
-        # carries its source's owner badge until then) is the operator's to
-        # review first: refused as a held one is, on a strict read.
+        if "model" in kinds:
+            raise refuse("removing a model qube takes the operator's approval "
+                         "(qmcp project firewall NAME --model-qube none)")
+        # Remove = operate: any other qube the caller may operate (operand
+        # refused the rest), but one the restore check would hold on its
+        # next pass, which is the operator's to review first: refused as a
+        # held one is, on a strict read. qubesd refuses a running qube, one
+        # another qube builds on or uses, and a template installed by RPM.
         _reviewed(vm)
-        # And so is the source of a copy that waits for review: removed
-        # first, it would let the copy read as a restore whose original is
-        # gone, keeping the owner badge the hub could then use on it.
-        try:
-            waiting = restored.copies_waiting(app, vm)
-        except core.Unreadable:
-            call.error_class = "Unreadable"
-            raise refuse("whether a copy of this qube waits for the operator's review cannot "
-                         "be read; try again") from None
-        if waiting:
-            raise refuse("a copy of this qube waits for the operator's review; removing it "
-                         "takes the operator's approval until then")
-        # Recorded before the remove, in dom0: a copy still being cloned,
-        # which the check above could not see, never proves a restore of it.
-        try:
-            restored.record_removed(vm)
-        except (OSError, core.Unreadable) as e:
-            call.error_class = type(e).__name__
-            raise refuse("the record of what AI space removes cannot be written; nothing "
-                         "was removed") from None
     # The gate may stop the qube between the check above and the start: read
     # again right before waking it.
     if action in ("start", "unpause") and projects.BLOCKED in core.tags_of(vm):
@@ -753,10 +609,7 @@ def _exists(app, name, call=None) -> bool | None:
     """Does `name` exist right now? None if that cannot be established; the
     exception's class then goes on `call`'s audit line, when there is one."""
     try:
-        clear = getattr(app.domains, "clear_cache", None)
-        if clear is not None:
-            clear()
-        return name in app.domains
+        return name in core.fresh(app.domains)
     except Exception as e:
         if call is not None:
             call.error_class = type(e).__name__
@@ -801,20 +654,40 @@ def _create_failed(app, call, name, what, exc) -> core.Refusal:
     exists = _exists(app, name)
     if exists is not False:
         call.landed = True          # it may be this call's: its line is never withheld
-        call.reached.add(name)
     if exists:
         return refuse(f"{what} failed; a qube named '{name}' exists and was left alone")
     return refuse(f"{what} failed")
 
 
-def _claim_name(app, call, name) -> None:
-    """Refuse a name that is taken, or that cannot be checked. Called again
-    under the create lock: a name free before a 120 s wait may not be after."""
+def _claim_name(app, call, name, what: str, final: bool = False) -> None:
+    """Refuse a name that is taken, or that cannot be checked. Called once
+    after every cheap refusal, so a bad network or template answers the same
+    whatever the name, and again under the create lock, right before the
+    create (`final`): a name free before a 120 s wait may not be after.
+
+    A name taken by a qube the caller may see answers "already exists". One
+    taken by a qube it may not see (one in qmcp-mgmt's sight but not the
+    caller's) answers exactly what qubesd's refusal of a taken name gives
+    (`_create_failed`: "<what> failed"), and only at the point qubesd would
+    give it: the caller cannot tell it from a name taken outside qmcp-mgmt's
+    sight, which only qubesd sees. Before the lock such a name passes."""
     taken = _exists(app, name, call)
     if taken is None:
         raise refuse("could not check the name")
-    if taken:
+    if not taken:
+        return
+    try:
+        vm = app.domains[name]
+    except KeyError:
+        return                          # removed since: free, as qubesd will say
+    except Exception as e:
+        call.error_class = type(e).__name__
+        raise refuse("could not check the name") from None
+    if core.visible(vm, call.principal):
         raise refuse(f"qube '{name}' already exists")
+    if final:
+        call.error_class = "NameTaken"  # the audit line says why; the caller does not
+        raise refuse(f"{what} failed")
 
 
 def _not_a_gateway(vm, what: str) -> None:
@@ -829,20 +702,20 @@ def _lead_netvm(app, call, req, project, source_vm, authoritative: bool):
     lead's own network. A clone source or a disposable template answers for
     itself, and its network must be on the list (or none). A spawn from a
     TemplateVM takes the requested listed network, or the list's first.
-    Requests are judged against the list, which the lead knows, and the
-    registry, before any lookup; every listed network must be enrolled. A
+    Requests are judged against the list, which the lead knows, before any
+    lookup; every listed network must be enrolled. A
     name off the list may still be one of the project's proxies
     (`_proxy_netvm`), looked up only as one of its members. After birth a
     network can only be cleared, never moved."""
     named = project.named_networks()
-    enrolled = gateways.enrolled_names()
+    enrolled = gateways.usable_names(app, named)
     specified = "netvm" in req
     requested = req.get("netvm")
     if specified and requested is not None and not isinstance(requested, str):
         raise refuse("netvm must be a qube name or null")
     if authoritative:
         try:
-            src = _name_of(source_vm.netvm)
+            src = core.ref_name(source_vm.netvm)
         except Exception:
             raise refuse("birth egress could not be resolved") from None
         proxy = src is not None and src not in named
@@ -884,9 +757,9 @@ def _birth_netvm(app, call, req, source_vm, authoritative: bool, slot=None, proj
     """The netvm a create must use (the birth chain in birth.py), honouring an explicit
     `netvm` in the request: for the hub, null is always allowed (offline
     cannot leak); a name must be an enrolled gateway AND equal the inherited
-    answer. A lead's request is judged by `_lead_netvm`. Both are
-    judged from the registry file and the chain, never by looking the name up,
-    so it is no oracle; but a name that is not enrolled may be a proxy of
+    answer. A lead's request is judged by `_lead_netvm`. Whether a name is
+    enrolled, and still qualifies, is read from what qmcp-mgmt sees
+    (`gateways.usable`); a name that is not may be a proxy of
     `slot`, the slot the new qube joins (`project`: its record, for a slot
     other than p00), looked up only as one of that slot's members
     (`_proxy_netvm`)."""
@@ -902,26 +775,24 @@ def _birth_netvm(app, call, req, source_vm, authoritative: bool, slot=None, proj
     if authoritative and slot is not None:
         # A source on one of its slot's proxies answers for itself too.
         try:
-            src = _name_of(source_vm.netvm)
+            src = core.ref_name(source_vm.netvm)
         except Exception:
             raise refuse("birth egress could not be resolved") from None
-        if src is not None and not gateways.is_enrolled(src):
+        if src is not None and not gateways.usable(app, src):
             _proxy_netvm(app, call, src, slot, project,
                          refuse("birth egress could not be resolved"))
             if specified and requested != src:
                 raise refuse("netvm must match the inherited birth egress")
             return src
     if specified and not authoritative and slot is not None \
-            and isinstance(requested, str) and not gateways.is_enrolled(requested):
+            and isinstance(requested, str) and not gateways.usable(app, requested):
         return _proxy_netvm(app, call, requested, slot, project, refusal)
-    caller_vm = core.lookup(app, call.caller)
-    if caller_vm is None:
-        # The hub exists, so a failed lookup is a read that failed, never "no
-        # network of its own" (which would fall through to birth-egress).
-        raise core.Unreadable(f"cannot look up {call.caller}")
-    resolved, rule = birth.resolve_egress(app, caller_vm, source_vm, authoritative)
+    # Never the hub's own network: the hub is outside qmcp-mgmt's scope.
+    resolved, rule = birth.resolve_egress(app, source_vm, authoritative)
+    if rule == "unset":
+        raise refuse(NO_BIRTH_EGRESS)
     if specified:
-        if not gateways.is_enrolled(requested):
+        if not gateways.usable(app, requested):
             raise refuse("netvm must be an enrolled gateway")
         if rule == "unresolved" or requested != resolved:
             raise refuse("netvm must match the inherited birth egress")
@@ -944,7 +815,7 @@ def _set_netvm(vm, netvm) -> None:
     default: a qube left following the global default would move when the
     operator changes it. Done before the first boot ("burn, don't repair")."""
     vm.netvm = netvm
-    if _name_of(vm.netvm) != netvm or vm.property_is_default("netvm"):
+    if core.ref_name(vm.netvm) != netvm or vm.property_is_default("netvm"):
         raise RuntimeError("netvm did not read back as set")
 
 
@@ -973,15 +844,7 @@ def _check_budget(app, call, estimate: int, project=None) -> None:
         project = who.project
     if project is not None:
         budget.check_quota(app, projects.member_badge(project.slot), project.quota, estimate)
-    hidden = None
-    if who.is_hub():
-        try:
-            hidden = _hidden_quotas()
-        except projects.ProjectsUnreadable:
-            # The hub's creates do not need the records; without them only the
-            # real sum gates, as the hub's figure is refused meanwhile.
-            hidden = None
-    budget.check_cap(app, estimate, hidden=hidden)
+    budget.check_cap(app, estimate)
 
 
 def _private_size(req):
@@ -998,12 +861,11 @@ def _private_size(req):
 def _spawn_template(app, call, template, klass):
     """The template a spawn builds on, judged: in reach, not stopped by the
     gate, not held, of the class `klass` needs, and providing no network."""
-    tpl = _reach(call, template, core.reference, app, template, "template", call.principal)
-    if klass in ("AppVM", "StandaloneVM", "DispVMTemplate"):
-        if core.klass_of(tpl) != "TemplateVM":
-            raise refuse(f"template '{template}' must be a TemplateVM for klass={klass}")
-    elif not core.is_dvmt(tpl):
-        raise refuse(f"template '{template}' must be a disposable template for klass=DispVM")
+    tpl = core.reference(app, template, "template", call.principal)
+    # Every spawnable class builds on a TemplateVM: there is no named DispVM
+    # (SPAWN_KLASSES), which `svc_spawn` refuses before it gets here.
+    if core.klass_of(tpl) != "TemplateVM":
+        raise refuse(f"template '{template}' must be a TemplateVM for klass={klass}")
     _not_a_gateway(tpl, "template")
     return tpl
 
@@ -1024,7 +886,6 @@ def svc_spawn(app, call, req):
     err = _create_name_refusal(name, who)
     if err:
         raise refuse(err)
-    call.proposed.add(name)             # inside the caller's own space
     klasses = SPAWN_KLASSES if who.is_hub() else LEAD_SPAWN_KLASSES
     # Shape first: a list is unhashable, and `in` on a frozenset would raise.
     if not isinstance(klass, str) or klass not in klasses:
@@ -1036,47 +897,42 @@ def svc_spawn(app, call, req):
         raise refuse("provides_network must be true or false")
     if proxy and klass not in PROXY_KLASSES:
         raise refuse(f"only {' or '.join(sorted(PROXY_KLASSES))} can provide network")
-    badge = _slot_badge(who, "AppVM" if klass == "DispVMTemplate" else klass,
-                        klass == "DispVMTemplate")
+    badge = _slot_badge(who, klass)
     slot = None if badge is None else projects.slot_badge_parts(badge)[1]
     private_size = _private_size(req)
     tpl = _spawn_template(app, call, template, klass)
-    _claim_name(app, call, name)
-    netvm = _birth_netvm(app, call, req, tpl, authoritative=(klass == "DispVM"), slot=slot)
-
+    # A TemplateVM's netvm is an update path, never the child's: it does not
+    # decide (`_birth_netvm`'s authoritative=False).
+    netvm = _birth_netvm(app, call, req, tpl, authoritative=False, slot=slot)
     budget.check_private_size(private_size)
+    # The name last: every refusal above answers the same whatever it is.
+    _claim_name(app, call, name, "create")
+
     call.fds.append(budget.acquire_create_lock())
     _recheck(app, call, template=template, netvm=netvm, slot=slot)
     who = call.principal
-    _claim_name(app, call, name)
     # The template is looked up and judged again under the lock, as a clone's
-    # source is: a stop, a revoke, a hold or a hidden project's approval that
-    # landed while this call waited must not be built on. Its tags below come
+    # source is: a block, a revoke or a hold that landed while this call
+    # waited must not be built on. Its tags below come
     # from this read.
     tpl = _spawn_template(app, call, template, klass)
-    _same_network(netvm, _birth_netvm(app, call, req, tpl, authoritative=(klass == "DispVM"),
-                                      slot=slot), "template")
+    _same_network(netvm, _birth_netvm(app, call, req, tpl, authoritative=False, slot=slot),
+                  "template")
     budget.check_private_size(private_size)
     estimate = budget.estimate_new_private(private_size)
     if klass == "StandaloneVM":
         # A standalone's root is its own, counted at the template root's size.
         estimate += _estimate(budget._vol_size, tpl, "root")
-    elif klass == "DispVM":
-        # qubesd gives a named DispVM its disposable template's private size,
-        # whatever was asked, and the budget then counts it at that size.
-        estimate = max(estimate, _estimate(budget._vol_size, tpl, "private"))
     _check_budget(app, call, estimate)
     # Read after the lock, right before the create: a restriction the template
     # carries (`anon-vm`) must reach the child, including one added while this
     # call waited, and a read that fails refuses here, before anything is made.
     tpl_tags = core.tags_of(tpl)
     _reviewed(tpl)
-    extra = _project_badges(who) | ({core.PROXY} if proxy else set())
-    # Read BEFORE the copy, and again after it (`inqube.after_copy`): the root
-    # copied is the one the template had when it last stopped.
-    tpl_halted = klass != "StandaloneVM" or inqube.halted(tpl)
+    extra = {core.PROXY} if proxy else set()
 
     create_klass = "AppVM" if klass == "DispVMTemplate" else klass
+    _claim_name(app, call, name, "create", final=True)
     try:
         if klass == "StandaloneVM":
             vm = birth.create_copy(app, tpl, name, "StandaloneVM", label, standalone=True)
@@ -1085,13 +941,13 @@ def svc_spawn(app, call, req):
     except Exception as e:
         raise _create_failed(app, call, name, "create", e)
     call.landed = True
-    call.reached.add(name)
     step = "copy"
+    left = []
     try:
         if klass == "StandaloneVM":
             # Filled before it is in AI space: the stamp below is its first
-            # badge of ours (`birth`, "A copy is built in dom0's own order").
-            birth.fill_copy(app, vm, tpl, standalone=True)
+            # badge of ours (`birth`, "A copy is built in its own order").
+            left = birth.fill_copy(app, vm, tpl, standalone=True)
         # The network and the default disposable template are set and read
         # back while the qube is still outside AI space, so no start of it,
         # the caller's or anyone's, can boot it on Qubes' default network.
@@ -1102,19 +958,16 @@ def svc_spawn(app, call, req):
         step = "network check"
         if core.is_netvm(vm):
             raise RuntimeError("the new qube provides network")
-        if klass == "DispVMTemplate":
-            step = "disposable template flag"
-            vm.template_for_dispvms = True
-            if not core.is_dvmt(vm):
-                raise RuntimeError("template_for_dispvms did not read back")
         step = "label"
         restored.label(vm)
-        if klass == "StandaloneVM":
-            step = "services label"
-            inqube.after_copy(vm, tpl, tpl_halted)
         step = "birth stamp"
-        birth.stamp(birth.TagIO.for_vm(vm), tpl_tags, call.caller,
-                    _slot_badge(who, create_klass, klass == "DispVMTemplate"), extra)
+        io = birth.TagIO.for_vm(vm)
+        birth.stamp(io, tpl_tags,
+                    badge, extra,
+                    finish=False)
+        if klass == "DispVMTemplate":
+            step = "disposable template flag"
+            birth.make_dvmt(vm)
         if proxy:
             # Last, after the proxy badge: a qube that provides network
             # without it is a gateway, which the check fails in AI space.
@@ -1122,6 +975,8 @@ def svc_spawn(app, call, req):
             vm.provides_network = True
             if not core.is_netvm(vm):
                 raise RuntimeError("provides_network did not read back")
+        step = "birth stamp"
+        birth.done(io)                  # the block off last
     except Exception as e:
         raise _rollback(app, call, name, step, e)
     if private_size is not None:
@@ -1129,8 +984,17 @@ def svc_spawn(app, call, req):
             vm.volumes["private"].resize(private_size)
         except Exception as e:
             call.error_class = type(e).__name__
-            return {"ok": True, "name": name, "warning": "private_resize_failed"}
-    return {"ok": True, "name": name}
+            return _created(name, left, warning="private_resize_failed")
+    return _created(name, left)
+
+
+def _created(name, left, **more) -> dict:
+    """A create's reply; `not_copied` names what a copy left at its default
+    (`birth.fill_copy`), and is absent when it left nothing out."""
+    out = {"ok": True, "name": name, **more}
+    if left:
+        out["not_copied"] = list(left)
+    return out
 
 
 def _reviewed(vm) -> None:
@@ -1148,22 +1012,31 @@ def _reviewed(vm) -> None:
 
 
 def _clone_base(who, src) -> None:
-    """The template a clone is built on (an AppVM's, or a named DispVM's
-    disposable template) is checked as a spawn checks its template: never one
-    the anonymity gate stopped or the restore check holds or would hold, and
-    for a lead one on its project's approved list."""
+    """The template a clone is built on (an AppVM's; a disposable source is
+    refused right after this check) is checked as a spawn checks its template: never a
+    blocked one, one the restore check holds or would hold, or one another
+    qmcp instance holds or reaches, and for a lead one on its project's
+    approved list."""
     tpl = core.template_of(src)
     if tpl is None:
         return
-    tags = core.tags_of(tpl)
-    # A hidden project's disposable template is not the hub's to build on,
-    # whatever an older child of it still wears: its clone would snapshot the
-    # template's home at every start. Answered as a source that does not exist.
-    if who.is_hub() and projects.HUBBLIND in tags:
-        raise core.Refusal(core.NOT_FOUND)
-    if tags & {projects.BLOCKED, projects.STOPPED}:
+    try:
+        tags = core.tags_of(tpl)
+    except core.Gone:
+        # Not in qmcp-mgmt's list: a template outside AI space. Said in
+        # words, not as a failed read; a disposable is never cloned, whatever
+        # its template.
+        if core.klass_of(src) == "DispVM":
+            raise refuse("a disposable is not cloned; spawn a new disposable") from None
+        raise refuse("the source's template is outside AI space") from None
+    if projects.BLOCKED in tags:
         raise core.Refusal(core.BLOCKED_REFUSAL)
     _reviewed(tpl)
+    # Another qmcp instance's qube (its AI space, a slot of its, its hold), as
+    # `core.reference` refuses for a spawn's template: its AI may have root in
+    # it, so nothing of this instance is built on it.
+    if names.foreign_scope(tags):
+        raise refuse("the source's template belongs to another qmcp instance")
     if not who.is_hub() and core.name_of(tpl) not in who.project.templates:
         raise refuse("the source's template is not on this project's approved list")
 
@@ -1171,9 +1044,7 @@ def _clone_base(who, src) -> None:
 def _clone_target(app, who, src):
     """(the slot a clone of `src` lands in, its project record or None for
     p00 and no slot). A project the source names that has no record refuses:
-    the check reports such a badge, and a clone must not land on it. A hidden
-    project is not the hub's: its member answers as a qube that does not
-    exist, even one that lost its hidden badge."""
+    the check reports such a badge, and a clone must not land on it."""
     if not who.is_hub():
         # A lead clones only its own members, so the clone joins its project
         # whatever stray badge the source wears.
@@ -1186,19 +1057,17 @@ def _clone_target(app, who, src):
     except Exception as e:
         raise core.Refusal({"ok": False, "error": "project records cannot be read"},
                            error_class=type(e).__name__) from None
-    if p is not None and p.hidden:
-        raise core.Refusal(core.NOT_FOUND)
     if p is None:
         raise refuse("the source's project has no record")
     return slot, p
 
 
-def _clone_network(who, project, netvm) -> None:
+def _clone_network(app, who, project, netvm) -> None:
     """The hub's clone into a project sits on one of the project's worker
     networks, as the project's members do (a lead's clone is judged by
     `_lead_netvm`)."""
     if who.is_hub() and project is not None and netvm is not None \
-            and gateways.is_enrolled(netvm) and netvm not in project.named_networks():
+            and gateways.is_enrolled(app, netvm) and netvm not in project.named_networks():
         raise refuse("the source's network is not one of this project's worker networks")
 
 
@@ -1223,15 +1092,13 @@ def svc_clone(app, call, req):
         else birth.name_refusal(name, birth.read_name_prefix())
     if err:
         raise refuse(err)
-    if not who.is_hub():
-        call.proposed.add(name)         # inside the lead's own space
     if not isinstance(source, str):
         raise core.Refusal(core.NOT_FOUND)
     # The source must be managed: a clone is a managed, editable copy of
     # everything in it, which a guarded qube must never become. A guarded
     # qube may still be spawned FROM; see the residuals in CLAUDE.md for what a
     # spawn carries over. The hub may clone a template it manages.
-    src = _reach(call, source, core.operand, app, source, who)
+    src = core.operand(app, source, who)
     if core.is_netvm(src):
         # A proxy is born, never copied: its copy would provide network
         # without the badge that makes it one.
@@ -1244,17 +1111,16 @@ def svc_clone(app, call, req):
     err = _clone_name_refusal(name, who, project)
     if err:
         raise refuse(err)
-    call.proposed.add(name)             # inside the space the clone lands in
-    _claim_name(app, call, name)
     # A clone is the same kind of qube as its source, so the source always
     # answers for its own network — a cloned template stays off the network.
     netvm = _birth_netvm(app, call, {}, src, authoritative=True, slot=slot, project=project)
-    _clone_network(who, project, netvm)
+    _clone_network(app, who, project, netvm)
+    # The name last: every refusal above answers the same whatever it is.
+    _claim_name(app, call, name, "clone")
 
     call.fds.append(budget.acquire_create_lock())
     _recheck(app, call, netvm=netvm, slot=slot)
     who = call.principal
-    _claim_name(app, call, name)
     # Under the lock everything about the source is read again: a move, a
     # stop, a hold or a project command while this call waited must not be
     # copied past. The project's record is the one read now. The source's own
@@ -1264,6 +1130,11 @@ def svc_clone(app, call, req):
     who = call.principal
     _reviewed(src)
     _clone_base(who, src)
+    if core.klass_of(src) == "DispVM":
+        # A copy of a disposable is a named DispVM, which 2.0 does not make
+        # (qmcp-mgmt may not call admin.vm.Create.DispVM): refused in words,
+        # never as a create that failed.
+        raise refuse("a disposable is not cloned; spawn a new disposable")
     again, now = _clone_target(app, who, src)
     if again != slot or core.is_template(src) != src_is_template \
             or (now is None) != (project is None) \
@@ -1272,25 +1143,25 @@ def svc_clone(app, call, req):
     project = now
     _same_network(netvm, _birth_netvm(app, call, {}, src, authoritative=True, slot=slot,
                                       project=project), "source")
-    _clone_network(who, project, netvm)
+    _clone_network(app, who, project, netvm)
     _check_budget(app, call, _estimate(budget.persistent_bytes, src),
                   project if who.is_hub() else None)
 
     source_tags = core.tags_of(src)
-    extra = _project_badges(who, project if who.is_hub() else None)
-    # Read BEFORE the copy, and again after it (`inqube.after_copy`): the root
-    # copied is the one the source had when it last stopped.
-    src_halted = inqube.halted(src)
+    # Whether the copy becomes a disposable template: set only after its
+    # stamp (`birth.AFTER_STAMP`), never copied with the other properties.
+    src_dvmt = core.is_dvmt(src)
+    extra = set()
+    _claim_name(app, call, name, "clone", final=True)
     try:
-        vm = birth.create_copy(app, src, name, core.klass_of(src), _name_of(src.label))
+        vm = birth.create_copy(app, src, name, core.klass_of(src), core.ref_name(src.label))
     except Exception as e:
         raise _create_failed(app, call, name, "clone", e)
     call.landed = True
-    call.reached.add(name)
     # Filled before it is in AI space: the stamp is its first badge of ours.
     step = "copy"
     try:
-        birth.fill_copy(app, vm, src, standalone=False)
+        left = birth.fill_copy(app, vm, src, standalone=False)
         # Network and default disposable template before it joins AI space.
         step = "netvm assignment"
         _set_netvm(vm, netvm)
@@ -1301,14 +1172,18 @@ def svc_clone(app, call, req):
             raise RuntimeError("the new qube provides network")
         step = "label"
         restored.label(vm)
-        step = "services label"
-        inqube.after_copy(vm, src, src_halted)
         step = "birth stamp"
-        birth.stamp(birth.TagIO.for_vm(vm), source_tags, call.caller,
-                    None if slot is None else projects.member_badge(slot), extra)
+        io = birth.TagIO.for_vm(vm)
+        birth.stamp(io, source_tags,
+                    None if slot is None else projects.member_badge(slot), extra, finish=False)
+        if src_dvmt:
+            step = "disposable template flag"
+            birth.make_dvmt(vm)
+        step = "birth stamp"
+        birth.done(io)                  # the block off last
     except Exception as e:
         raise _rollback(app, call, name, step, e)
-    return {"ok": True, "name": name}
+    return _created(name, left)
 
 
 def _prop_direct(app, name, prop):
@@ -1352,7 +1227,7 @@ def _dispose(app, name) -> bool:
 
 
 def _disposable_template(app, call, template):
-    dvmt = _reach(call, template, core.reference, app, template, "template", call.principal)
+    dvmt = core.reference(app, template, "template", call.principal)
     if not core.is_dvmt(dvmt):
         raise refuse(f"template '{template}' must be a disposable template")
     _not_a_gateway(dvmt, "disposable template")
@@ -1360,8 +1235,18 @@ def _disposable_template(app, call, template):
 
 
 def svc_spawn_disposable(app, call, req):
+    """A disposable from a disposable template in reach: Qubes' own
+    CreateDisposable, whose target is the template. `keep` turns its
+    `auto_cleanup` off before its stamp, so it outlives one run (there is no
+    named DispVM: `admin.vm.Create.DispVM` would take any disposable template
+    as its argument, the operator's too)."""
     template = req.get("template")
+    keep = req.get("keep", False)
     call.summary.update({"template": _clip(template)})
+    if not isinstance(keep, bool):
+        raise refuse("keep must be true or false")
+    if keep:
+        call.summary["keep"] = True
     who = call.principal
     dvmt = _disposable_template(app, call, template)
     netvm = _birth_netvm(app, call, {}, dvmt, authoritative=True)
@@ -1378,7 +1263,7 @@ def svc_spawn_disposable(app, call, req):
     _reviewed(dvmt)
 
     source_tags = core.tags_of(dvmt)
-    extra = _project_badges(who)
+    extra = set()
     try:
         disp = app.qubesd_call(dvmt.name, "admin.vm.CreateDisposable").decode(errors="replace").strip()
     except Exception as e:
@@ -1391,30 +1276,37 @@ def svc_spawn_disposable(app, call, req):
     if not core.valid_qube_name(disp):
         raise refuse("disposable creation failed")
     call.summary["name"] = disp
-    call.reached.add(disp)              # this call's own disposable
     # Direct admin calls from here on: qubesadmin's domain cache lags
-    # CreateDisposable by seconds, so `app.domains[disp]` would raise. A
-    # preloaded disposable arrives already running on its template's network,
-    # which is the network it must have; it is left following that default,
-    # since a disposable lives only until it halts.
+    # CreateDisposable by seconds, so `app.domains[disp]` would raise. qubesd
+    # copies only the properties its template set explicitly, so a
+    # disposable of a template whose netvm follows the global default follows
+    # it too, and would move with it (a kept one outlives its run): its netvm
+    # is set explicitly whenever it follows a default or differs, and must
+    # read back explicit, as for every create. A preloaded disposable already
+    # running on the right network gets the same value, set explicitly.
     step = "network check"
     try:
         if _prop_direct(app, disp, "provides_network")[1] == "True":
             raise RuntimeError("the new qube provides network")
         step = "netvm assignment"
-        if (_prop_direct(app, disp, "netvm")[1] or None) != netvm:
-            app.qubesd_call(disp, "admin.vm.property.Set", "netvm",
-                            ("" if netvm is None else netvm).encode())
-        if (_prop_direct(app, disp, "netvm")[1] or None) != netvm:
+        want = "" if netvm is None else netvm
+        if _prop_direct(app, disp, "netvm") != (False, want):
+            app.qubesd_call(disp, "admin.vm.property.Set", "netvm", want.encode())
+        if _prop_direct(app, disp, "netvm") != (False, want):
             raise RuntimeError("netvm did not read back as set")
         step = "default_dispvm pin"
         app.qubesd_call(disp, "admin.vm.property.Set", "default_dispvm", b"")
         if _prop_direct(app, disp, "default_dispvm") != (False, ""):
             raise RuntimeError("default_dispvm did not read back as None")
+        if keep:
+            step = "keep"
+            app.qubesd_call(disp, "admin.vm.property.Set", "auto_cleanup", b"False")
+            if _prop_direct(app, disp, "auto_cleanup")[1] != "False":
+                raise RuntimeError("auto_cleanup did not read back as off")
         step = "label"
         restored.label_direct(app, disp)
         step = "birth stamp"
-        birth.stamp(birth.TagIO.for_qubesd(app, disp), source_tags, call.caller,
+        birth.stamp(birth.TagIO.for_qubesd(app, disp), source_tags,
                     _slot_badge(who, "DispVM"), extra)
     except Exception as e:
         call.error_class = type(e).__name__
@@ -1422,152 +1314,6 @@ def svc_spawn_disposable(app, call, req):
             raise refuse(f"{step} failed (rolled back)") from None
         raise refuse(f"{step} failed and rollback failed: qube '{disp}' needs manual cleanup in dom0") from None
     return {"ok": True, "name": disp}
-
-
-# ------------------------------------------------------------------ events
-
-def _split_tag_event(event: str):
-    for base in TAG_EVENT_BASES:
-        if event == base:
-            return base, None
-        if event.startswith(base + ":"):
-            return base, event[len(base) + 1:]
-    return None, None
-
-
-def _event_matches(event: str, filters) -> bool:
-    return any(event == f or event.startswith(f + ":") for f in filters)
-
-
-def _dispatcher(app):
-    import qubesadmin.events
-    return qubesadmin.events.EventsDispatcher(app)
-
-
-def svc_events(app, call, req, dispatcher_factory=None):
-    """A bounded window of admin events whose subject is in AI space.
-
-    The filter is a security boundary: dom0 sees every event for every qube.
-    A subject that can no longer be looked up (deleted) falls back to the set
-    taken when the window opened, and so does the `ai-managed` tag-delete
-    event, which fires after the tag is already gone. Tag events surface only
-    for the badges the hub may see; any other tag is dropped whole, event name
-    included, since real tag events carry the tag in their name.
-    """
-    if not call.principal.is_hub():
-        # Not in this release: a lead polls instead.
-        raise refuse("events are not available to leads")
-    duration = req.get("duration")
-    if isinstance(duration, bool) or not isinstance(duration, (int, float)):
-        raise refuse(f"duration must be a number in [{EVENTS_MIN_S}, {EVENTS_MAX_S}]")
-    duration = max(EVENTS_MIN_S, min(EVENTS_MAX_S, float(duration)))
-    qube = req.get("qube")
-    if qube is not None and not isinstance(qube, str):
-        raise refuse("qube must be a string or null")
-    filters = req.get("events")
-    if filters is not None:
-        if (not isinstance(filters, list) or len(filters) > EVENTS_MAX_FILTERS
-                or not all(isinstance(f, str) and 0 < len(f) <= EVENTS_MAX_FILTER_LEN
-                           for f in filters)):
-            raise refuse(f"events must be a list of at most {EVENTS_MAX_FILTERS} "
-                         f"non-empty strings of at most {EVENTS_MAX_FILTER_LEN} characters")
-    if qube is not None:
-        core.readable(app, qube, call.principal)
-
-    snapshot = set()
-    for vm in app.domains:
-        try:
-            tags = core.tags_of(vm)
-            if core.UMBRELLA in tags and projects.HUBBLIND not in tags:
-                snapshot.add(vm.name)
-        except core.Unreadable:
-            pass                            # removed since the list was read, or unread: left out
-
-    collected: list = []
-    warning: list = [None]
-
-    def include(subject_name, event, kwargs) -> bool:
-        base, tag = _split_tag_event(event)
-        if tag is None:
-            tag = kwargs.get("tag")
-        if base == "domain-tag-delete" and tag == core.UMBRELLA:
-            return subject_name in snapshot
-        try:
-            now = set(app.domains[subject_name].tags)
-            return core.UMBRELLA in now and projects.HUBBLIND not in now
-        except KeyError:
-            return subject_name in snapshot
-        except Exception:
-            return False
-
-    def handler(subject, event, **kwargs):
-        if hasattr(subject, "name"):
-            subject_name = subject.name
-            try:
-                klass = core.klass_of(subject)
-            except core.Unreadable:
-                klass = core.UNREADABLE
-        elif isinstance(subject, str) and subject:
-            subject_name = subject
-            try:
-                klass = app.domains[subject].klass
-            except Exception:
-                klass = core.UNREADABLE
-        else:
-            return
-        if not include(subject_name, event, kwargs):
-            return
-        if qube is not None and subject_name != qube:
-            return
-        if filters is not None and not _event_matches(event, filters):
-            return
-        if event.startswith("domain-feature-"):
-            # qubesd names a feature event after its key: dom0's own keys
-            # (the qmcp-id label, the restore check's owner record, the
-            # in-qube services' version) are dom0's bookkeeping, not the
-            # hub's. Only the keys the hub may set itself pass, as tag events
-            # pass only for the badges it may see.
-            key = event.split(":", 1)[1] if ":" in event else kwargs.get("feature")
-            if not isinstance(key, str) or not _feature_allowed(key):
-                return
-        base, tag = _split_tag_event(event)
-        if base is not None:
-            tag = tag if tag is not None else kwargs.get("tag")
-            if tag not in scope.TAG_VOCABULARY:
-                return
-            event = base
-        item = {"event": event, "subject": subject_name,
-                "subject_klass": klass, "ts": time.time()}
-        if base is not None:
-            item["tag"] = tag
-        collected.append(item)
-
-    import asyncio
-    dispatcher = (dispatcher_factory or _dispatcher)(app)
-    dispatcher.add_handler("*", handler)
-
-    async def listen():
-        try:
-            await asyncio.wait_for(dispatcher.listen_for_events(reconnect=False),
-                                   timeout=duration)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            pass
-        except Exception:
-            warning[0] = "event stream ended early"
-
-    try:
-        asyncio.run(listen())
-    except Exception:
-        warning[0] = "event stream failed"
-    # The window can outlast the hub's authority: the gate may stop it, or a
-    # restore hold it, while it listens. What it collected is answered only to
-    # a caller that is still the hub; a read that fails refuses.
-    if not core.principal(app, call.caller, core.read_hub()).is_hub():
-        raise core.Refusal(core.NOT_AUTHORIZED)
-    out = {"ok": True, "events": collected}
-    if warning[0] is not None:
-        out["warning"] = warning[0]
-    return out
 
 
 # ------------------------------------------------------------------ proposals
@@ -1585,10 +1331,6 @@ def svc_submit_proposal(app, call, req):
         proposal = proposals.normalise(req, birth.read_name_prefix())
     except proposals.Invalid as e:
         raise refuse(f"invalid proposal: {e}") from None
-    if proposal.get("type") == "project-create" and not proposal.get("anonymous") \
-            and _hub_mode():
-        raise refuse("invalid proposal: anonymous mode: every new project is anonymous "
-                     "(anonymous: true)")
     call.summary["subject"] = _clip(proposals.subject(proposal))
     try:
         pid, sha256, expires = proposals.submit(proposal, call.caller)
@@ -1627,7 +1369,6 @@ SERVICES = {
     "qmcp.ListAIManagedQubes": (svc_list, False),
     "qmcp.GetPropertyAIManaged": (svc_get_property, False),
     "qmcp.GetPoolStats": (svc_pool_stats, False),
-    "qmcp.AIManagedEvents": (svc_events, False),
     "qmcp.SetPropertyAIManaged": (svc_set_property, True),
     "qmcp.SetFeatureAIManaged": (svc_set_feature, True),
     "qmcp.LifecycleAIManaged": (svc_lifecycle, True),
@@ -1639,30 +1380,23 @@ SERVICES = {
 }
 
 
-#: Fixed vocabulary: says only that dom0's audit log is out of room.
-NO_AUDIT_ROOM = "refused: dom0's audit log has no room"
-
-
 #: Fixed vocabulary: this caller has put its day's share of lines on the log.
-NO_AUDIT_BUDGET = "refused: this caller's audit budget for the day (24 h of dom0's uptime) is spent"
+NO_AUDIT_BUDGET = "refused: this caller's audit budget for the day (24 h of qmcp-mgmt's uptime) is spent"
 #: Fixed vocabulary: the caller's audit counter cannot be kept (qmcp check fails).
 NO_AUDIT_COUNTER = "refused: this caller's audit counter cannot be kept"
 
 
-def _note_capped(caller, counter: str, kind: str, slot=None) -> None:
-    """One chain line for the first call of a caller withheld in an hour or
+def _note_capped(caller, counter: str, kind: str) -> None:
+    """One audit line for the first call of a caller withheld in an hour or
     a day; the counter keeps the rest, and `qmcp check` names them. It names
-    no qube, and goes where the caller's own lines go (its project's, for a
-    lead), never where a qube its withheld call named would send it: that
-    name is the caller's to choose, and could send the line nowhere."""
-    where = audit_mod.place(None, None, () if slot is None else (slot,))
+    no qube."""
     period = audit_mod.first_capped(counter, kind)
     if period is None:
         return
     audit_mod.audit(audit_mod.CAPPED_SERVICE, caller, {"cap": kind, "period": period}, False,
                     "this caller's lines past its " + ("hourly cap" if kind == "hour"
                                                        else "daily budget")
-                    + " are counted, not logged", slots=where)
+                    + " are counted, not logged")
 
 
 def main(service: str, stdin=None, environ=None, app_factory=None, out=None) -> int:
@@ -1671,8 +1405,8 @@ def main(service: str, stdin=None, environ=None, app_factory=None, out=None) -> 
     if entry is None:
         return core.emit(call, {"ok": False, "error": "unknown service"}, audit=False, out=out)
     handler, state_changing = entry
-    # Audited only once the caller is a principal and the log has room: a
-    # refusal before that (no call slot, no principal, no room) changes
+    # Audited only once the caller is a principal: a refusal before that (no
+    # call slot, no principal) changes
     # nothing, and auditing it would let anything that can make the call fill
     # the log. A principal's calls that changed nothing (refused, failed, or a
     # feature, or a property set explicitly, set to the value already there)
@@ -1683,17 +1417,8 @@ def main(service: str, stdin=None, environ=None, app_factory=None, out=None) -> 
     # (`audit.AUDIT_LINES_PER_DAY`), refused before it acts once spent; a kill
     # acts past it, its line then under the hourly cap. So a principal adds
     # at most its budget and its hourly cap a day, kills included.
-    # Where the line goes is worked out before the call acts (its caller's
-    # project, and the badges of the qubes the request names) and again after
-    # (`audit.place`). A line whose mode is none is written nowhere, but it is
-    # counted, capped and spends the budget like any other, and is written
-    # (as the same padded write, `audit.audit`) exactly when another would be:
-    # otherwise the time a call takes past a cap tells a principal which names
-    # belong to a project logging nowhere. The room asked for is the room on
-    # every chain the install may write, whatever this line's place, so a
-    # refusal for room never says where a line was going. In install mode
-    # none every line goes nowhere, so none is counted: all cost the same.
-    audited, only_done, over, kill_capped = False, False, False, False
+    # In install mode none no line is written, so none is counted.
+    audited, over, kill_capped = False, False, False
     counter = None
     try:
         call.caller = core.caller(environ)
@@ -1707,41 +1432,34 @@ def main(service: str, stdin=None, environ=None, app_factory=None, out=None) -> 
             call.fds.append(core.acquire_call_slot(core.LEADS_POOL_KEY, limit=core.LEADS_POOL))
         # The request is read before the caller's authority is checked, so a
         # request still arriving cannot outlast the authority it was checked
-        # against: a lead removed meanwhile is refused here.
-        req = core.read_request(sys.stdin if stdin is None else stdin)
+        # against: a lead removed meanwhile is refused here. Which qube sent
+        # it is read first (a lead's UUID), so a lead replaced under the same
+        # name meanwhile is another qube by the time it is checked.
         app = (app_factory or _local_app)()
-        call.principal = core.principal(app, call.caller, hub)
+        sender = core.sender_uuid(app, call.caller, hub)
+        req = core.read_request(sys.stdin if stdin is None else stdin)
+        call.principal = core.principal(app, call.caller, hub, sender=sender)
         if state_changing:
-            # Nothing changes without its line: below the floor, refused first.
-            # A kill only takes away, so it goes on. Not a shut-down request:
-            # dom0 accepts one again while the qube is still stopping, so it
-            # could be repeated without end; a kill of a halted qube is refused.
+            # A kill only takes away, so it goes on past the day's budget. Not
+            # a shut-down request: qubesd accepts one again while the qube is
+            # still stopping, so it could be repeated without end; a kill of a
+            # halted qube is refused.
             lowers = (service == "qmcp.LifecycleAIManaged" and isinstance(req, dict)
                       and req.get("action") == "kill")
-            call.where = audit_mod.request_place(app, service, req, call.principal.slot)
             counter = None if audit_mod.install_mode()[0] == "none" else os.path.join(
                 core.RUN_DIR, "calls", f"{call.caller}{audit_mod.REFUSED_SUFFIX}")
             # A day's share of the log per caller: past it, refused before it
             # acts, and counted rather than logged, so one principal cannot
-            # spend the others' room. A kill goes on.
-            # A kill acts past the budget too, since it only takes away; but
-            # its line then falls under the hourly cap, so start-and-kill
-            # cycles cannot bring the shared floor nearer for everyone.
+            # spend the others' room. A kill's line then falls under the
+            # hourly cap, so start-and-kill cycles cannot fill the log.
             kill_capped = counter is not None and lowers and audit_mod.budget_spent(counter)
             left = True if lowers or counter is None else audit_mod.budget_left(counter)
             if not left:
                 over = True
                 if left is False:
-                    _note_capped(call.caller, counter, "day", call.principal.slot)
+                    _note_capped(call.caller, counter, "day")
                 raise core.Refusal({"ok": False, "error": NO_AUDIT_BUDGET if left is False
                                     else NO_AUDIT_COUNTER})
-            if not audit_mod.install_room():
-                if not lowers:
-                    raise core.Refusal({"ok": False, "error": NO_AUDIT_ROOM})
-                # Below the floor only a kill dom0 accepted is logged: a
-                # refused one changes nothing, and logging it would let a
-                # principal fill the disk past the floor.
-                only_done = True
             audited = True
         payload = handler(app, call, req)
     except core.Refusal as r:
@@ -1758,37 +1476,19 @@ def main(service: str, stdin=None, environ=None, app_factory=None, out=None) -> 
         print(f"{service}: unhandled {type(e).__name__}", file=sys.stderr)
         payload = {"ok": False, "error": "internal error"}
     ok = bool(payload.get("ok"))
-    log = audited and (ok or not only_done) and not over
-    if log:
-        # After the call: a qube it created or moved wears its badges now.
-        # A proposal's subject is the hub's own words about what it asks for,
-        # never a qube it acts on: its line goes where the hub's own lines go.
-        if service != "qmcp.SubmitProposal":
-            placing = call.summary
-            if not ok:
-                # A refused call is placed by what the service reached, never
-                # by what the request names: a qube it did not judge in its
-                # caller's reach would let the caller choose where its own
-                # line goes, and its name is not the line's to keep. The
-                # uniform not-found answer is out of reach for every name.
-                if payload == core.NOT_FOUND:
-                    call.reached.clear()
-                call.summary, placing, call.where = audit_mod.refused_place(
-                    call.summary, call.where, audit_mod.request_names(service, req),
-                    call.reached, call.proposed, call.principal.slot)
-            call.where = audit_mod.place(app, placing, call.where)
+    log = audited and not over
     changed = ok and not call.noop or call.landed
     if log and counter is None:
         pass                            # install mode none: nothing is counted
     elif log and (not changed or kill_capped) and call.caller is not None:
         # A call that changed nothing (failed without creating a qube, or a
         # set to the value already there): capped per caller. A shut-down
-        # request dom0 accepted is logged every time, repeated or not. A qubesd
+        # request qubesd accepted is logged every time, repeated or not. A qubesd
         # call that raised after its change landed is, past the cap, only
         # counted (per caller, on tmpfs): qmcp check names the caller.
         log = audit_mod.take_refusal(counter)
         if not log:
-            _note_capped(call.caller, counter, "hour", call.principal.slot)
+            _note_capped(call.caller, counter, "hour")
     elif log and counter is not None:
         audit_mod.spend(counter)        # a line of a change: against the day's budget
     rc = core.emit(call, payload, audit=log, out=out)

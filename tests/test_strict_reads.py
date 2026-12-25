@@ -11,7 +11,7 @@ or it does what was asked, and it never reports done what it left undone.
 
 `fakequbes` fails tag reads as qubesadmin's do (`tag.List` and `tag.Get`, each
 optionally `:<qube>`) and property reads with its AttributeError. The last
-class walks the dom0 library's source for the pattern itself.
+class walks the library's (dom0/qmcp) source for the pattern itself.
 """
 from __future__ import annotations
 
@@ -26,7 +26,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dom0"))
 sys.path.insert(0, str(HERE))
 
-from qmcp import birth, budget, core, fleet, gateways, projects, proposals, scope  # noqa: E402
+import policyview  # noqa: E402
+from qmcp import birth, budget, core, fleet, gateways, names, projects, proposals, scope  # noqa: E402
 from fakequbes import GiB  # noqa: E402
 from test_dom0 import HUB  # noqa: E402
 from test_projects import LEAD, ProjectBase  # noqa: E402
@@ -138,12 +139,11 @@ class Services(StrictBase):
         self.assertTrue(self.exists("ai-dvm-g"))
 
     def test_a_recheck_that_fails_refuses_even_a_managed_qube(self):
-        # The first tag.List of the qube is the audit's (where the line goes:
-        # one that fails sends it to RAM and refuses nothing); the hub's first
-        # is the by-name check, its second the re-check on the object, there
-        # because its tags may have changed in between. Either of those failing
-        # alone refuses the qube, as a qube outside AI space is refused.
-        for key, plan in (("tag.List:ai-work2", "ok fail"), ("tag.List:ai-work2", "ok ok fail")):
+        # The by-name check is one tag.Get. The first tag.List of the qube is
+        # the re-check on the object, there because its tags may have changed
+        # in between. Either of those two checks failing alone refuses the
+        # qube, as a qube outside AI space is refused.
+        for key, plan in (("tag.Get:ai-work2", "fail"), ("tag.List:ai-work2", "fail")):
             self.app.fail_reads(key, plan)
             r = self.call("qmcp.LifecycleAIManaged", {"name": "ai-work2", "action": "start"})
             fired = self.app.failed[key]
@@ -190,23 +190,16 @@ class Services(StrictBase):
             else:
                 self.assertFalse(self.exists(name), why)
 
-    def test_the_hubs_own_lookup_that_fails_refuses_its_birth_network(self):
-        # A failed lookup of the hub is no "no network of its own", which would
-        # fall through to birth-egress.
+    def test_a_create_never_looks_the_hub_up_for_its_birth_network(self):
+        # The hub is outside qmcp-mgmt's scope: its birth network is the
+        # configured birth egress, so a lookup of the hub that would fail is
+        # never made.
         self.egress("ai-net-router")
         self.app.fail.add(f"lookup:{HUB}")
         r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-b1", "template": "ai-debian-13",
                                                   "label": "red"})
-        self.assertEqual(r, {"ok": False, "error": "read failed"})
-        self.assertFalse(self.exists("ai-hub-b1"))
-        # No network asked for: nothing to resolve, so nothing that failed to read.
-        r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-b0", "template": "ai-debian-13",
-                                                  "label": "red", "netvm": None})
         self.assertTrue(r["ok"], r)
-        self.app.fail.clear()
-        self.assertTrue(self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-b1",
-                                                              "template": "ai-debian-13",
-                                                              "label": "red"})["ok"])
+        self.assertEqual(self.app.domains["ai-hub-b1"].netvm.name, "ai-net-router")
 
     def test_the_cap_never_skips_a_qube_it_cannot_read(self):
         req = {"name": "ai-hub-new", "template": "ai-debian-13", "label": "red", "netvm": None}
@@ -230,8 +223,9 @@ class Services(StrictBase):
         r = self.call("qmcp.GetPropertyAIManaged", {"name": "ai-work", "property": "tags"})
         self.assertFalse(r["ok"])                   # never [] for tags it could not read
         self.app.fail.clear()
-        # In AI space (the by-name check and the re-check), then the read fails.
-        self.app.fail_reads("tag.List:ai-work", "ok ok fail")
+        # In AI space (the by-name tag.Get, then the re-check's tag.List), then
+        # the read fails.
+        self.app.fail_reads("tag.List:ai-work", "ok fail")
         r = self.call("qmcp.GetPropertyAIManaged", {"name": "ai-work", "property": "tags"})
         self.assertEqual(r, {"ok": False, "error": "read failed"})
         self.app.fail.clear()
@@ -282,18 +276,26 @@ class Commands(StrictBase):
                     fleet.revoke(self.app, "ai-work", shutdown=False)
                 except fleet.RoleError:
                     continue
-                self.assertFalse({t for t in self.raw("ai-work") if birth.controlled(t)}, why)
+                # qmcp-guarded stays: it only keeps AI space out.
+                self.assertFalse({t for t in self.raw("ai-work")
+                                  if birth.controlled(t) and t != core.GUARDED}, why)
                 self.assertIsNone(vm._props["default_dispvm"], why)
 
     def test_revoke_reads_its_strip_back(self):
         # A badge that is still there after the strip (re-added meanwhile, or
-        # a remove that did nothing) is said, never reported revoked.
-        tags = self.app.domains["ai-work"].__dict__["tags"]
+        # a remove that did nothing) is said, never reported revoked, and the
+        # qube stays in AI space. `ai-managed` itself comes off last, when
+        # qmcp-mgmt can no longer read the qube: qubesd's reply to the
+        # remove is the answer there.
+        vm = self.app.domains["ai-work"]
+        vm.tags.add("qmcp-proj-p00")
+        tags = vm.__dict__["tags"]
         real = tags.discard
-        tags.discard = lambda t: None if t == "ai-managed" else real(t)
+        tags.discard = lambda t: None if t == "qmcp-proj-p00" else real(t)
         with self.assertRaises(fleet.RoleError) as cm:
             fleet.revoke(self.app, "ai-work", shutdown=False)
-        self.assertIn("still wears ai-managed", str(cm.exception))
+        self.assertIn("still wears qmcp-proj-p00", str(cm.exception))
+        self.assertIn("ai-managed", self.raw("ai-work"))
 
     def test_a_removed_lead_never_keeps_its_routed_badges(self):
         ops = {"remove": lambda: fleet.remove_lead(self.app, "osint"),
@@ -318,25 +320,22 @@ class Commands(StrictBase):
                         self.assertTrue(tags is None or "qmcp-lead-p01" not in tags,
                                         f"{op}, {why}: record cleared, lead still wears {tags}")
 
-    def test_enrolling_never_accepts_what_it_cannot_read(self):
+    def test_a_gateway_is_never_usable_past_what_it_cannot_read(self):
         fw = self.app.domains["sys-firewall"]
-        self.app.vm("sys-whonix-x", provides_network=True, netvm=fw, tags={"anon-gateway"},
-                    features={"qubes-firewall": "1"})
+        self.app.vm("sys-whonix-x", provides_network=True, netvm=fw,
+                    tags={"anon-gateway", "qmcp-use"}, features={"qubes-firewall": "1"})
         self.app.vm("gw-x", template=self.app.domains["ai-debian-13"], provides_network=True,
-                    netvm=fw, features={"qubes-firewall": "1"})
+                    netvm=fw, features={"qubes-firewall": "1"}, tags={"qmcp-use"})
         self.app.vm("gw-box", provides_network=True, netvm=fw, tags={"ai-dump"},
                     features={"qubes-firewall": "1"})
         cases = [("sys-whonix-x", ["tag.List:sys-whonix-x"]),
                  ("gw-x", ["get.template:gw-x", "tag.List:ai-debian-13"]),
                  ("gw-box", ["tag.List:gw-box"])]
         for name, keys in cases:
-            with self.assertRaises(fleet.RoleError):
-                fleet.enroll_gateway(self.app, name)
+            self.assertTrue(fleet.gateway_refusal({vm.name: vm for vm in self.app.domains},
+                                                  name, HUB), name)
             for key in keys:
                 for why in self.each_failure(key):
-                    with self.assertRaises(fleet.RoleError, msg=why):
-                        fleet.enroll_gateway(self.app, name)
-                    self.assertNotIn(name, gateways.load(), why)
                     self.assertTrue(fleet.gateway_refusal(
                         {vm.name: vm for vm in self.app.domains}, name, HUB), why)
 
@@ -361,10 +360,15 @@ class Commands(StrictBase):
                 self.assertNotIn("qmcp-guarded", self.raw("ai-osint-w1"), why)
 
     def test_a_slot_is_never_reused_past_a_badge_it_cannot_read(self):
+        # p03 the only free slot: a create skips a slot with leftover badges
+        # for the next clean one, so with others free it never comes
+        # to reusing p03 at all.
+        from unittest import mock
         self.app.vm("ai-stray", tags={"qmcp-proj-p03"})
         for key in ("tag.List:ai-stray",):
             for why in self.each_failure(key):
-                with self.assertRaises(fleet.RoleError, msg=why):
+                with mock.patch.object(projects, "free_slots", return_value=["p03"]), \
+                        self.assertRaises(fleet.RoleError, msg=why):
                     fleet.create_project(self.app, "newp", "template", "ai-debian-13",
                                          networks=[None], quota=GiB)
                 self.assertIsNone(projects.find(projects.load(), "newp"), why)
@@ -375,15 +379,6 @@ class Commands(StrictBase):
             for why in self.each_failure(key):
                 with self.assertRaises(fleet.RoleError, msg=why):
                     fleet.edit_project(self.app, "osint", networks=[None])
-        gw2 = self.app.vm("gw2", provides_network=True, netvm=self.app.domains["sys-firewall"],
-                          features={"qubes-firewall": "1"})
-        self.enroll("gw2")
-        self.app.domains["ai-work2"]._props["netvm"] = gw2
-        for key in ("tag.List:ai-work2",):
-            for why in self.each_failure(key):
-                with self.assertRaises(fleet.RoleError, msg=why):
-                    fleet.remove_gateway(self.app, "gw2")
-                self.assertIn("gw2", gateways.load(), why)
 
     def test_a_move_never_crosses_slots_unconfirmed(self):
         for key in ("tag.List:ai-osint-w2",):
@@ -427,12 +422,21 @@ class Commands(StrictBase):
         self.assertIn("ai-managed", self.raw("ai-work"))
         # The listings say what they could not read, never a default.
         self.app.fail.clear()
-        self.app.fail.add("tag.List:sys-firewall")          # ai-net-router's upstream
+        self.app.fail.add("get.netvm:ai-net-router")        # so its upstream is not known
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             cli.main(["gateway", "list"])
         self.assertIn("whether its upstream ignores its firewall rules cannot be read", out.getvalue())
         self.assertEqual(out.getvalue().count("ignores its firewall rules"), 1)   # never the claim
+        # A qube whose tags do not read may wear qmcp-use: no list at all,
+        # never one without it.
+        self.app.fail.clear()
+        self.app.fail.add("tag.List:sys-firewall")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["gateway", "list"])
+        self.assertEqual((rc, out.getvalue()), (1, ""))
+        self.assertIn("cannot read the tags of sys-firewall", err.getvalue())
         self.app.fail.clear()
         self.app.fail.add("tag.List:ai-work")
         out = io.StringIO()
@@ -470,13 +474,20 @@ class Commands(StrictBase):
 
 
     def test_the_gateway_list_counts_a_qube_it_cannot_read(self):
-        # Outside AI space, a qube on the router is no user; whose tags cannot
-        # be read, it may be one: counted, as remove_gateway counts it.
+        # Outside AI space, a qube on the router is no user; one in AI space
+        # whose network cannot be read may be one: counted. One whose tags
+        # cannot be read may itself be enrolled, so there is no list at all.
         self.app.vm("outsider", netvm=self.app.domains["ai-net-router"])
         users = lambda: {r["name"]: r for r in fleet.gateway_rows(self.app)}["ai-net-router"]["used_by"]  # noqa: E731
         self.assertNotIn("outsider", users())
+        self.app.domains["ai-work2"]._props["netvm"] = None
+        self.assertNotIn("ai-work2", users())
+        self.app.fail.add("get.netvm:ai-work2")
+        self.assertIn("ai-work2", users())
+        self.app.fail.clear()
         self.app.fail.add("tag.List:outsider")
-        self.assertIn("outsider", users())
+        with self.assertRaises(gateways.GatewaysUnreadable):
+            fleet.gateway_rows(self.app)
 
     def test_a_failed_read_never_stops_the_kill_of_a_stripped_lead(self):
         # Its badges come off first; a read-back that fails must not stop the
@@ -558,13 +569,14 @@ class Commands(StrictBase):
                   ("in AI space now",)),
                  ("guard", "ai-work2", lambda: fleet.guard(self.app, "ai-work2"), ("now, but",)),
                  ("revoke", "ai-work", lambda: fleet.revoke(self.app, "ai-work", shutdown=False),
-                  ("taken off, but",)),
+                  ("taken off, but", "is blocked and guarded now",
+                   "could not be read back")),
                  ("move", "ai-osint-w2", lambda: fleet.move(self.app, "ai-osint-w2", "none"),
                   ("taken out of",)),
                  ("move in", "ai-hubq", lambda: fleet.move(self.app, "ai-hubq", "osint",
                                                            confirm=True),
                   ("taken out of", "put in", "was given qmcp-blocked for the move, but",
-                   "may still wear qmcp-blocked")),
+                   "may still wear qmcp-blocked", "may still wear mcp-held")),
                  ("keep old", LEAD, lambda: fleet.set_lead(self.app, "osint", "template",
                                                            "ai-debian-13", lead_netvm="none",
                                                            keep_old=True,
@@ -612,13 +624,12 @@ class Commands(StrictBase):
                                  quota=GiB, dump=True)
         self.assertIn("no qube name", str(cm.exception))
         self.assertFalse(self.exists("ai-42-lead"))
-        for req in ({"type": "project-create", "title": "t", "label": "42", "dump": True,
-                     "lead": {"from": "template", "qube": "ai-debian-13"}, "networks": [None],
-                     "quota": GiB},
-                    {"type": "project-dump", "title": "t", "project": "42"}):
-            with self.assertRaises(proposals.Invalid, msg=req) as cm:
-                proposals.normalise(req, "ai-")
-            self.assertIn("42-dump, which is no qube name", str(cm.exception))
+        req = {"type": "project-create", "title": "t", "label": "42", "dump": True,
+               "lead": {"from": "template", "qube": "ai-debian-13"}, "networks": [None],
+               "quota": GiB}
+        with self.assertRaises(proposals.Invalid, msg=req) as cm:
+            proposals.normalise(req, "ai-")
+        self.assertIn(f"{names.sink_name('42')}, which is no qube name", str(cm.exception))
 
 
 # ======================================================================= qmcp check
@@ -630,19 +641,16 @@ class Check(StrictBase):
 
     def setUp(self):
         super().setUp()
-        pol, share, rpc = self.tmp / "pol", self.tmp / "lib" / "share", self.tmp / "rpc"
-        for d in (pol, share, rpc):
+        share, rpc = self.tmp / "lib" / "share", self.tmp / "rpc"
+        for d in (share, rpc):
             d.mkdir(parents=True, exist_ok=True)
-        text = (HERE.parent / "policy" / fleet.POLICY_NAME).read_text()
-        for d in (pol, share):
-            (d / fleet.POLICY_NAME).write_text(text)
+        for name in ("30-qmcp.policy", "instance.py"):
+            shutil.copyfile(HERE.parent / "policy" / name, share / name)
         from qmcp.services import SERVICES
         for s in SERVICES:
             (rpc / s).write_text("")
-        # dom0's copy of the in-qube services, as install.sh keeps it.
-        shutil.copytree(HERE.parent / "template-rpc", self.tmp / "lib" / "template-rpc")
-        self.env = dict(policy_dir=str(pol), lib_dir=str(self.tmp / "lib"), rpc_dir=str(rpc),
-                        legacy_paths=(), system_info={"domains": {}})
+        self.env = dict(lib_dir=str(self.tmp / "lib"), rpc_dir=str(rpc),
+                        policy_run=policyview.Qrexec(self.app))
         self.app.domains["ai-gw-unbadged"].tags.add("qmcp-guarded")
 
     def check(self):
@@ -663,8 +671,6 @@ class Check(StrictBase):
              ["get.provides_network:ai-gw-unbadged", "tag.List:ai-gw-unbadged"]),
             ("drop boxes", lambda a: a.domains["ai-sink"].tags.add("ai-managed"),
              ["tag.List:ai-sink"]),
-            ("tier tags", lambda a: a.domains["ai-work"].tags.add("ai-full"),
-             ["tag.List:ai-work"]),
             ("no template in a project", lambda a: a.domains["ai-dvm"].tags.add("qmcp-proj-p01"),
              ["get.template_for_dispvms:ai-dvm", "tag.List:ai-dvm"]),
             ("leads", lambda a: a.domains["ai-work"].tags.update({"qmcp-lead", "qmcp-lead-p01"}),
@@ -730,9 +736,9 @@ class Check(StrictBase):
         self.assertIs(rows["ai-remote"]["dvmt"], False)
         self.assertIsNone(rows["ai-remote"]["netvm"])           # no network, never unreadable
         self.assert_green()
-        with self.assertRaises(fleet.RoleError) as cm:
-            fleet.enroll_gateway(self.app, "ai-remote")
-        self.assertIn("does not provide network", str(cm.exception))
+        self.assertFalse(gateways.is_enrolled(self.app, "ai-remote"))
+        self.assertIn("does not provide network", fleet.gateway_refusal(
+            {vm.name: vm for vm in self.app.domains}, "ai-remote", HUB) or "")
 
     def test_a_target_whose_tags_fail_is_no_target_outside_ai_space(self):
         # ai-work2 points at ai-dvm, in AI space: with ai-dvm's tags unread, the
@@ -766,9 +772,9 @@ class Check(StrictBase):
         rows = {r["name"]: r for r in fleet.listing(self.app)}
         self.assertIn("ai-work", rows)               # never dropped from the operator's view
         # What the tags say is not known: never shown as no slot or no badges.
-        self.assertEqual({k: rows["ai-work"][k] for k in ("state", "slot", "lead", "owner", "badges")},
+        self.assertEqual({k: rows["ai-work"][k] for k in ("state", "slot", "lead", "badges")},
                          {"state": fleet.UNREADABLE, "slot": fleet.UNREADABLE,
-                          "lead": fleet.UNREADABLE, "owner": fleet.UNREADABLE, "badges": None})
+                          "lead": fleet.UNREADABLE, "badges": None})
 
 
 # ======================================================================= the second tick
@@ -802,34 +808,42 @@ QUBE_PROPERTIES = frozenset({
 #: (module, function) whose `try` reads a qube property and does not re-raise,
 #: with the reason its answer on failure is the restrictive one, or is reported.
 ALLOWED_TRY = {
+    ("fleet.py", "_release_sink"): "a deleted project's kept sink: a read or a qmcp-birth "
+                                   "that does not come off is a failure of the delete that "
+                                   "names the dom0 step; Gone is the sink out of sight, the "
+                                   "aim; the slot's own read after it decides whether it is free",
+    ("fleet.py", "_undo_sink"): "a rollback's strip of a finished sink: Gone after qmcp-birth "
+                                "came off is the sink leaving sight, which is the aim; any other "
+                                "failure is reported with the dom0 step (qvm-remove), and the "
+                                "create is failing anyway",
+    ("fleet.py", "_let_go"): "only KeyError, from removing a leaving feature that is not there: "
+                             "a removal that fails any other way stops the revoke in AI space, "
+                             "and the read-back after it says what is left",
+    ("fleet.py", "_revoke"): "a badge whose removal fails is reported, and the revoke stops "
+                             "after its pin and kill, in AI space, blocked; the read-back after "
+                             "the removals is strict and names what is left",
+    ("restored.py", "let_go_inherited_birth"): "Gone is the disposable leaving sight, which is "
+                                               "the aim; any other failure is reported "
+                                               "(`let_go_failed`, exit 3) and tried again next "
+                                               "pass",
     ("fleet.py", "_off_a_proxy"): "revoke only takes authority away and stays open: a network "
                                   "that does not read is left as it is, a clear that fails is "
                                   "reported, and qmcp check names a qube still on a proxy",
     ("fleet.py", "_move"): "a provides_network write for --proxy that fails is reported as a "
                            "failed step, with the command that finishes it",
-    ("anon.py", "_power"): "a state that does not read is `unknown`, and only `Halted` is down",
-    ("inqube.py", "halted"): "a state that does not read is not halted: a copy's label claims "
-                             "less",
     ("fleet.py", "_remove_qube"): "every failure is returned and reported as not removed",
     ("proposals.py", "_qube_reasons"): "a read that fails adds a reason for the second tick: a "
                                        "reason, never one fewer",
     ("restored.py", "_reject"): "only a label already absent (KeyError) is passed over; any other "
-                               "failure raises and the reject reports it, with the badges off",
-    ("restored.py", "_settle"): "the hold's read-back after its second wait: a read that fails "
-                                "is reported in the pass's result and on the audit chain as not "
-                                "held, and makes the gate exit 3, as in hold",
-    ("restored.py", "hold"): "a hold that fails is reported in the pass's result and on the audit "
-                             "chain, and tried again next run; the qube is never taken as reviewed",
-    ("inqube.py", "refresh"): "a qube whose label cannot be read is reported as not judged and "
-                              "not written into; a failed write leaves its label as it was",
-    ("anon.py", "_tag"): "a badge write; its failure is returned and goes in the gate's report",
-    ("anon.py", "block"): "autostart off is a write; its failure goes in the gate's report",
+                               "failure raises and the reject reports it, with the badges off; "
+                               "a badge whose removal fails is reported, and the reject stops "
+                               "before the hold comes off, held, blocked and guarded; the "
+                               "read-back after the removals is strict and names what is left",
     ("birth.py", "resolve_egress"): "a failed read answers 'unresolved', which refuses the create",
     ("budget.py", "_vol_size"): "only KeyError: the qube has no such volume, or is gone",
-    ("cli.py", "cmd_gateway"): "the command's own error handler: it prints the error, exits 1",
     ("cli.py", "cmd_project"): "the command's own error handler: it prints the error, exits 1",
-    ("fleet.py", "apply_migration"): "writes; each failure is reported FAILED",
     ("fleet.py", "_undo_lead"): "a write and its read-back; the failure is returned and reported",
+    ("fleet.py", "_undo_existing"): "a write and its read-back; the failure is returned and reported",
     ("proposals.py", "_netvm_name"): "UNREADABLE is no network in use: a reason, never one fewer",
     ("proposals.py", "_wears_lead_badge"): "None counts as a removal: a reason, never one fewer",
     ("proposals.py", "_model_slots_of"): "None adds a may-be-shared reason: a reason, never one "
@@ -837,10 +851,6 @@ ALLOWED_TRY = {
     ("services.py", "svc_list"): "the label is shown, as UNREADABLE when it fails",
     ("services.py", "svc_set_feature"): "the read-back is shown, as UNREADABLE when it fails",
     ("services.py", "svc_spawn"): "a resize that fails is reported as a warning",
-    ("services.py", "include"): "an event whose subject cannot be read is dropped; one whose "
-                                "subject is gone is kept only if it was in AI space when the "
-                                "window opened",
-    ("services.py", "handler"): "the event's class is shown, as UNREADABLE when it fails",
 }
 
 
@@ -905,12 +915,10 @@ def lenient_reads(tree) -> list:
 #: added beside them, which needs its own look (and a count raised here).
 ALLOWED_TRY_COUNT = {
     ("fleet.py", "_off_a_proxy"): 2,
-    ("anon.py", "block"): 2,
-    ("birth.py", "resolve_egress"): 2,
-    ("inqube.py", "refresh"): 2,
-    ("restored.py", "_settle"): 2,
+    ("birth.py", "resolve_egress"): 1,
     ("services.py", "svc_list"): 2,
     ("services.py", "svc_set_feature"): 3,
+    ("restored.py", "_reject"): 2,
 }
 
 
@@ -927,7 +935,7 @@ def unallowed_trys(scanned) -> list:
 
 class NoLenientReads(unittest.TestCase):
     """A qube property read with a default answers a failed read with that
-    default. In the dom0 library, `getattr` with a default, `hasattr` and
+    default. In the library (dom0/qmcp), `getattr` with a default, `hasattr` and
     `_safe` around a qube property are refused here, and so is a `try` that
     reads one and swallows the failure, unless ALLOWED_TRY names its function
     with the reason its answer is the restrictive one, or is reported."""
@@ -954,10 +962,10 @@ class NoLenientReads(unittest.TestCase):
     def test_a_second_try_in_an_allowed_function_is_found(self):
         # Teeth: an allowed function that grows another swallowing try.
         one = "    try:\n        a = vm.uuid\n    except Exception:\n        a = None\n"
-        src = "def hold(vm):\n" + one + one.replace("uuid", "label") + "    return a\n"
-        scanned = [("restored.py", lenient_reads(ast.parse(src)))]
+        src = "def _undo_sink(vm):\n" + one + one.replace("uuid", "label") + "    return a\n"
+        scanned = [("fleet.py", lenient_reads(ast.parse(src)))]
         self.assertEqual(unallowed_trys(scanned),
-                         ["restored.py: hold has 2 swallowing try(s), 1 allowed"])
+                         ["fleet.py: _undo_sink has 2 swallowing try(s), 1 allowed"])
 
     def test_every_allowance_is_still_used(self):
         used = {(m, fn) for m, reads in self.scanned() for fn, _, what in reads

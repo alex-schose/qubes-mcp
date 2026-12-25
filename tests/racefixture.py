@@ -1,7 +1,7 @@
 """Shared fixture for the crash-point and interleaving suites.
 
 Both suites drive one state-changing operation at a time (an operator command
-through `cli.main`, or a dom0 service through `services.main`) on the project
+through `cli.main`, or a service through `services.main`) on the project
 fleet of test_projects.ProjectBase, and watch every call that operation makes
 to the fake qubesd. A *probe* installed on the fake app sees each call before
 the fake answers it, which is where the suites act:
@@ -47,14 +47,13 @@ sys.path.insert(0, str(HERE))
 import scratch  # noqa: E402
 import test_projects  # noqa: E402
 from test_dom0 import HUB  # noqa: E402
-from qmcp import anon, birth, budget, cli as qcli, core, fleet, gateways, projects, proposals, restored, services  # noqa: E402
+from qmcp import budget, cli as qcli, core, fleet, projects, proposals, restored, services  # noqa: E402
 
 LEAD, OTHER_LEAD = test_projects.LEAD, test_projects.OTHER_LEAD
 
 GRANT_FIXED = {"ai-managed", "qmcp-lead", "qmcp-open", "qmcp-open-fw", "ai-dump"}
 GRANT_PREFIX = ("qmcp-lead-", "qmcp-proj-", "qmcp-model-", "qmcp-dump-")
-RESTRICT = {"qmcp-guarded", "qmcp-blocked", "qmcp-stopped", "qmcp-quarantine", "qmcp-hubblind",
-            "qmcp-anon"}
+RESTRICT = {"qmcp-guarded", "qmcp-blocked", "qmcp-quarantine"}
 RUNNING = ("Running", "Paused", "Transient")
 
 #: How long one run may take before it is judged hung. No lock is waited for
@@ -262,11 +261,9 @@ def time_limit(seconds=RUN_LIMIT_S):
 #: each lock loop tries once and gives up, and no loop sleeps.
 SHORT_WAITS = [
     (core, "QUBE_WAIT_S", 0.0), (core, "OPERATOR_WAIT_S", 0.0),
-    (fleet, "SWEEP_WAIT_S", 0.0), (fleet, "HALT_WAIT_S", 0.0),
+    (fleet, "HALT_WAIT_S", 0.0),
     (restored, "HOLD_LOCK_WAIT_S", 0.0), (restored, "HOLD_SETTLE_WAIT_S", 0.0),
-    (restored, "LOCK_WAIT_S", 0.0), (anon, "KILL_LOCK_WAIT_S", 0.0),
-    (budget, "LOCK_TIMEOUT_S", 0.0),
-    (anon, "LOCK_WAIT_S", 0.0), (anon, "RETRY_WAIT_S", 0.0),
+    (restored, "LOCK_WAIT_S", 0.0), (budget, "LOCK_TIMEOUT_S", 0.0),
     (proposals, "SUBMIT_WAIT_S", 0.0), (proposals, "DECIDE_WAIT_S", 0.0),
     (services, "DISPOSE_WAIT_S", 0.0),
 ]
@@ -277,9 +274,9 @@ SHORT_WAITS = [
 #: wait, and gets it once the operation holding it finishes.
 REAL_WAITS = [
     (core, "QUBE_WAIT_S", 3.0), (core, "OPERATOR_WAIT_S", 3.0),
-    (fleet, "SWEEP_WAIT_S", 3.0), (restored, "HOLD_LOCK_WAIT_S", 3.0), (restored, "LOCK_WAIT_S", 3.0),
-    (restored, "HOLD_SETTLE_WAIT_S", 3.0), (anon, "KILL_LOCK_WAIT_S", 3.0),
-    (budget, "LOCK_TIMEOUT_S", 3.0), (anon, "LOCK_WAIT_S", 3.0),
+    (restored, "HOLD_LOCK_WAIT_S", 3.0), (restored, "LOCK_WAIT_S", 3.0),
+    (restored, "HOLD_SETTLE_WAIT_S", 3.0),
+    (budget, "LOCK_TIMEOUT_S", 3.0),
     (proposals, "SUBMIT_WAIT_S", 3.0), (proposals, "DECIDE_WAIT_S", 3.0),
 ]
 
@@ -314,6 +311,10 @@ class Fixture(test_projects.ProjectBase):
         defaults = projects.Locked.__init__.__defaults__
         self.addCleanup(setattr, projects.Locked.__init__, "__defaults__", defaults)
         projects.Locked.__init__.__defaults__ = (None, 0.0)
+        # qubesd's tag-created-vm-with as the install sets it: a create that
+        # dies before its stamp leaves the qube wearing `qmcp-birth`, which
+        # is what `qmcp check`'s "unfinished creates" names it by.
+        self.app.created_with = ("qmcp-birth", "mcp-ai")
         self.probe = Probe(self)
         self._per_thread_process_state()
 
@@ -410,11 +411,11 @@ def close_fixture(t) -> None:
 
 
 def run_cli(t, *argv) -> dict:
-    """The operator's command, as root, its output captured for this thread
+    """The operator's command, as its user, its output captured for this thread
     only (the fixture points the CLI at its fake app)."""
     out, err = io.StringIO(), io.StringIO()
     saved = getattr(_LOCAL, "root", False), getattr(_LOCAL, "stdout", None), getattr(_LOCAL, "stderr", None)
-    _LOCAL.root, _LOCAL.stdout, _LOCAL.stderr = True, out, err
+    _LOCAL.root, _LOCAL.stdout, _LOCAL.stderr = False, out, err
     try:
         try:
             rc = qcli.main(list(argv))
@@ -459,20 +460,6 @@ def _readjson(path):
         return f"<unreadable: {type(e).__name__}>"
 
 
-def _windows() -> dict:
-    d = pathlib.Path(fleet.WINDOW_DIR)
-    out = {}
-    if d.is_dir():
-        for p in sorted(d.iterdir()):
-            if p.suffix == ".lock":
-                continue
-            try:
-                out[p.name] = p.read_text()[:200]
-            except OSError as e:
-                out[p.name] = f"<{type(e).__name__}>"
-    return out
-
-
 def state(t) -> dict:
     """Every qube's tags, label, power and links, and the record files, read
     from the fake's own storage: no qubesd call, so nothing injected fails it."""
@@ -486,8 +473,7 @@ def state(t) -> dict:
                      "labelled": feats.get("qmcp-id") == props.get("uuid"),
                      "power": d.get("_power"), "netvm": _name(props.get("netvm")),
                      "template": _name(props.get("template"))}
-    return {"vms": vms, "records": _readjson(projects.PROJECTS_PATH),
-            "gateways": _readjson(gateways.GATEWAYS_PATH), "windows": _windows()}
+    return {"vms": vms, "records": _readjson(projects.PROJECTS_PATH)}
 
 
 def check_items(t) -> list:
@@ -495,6 +481,9 @@ def check_items(t) -> list:
     was = t.probe.active
     t.probe.active = False
     try:
+        # `qmcp check` is a process of its own: it lists the qubes afresh,
+        # never through the cache of the operation it follows.
+        t.app.domains.clear_cache()
         findings = fleet.check(t.app)
         # A detail may name the run's temp dir; without this every run's
         # finding would read as new.
@@ -518,33 +507,18 @@ def outsider(t):
     t.app.vm("op-x", netvm=None)
 
 
-def opened(t, seconds=3600):
-    """`ai-tpl-g` open to the hub, firewall rules too."""
-    fleet.open_window(t.app, "ai-tpl-g", seconds, firewall=True)
-
-
-def expired(t):
-    """`ai-tpl-g` open, its window already past its end."""
-    opened(t)
-    path = pathlib.Path(fleet.WINDOW_DIR) / "ai-tpl-g"
-    rec = json.loads(path.read_text())
-    rec["opened"], rec["expires"] = rec["opened"] - 7200, int(time.time()) - 60
-    path.write_text(json.dumps(rec, sort_keys=True) + "\n")
-
-
 def unheld_restored(t):
-    """A qube restored from a backup: it wears a project's badges, the hub's
-    owner badge and no label of this dom0's, and the restore check has not
-    seen it yet (with no label it is not proven a restore: the badge comes off)."""
+    """A qube restored from a backup: it wears a project's badges and no label
+    of this install's, and the restore check has not seen it yet."""
     t.app.vm("ai-back", labelled=False, template=t.app.domains["ai-debian-13"], netvm=None,
-             tags={"ai-managed", "qmcp-proj-p01", birth.owner_tag(HUB)})
+             tags={"ai-managed", "qmcp-proj-p01"})
 
 
 def hand_copy(t):
-    """A hand qvm-clone of a qube the hub made: it carries the hub's owner
-    badge and its source's label, and the restore check has not seen it yet."""
+    """A hand qvm-clone of a qube the hub made: it carries its source's
+    label, and the restore check has not seen it yet."""
     src = t.app.vm("ai-hub-src", template=t.app.domains["ai-debian-13"], netvm=None,
-                   tags={"ai-managed", "qmcp-proj-p00", birth.owner_tag(HUB)})
+                   tags={"ai-managed", "qmcp-proj-p00"})
     t.app.clone_vm(src, "ai-hub-src-copy")
 
 
@@ -552,17 +526,6 @@ def held_restored(t):
     """The same restored qube, held for the operator's review."""
     unheld_restored(t)
     restored.hold(t.app)
-
-
-def new_gateway(t):
-    t.app.vm("gw-new", provides_network=True, netvm=t.app.domains["sys-firewall"],
-             features={"qubes-firewall": "1"})
-
-
-def enrolled_new_gateway(t):
-    new_gateway(t)
-    r = run_cli(t, "gateway", "enroll", "gw-new")
-    assert r["ok"], r
 
 
 def proposal(req, before=nothing):

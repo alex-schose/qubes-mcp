@@ -12,7 +12,7 @@ wait for is one A holds); B then gets that lock when A lets it go, and must
 finish within a few seconds. B's locks are new descriptors, which flock
 treats as another holder even in one process, and every lock wait is real
 (a few seconds), so an operator command waits for a call in flight exactly as
-it does on dom0, where no call holds a qube's lock for anywhere near its wait.
+it does in qmcp-mgmt, where no call holds a qube's lock for anywhere near its wait.
 
 The end state is judged per qube on its granting badges, its restricting
 badges, whether it runs, and whether it exists:
@@ -32,7 +32,7 @@ order leaves.
 
 Two pairs also run with B in A's thread and every wait zero, so B can never
 wait for A: an operator command that only takes authority away then goes on
-without the qube's lock, which on dom0 needs a call to hold that lock for
+without the qube's lock, which in qmcp-mgmt needs a call to hold that lock for
 longer than the command's whole wait. Those runs are judged only on what the
 command told the operator: it must say it went on without the lock.
 """
@@ -113,11 +113,6 @@ PAIRS = {
                              svc("qmcp.SpawnAIManagedQube", {"name": "ai-hub-b", "template": "ai-debian-13",
                                                             "netvm": None})),
     "spawn-x-lower-cap": (rf.nothing, HUB_SPAWN_A, cmd("settings", "set", "--pool-cap", "1G")),
-    # Windows.
-    "open-x-seal": (rf.nothing, cmd("open", "ai-tpl-g", "--for", "1h", "--firewall"), cmd("seal", "ai-tpl-g")),
-    "seal-x-open": (rf.opened, cmd("seal", "ai-tpl-g"), cmd("open", "ai-tpl-g", "--for", "1h")),
-    "expire-x-open": (rf.expired, cmd("seal", "--expired"), cmd("open", "ai-tpl-g", "--for", "1h")),
-    "open-x-manage": (rf.nothing, cmd("open", "ai-tpl-g", "--for", "1h", "--firewall"), cmd("manage", "ai-tpl-g")),
     # Proposals.
     "accept-x-accept": (REVOKE_PROPOSAL, rf.accept_op, rf.accept_op),
     "accept-x-reject": (REVOKE_PROPOSAL, rf.accept_op, rf.reject_op),
@@ -191,7 +186,7 @@ def run(pairs, name, plan, k=0) -> dict:
 
 def _view(S) -> dict:
     """Per qube: granting badges, restricting badges, and whether it runs (a
-    revoke or seal that leaves the qube running has not done its job)."""
+    revoke that leaves the qube running has not done its job)."""
     return {q: rf.badge_pair(v) + (v.get("power") in rf.RUNNING,) for q, v in S["vms"].items()}
 
 

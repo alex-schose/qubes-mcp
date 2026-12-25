@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Seat suite: the M1 tools against a real dom0, from the hub.
+"""Seat suite: the tools against a real qmcp-mgmt, from the hub.
 
 Run it IN the hub qube, from the public tree:
 
@@ -7,7 +7,7 @@ Run it IN the hub qube, from the public tree:
 
 Every call goes through the shipped client (qubes_mcp.tools, the same code the
 MCP server and the CLI use) and real qrexec, so it proves the whole chain:
-client, policy, dom0 library, platform.
+client, policy, the library in qmcp-mgmt, platform.
 
 Fixtures are named `ai-st<run id>-*`. The suite refuses to start if any such
 qube exists, and removes only what it created. Another session may share the
@@ -23,13 +23,14 @@ tested only when that network is neither none nor an enrolled gateway: a router 
 AI space on `sys-firewall` is the fixture that runs them all.
 
 Copies between the hub's own qubes (p00) need no dialog, and the suite copies
-between two of them. Other copies out of AI space need the operator's dialog,
-so the suite asserts only the dialog-free paths: a copy into a guarded qube is
-refused without one. The dialog path itself is covered by tests/test_policy.py.
+between two of them. A copy into a guarded qube, the hub or another project takes the
+operator's dialog, as in stock Qubes, so the suite never makes one (it would raise
+that dialog on the screen of an unattended run); those answers are proven on qrexec's
+own parser by tests/test_policy_v2.py, and tests/test_box_suites.py keeps the suites
+from probing them.
 """
 from __future__ import annotations
 
-import concurrent.futures
 import json
 import os
 import random
@@ -54,6 +55,12 @@ created: list = []
 def call(tool, **args):
     t = tools.TOOLS[tool]
     return t.handler(tools.validate_arguments(t, args))
+
+
+def power(name):
+    """The qube's power state, or None when it does not read."""
+    return call("qubes_props_get", name=name, properties=["power_state"]).get(
+        "values", {}).get("power_state")
 
 
 def check(name, ok, detail=""):
@@ -104,7 +111,10 @@ def main() -> int:
     if any(n.startswith(PREFIX) for n in by):
         check("fixture names are free", False, f"something already uses {PREFIX}-*; aborting")
         return report(t0)
-    check("template is listed managed", by.get(TEMPLATE, {}).get("guarded") is False, str(by.get(TEMPLATE)))
+    # 2.0: the seat template is usually the operator's (qmcp-use, outside AI
+    # space), which the hub never lists; one in AI space must be managed.
+    check("template is managed, or the operator's (not listed)",
+          TEMPLATE not in by or by[TEMPLATE].get("guarded") is False, str(by.get(TEMPLATE)))
     if by.get(GUARDED_QUBE, {}).get("guarded") is not True:
         GUARD_WHY = (f"{GUARDED_QUBE} is not listed guarded ({by.get(GUARDED_QUBE)}): set "
                      f"QMCP_SEAT_GUARDED to a guarded qube in AI space, ideally a router on a "
@@ -114,7 +124,7 @@ def main() -> int:
           "mcp-control" not in by and OUTSIDE_QUBE not in by and "dom0" not in by)
 
     # ---------------------------------------------------------------- the registry
-    stats = call("qubes_get_pool_stats")
+    stats = call("qubes_overview")
     gws = stats.get("gateways") if stats.get("ok") else None
     if not check("the hub reads the gateway registry", isinstance(gws, list) and bool(gws),
                  json.dumps(stats)[:300]):
@@ -181,34 +191,24 @@ def main() -> int:
     r = call("qubes_firewall_set", name=GUARDED_QUBE, rules="action=accept\n")
     gcheck("firewall write on a guarded qube refused", r.get("ok") is False, json.dumps(r))
 
-    # ---------------------------------------------------------------- run, events
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        ev = pool.submit(call, "qubes_events", duration=60, qube=w, events=["domain-start"])
-        time.sleep(2)
-        r = call("qubes_start", name=w)
-        check("start", r == {"ok": True}, json.dumps(r))
-        events = ev.result()
-    check("events saw the start", any(e.get("event") == "domain-start" for e in events.get("events", [])),
-          json.dumps(events)[:300])
+    # ---------------------------------------------------------------- start, run
+    r = call("qubes_start", name=w)
+    check("start", r == {"ok": True}, json.dumps(r))
     r = call("qubes_run", name=w, cmd=["id", "-u"], timeout=60)
     check("exec as root in the managed qube", r.get("ok") and r.get("stdout", "").strip() == "0", json.dumps(r))
     r = call("qubes_firewall_get", name=w)
     check("firewall read", r.get("ok") is True, json.dumps(r))
     r = call("qubes_firewall_set", name=w, rules="action=accept\n", reload=True)
     check("firewall write", r.get("ok") is True, json.dumps(r))
-    # A file that exists, so the refusal is the policy's and not a missing
-    # path's (until 0.9.18 this used /etc/hostname, which Qubes qubes lack).
+    # A file that exists, for the copy between the hub's own qubes below.
     src = "/home/user/qmcp-seat-copy.txt"
     call("qubes_run", name=w, cmd=f"echo seat-{RUN} > {src}", shell=True, timeout=30)
-    r = call("qubes_copy", source=w, target=GUARDED_QUBE, path=src, timeout=60)
-    gcheck("copy into a guarded qube refused, no dialog",
-          r.get("ok") is False and "does not exist" not in str(r.get("error")), json.dumps(r))
 
     # ---------------------------------------------------------------- clone, and templates the hub builds
     c = f"{PREFIX}-c1"
     call("qubes_shutdown", name=w)
     for _ in range(30):
-        if call("qubes_state", name=w).get("power_state") == "Halted":
+        if power(w) == "Halted":
             break
         time.sleep(2)
     r = call("qubes_clone", source=w, name=c)
@@ -221,14 +221,14 @@ def main() -> int:
     # The hub's own AppVMs share p00: a copy between them needs no dialog.
     if c in created:
         call("qubes_start", name=w)
-        r = call("qubes_copy", source=w, target=c, path=src, timeout=120)
-        check("copy between two of the hub's p00 qubes, no dialog", r.get("ok") is True, json.dumps(r))
+        r = call("qubes_run", name=w, cmd=["qvm-copy-to-vm", c, src], timeout=120)
+        check("copy between two of the hub's p00 qubes, no dialog",
+              r.get("ok") is True and r.get("rc") == 0, json.dumps(r))
         call("qubes_shutdown", name=c)
 
     # ---------------------------------------------------------------- standalones
-    # A StandaloneVM keeps its own copy of the template's root, the in-qube
-    # services included: a write there survives a restart, and its clone
-    # carries it. Each holds the template root's size against the pool cap.
+    # A StandaloneVM keeps its own copy of the template's root: a write there
+    # survives a restart, and its clone carries it. Each holds the template root's size against the pool cap.
     sa, r = spawn("sa", klass="StandaloneVM", netvm=None)
     if check("spawn a StandaloneVM from the managed template", r.get("ok") is True, json.dumps(r)):
         row = next((q for q in call("qubes_list").get("qubes", []) if q["name"] == sa), {})
@@ -242,11 +242,11 @@ def main() -> int:
         mark = f"seat-{RUN}"
         r = call("qubes_run", name=sa, cmd=f"id -u && echo {mark} > /etc/qmcp-seat-mark",
                  shell=True, timeout=120)
-        check("exec as root in the standalone (the services came with its root)",
+        check("exec as root in the standalone",
               r.get("ok") and r.get("stdout", "").strip() == "0", json.dumps(r)[:200])
         call("qubes_shutdown", name=sa)
         for _ in range(30):
-            if call("qubes_state", name=sa).get("power_state") == "Halted":
+            if power(sa) == "Halted":
                 break
             time.sleep(2)
         r = call("qubes_run", name=sa, cmd=["cat", "/etc/qmcp-seat-mark"], timeout=120)
@@ -254,7 +254,7 @@ def main() -> int:
               json.dumps(r)[:200])
         call("qubes_shutdown", name=sa)
         for _ in range(30):
-            if call("qubes_state", name=sa).get("power_state") == "Halted":
+            if power(sa) == "Halted":
                 break
             time.sleep(2)
         sc = f"{PREFIX}-sc"
@@ -269,13 +269,22 @@ def main() -> int:
     # ---------------------------------------------------------------- disposables
     d, r = spawn("dvm", klass="DispVMTemplate")
     if check("the hub builds a disposable template", r.get("ok") is True, json.dumps(r)):
+        # One command in a disposable: spawn, run (which starts it), kill.
         timings = []
         for i in range(2):
             t = time.monotonic()
-            r = call("qubes_run_disposable", template=d, cmd=["id", "-u"], timeout=120)
+            r = call("qubes_spawn_disposable", template=d)
+            if not check(f"disposable #{i + 1} spawned", r.get("ok") is True, json.dumps(r)):
+                continue
+            dn = r["name"]
+            r = call("qubes_run", name=dn, cmd=["id", "-u"], timeout=120)
+            check(f"disposable #{i + 1} runs as root",
+                  r.get("ok") and r.get("stdout", "").strip() == "0", json.dumps(r))
+            r = call("qubes_shutdown", name=dn, force=True)
+            check(f"disposable #{i + 1} killed", r.get("ok") is True, json.dumps(r))
             timings.append(time.monotonic() - t)
-            check(f"run_disposable #{i + 1}", r.get("ok") and r.get("stdout", "").strip() == "0", json.dumps(r))
-        print(f"INFO    run_disposable wall time: {', '.join(f'{x:.1f}s' for x in timings)}", flush=True)
+        print(f"INFO    disposable spawn-run-kill wall time: "
+              f"{', '.join(f'{x:.1f}s' for x in timings)}", flush=True)
     gd = os.environ.get("QMCP_SEAT_GUARDED_DVM")
     if gd:
         r = call("qubes_spawn_disposable", template=gd)
@@ -294,7 +303,7 @@ def main() -> int:
     print(f"INFO    refusal latency, median: outside prefix {statistics.median(t_out)*1000:.0f} ms, "
           f"collision inside {statistics.median(t_col)*1000:.0f} ms", flush=True)
 
-    r = call("qubes_get_pool_stats")
+    r = call("qubes_overview")
     check("pool stats: the hub's own names and the reserved prefix",
           r.get("ok") is True and r["ai_managed_bytes_cap"] > 0 and bool(r.get("reserved_prefix"))
           and r.get("name_prefix") == f"{r['reserved_prefix']}hub-", json.dumps(r)[:300])

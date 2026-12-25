@@ -1,194 +1,148 @@
-"""qmcp.gateways — the gateway registry: the only networks AI space may use.
+"""qmcp.gateways — the enrolled gateways: the only networks AI space may use.
 
-The operator enrolls the gateways AI qubes may sit on (`qmcp gateway enroll`),
-normally plain routers of their own, one per kind (clearnet, Tor, proxy, VPN),
-each in front of the qube that kind uses for the operator's own work. An entry
-holds whether the gateway is anonymising, and a label (a jurisdiction, say).
+The operator enrolls a gateway AI qubes may sit on by giving it the use tag
+in dom0 (`qvm-tags GW add qmcp-use`), normally a plain router of its own, one
+per kind (clearnet, Tor, proxy, VPN), each in front of the qube that kind uses
+for the operator's own work. An enrolled gateway is a qube qmcp-mgmt can see
+that wears `qmcp-use` (`core.USE_TAG`) and provides network, and is no project
+proxy. Nothing is recorded: the tag is the enrolment, and a gateway the
+operator recreates is not enrolled until it is tagged again.
 
 AI space uses a network only if it is enrolled: as a project's worker network,
-as a lead's network, and as the birth network of the hub's own creates. A
-gateway is normally outside AI space; one kept inside it must be guarded.
-Whether a name is enrolled is decided from this file alone, before any qube is
-looked up, so asking is no oracle over the names of qubes outside AI space.
+as a lead's network, and as the birth network of the hub's own creates. The
+policy lets qmcp-mgmt read only its own scope and the qubes the operator
+tagged `qmcp-use`, so asking about any other name is answered as about a name
+no qube carries.
 
 A qube's own firewall rules are carried out by the qube directly above it, so
-an enrolled gateway must carry them out: enrolling requires Qubes' own marker
-for that, the `qubes-firewall` feature (the qube's own value, else its
-template's). The marker is
-not proof. A qube that hands its clients' traffic to a local program skips
-their rules: measured on Qubes 4.3.1, `sys-whonix` (Whonix 18) carries the
-marker and applies none of its clients' rules, because Whonix sends their TCP
-and DNS to Tor inside the gateway. So the registry is meant for plain routers,
-and a gateway whose own upstream is a Whonix gateway is marked: its own rules
-have no effect there.
+an enrolled gateway must carry them out: `qmcp check` and the operator's
+commands require Qubes' own marker for that, the `qubes-firewall` feature
+(the qube's own value, else its template's). The marker is not proof. A qube
+that hands its clients' traffic to a local program skips their rules:
+measured on Qubes 4.3.1, `sys-whonix` (Whonix 18) carries the marker and
+applies none of its clients' rules, because Whonix sends their TCP and DNS to
+Tor inside the gateway. So a Whonix gateway (`anon-gateway`) is refused, and a
+gateway whose own upstream is one is marked: its own rules have no effect
+there.
 
-An anonymising gateway also records its own network when it is enrolled (and
-again whenever the operator marks it anonymising): `upstream`. The anonymity
-gate (`qmcp.anon`) is red for every anonymous project on it while its network
-differs, so a Tor router re-pointed at clearnet is caught, and a template's
-updates count as anonymous only when they go to one of these recorded
-upstreams, never a qube further up the chain. The key is optional, as the
-project records' newer keys are, so a registry written before 0.9.23 still
-reads; an anonymising entry without it carries no anonymous project until it
-is marked again.
-
-Whether that upstream carries updates anonymously is the operator's word too
-(`updates`, from 0.9.24): the qube above a plain router in front of
-`sys-whonix` or a VPN qube is the anonymiser itself, but the qube above a VPN
-qube enrolled with no router in front is `sys-firewall`, which dom0 cannot tell
-apart from the first case. So a template's updates count only when they go to
-the recorded upstream of an anonymising gateway the operator ticked. Absent
-means unticked, so an entry written before 0.9.24 counts for no template's
-updates until it is ticked.
-
-The file is root-owned, written by `qmcp gateway` under the project records'
-lock, by atomic rename; the services only read it. A file that exists but
-cannot be read or validated means that no gateway is enrolled, so every create
-that needs a network is refused. An absent file means none is enrolled yet,
-which is how an install starts.
+Every read fails closed. `load` and `is_enrolled_strict` raise
+`GatewaysUnreadable` when a read they rest on fails, and the lenient forms,
+`enrolled_names` and `is_enrolled`, answer "none" and "not enrolled" then, so
+every create that needs a network is refused.
 """
 from __future__ import annotations
 
-import json
-import os
-import re
-import tempfile
-
-GATEWAYS_PATH = "/etc/qmcp/gateways.json"
-VERSION = 1
-MAX_GATEWAYS = 32
-MAX_LABEL = 40
+from qmcp import core
 
 #: Whonix's own tag on its gateway: a qube behind one has its firewall rules ignored.
 WHONIX_GATEWAY_TAG = "anon-gateway"
 #: The feature a template advertises when it runs Qubes' firewall for its clients.
 FIREWALL_FEATURE = "qubes-firewall"
 
-_QUBE_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9_.-]{0,30}\Z")
-_LABEL_RE = re.compile(r"\A[\x20-\x7e]{0,%d}\Z" % MAX_LABEL)
-
-
 class GatewaysUnreadable(Exception):
-    """The registry exists but cannot be read or does not validate."""
+    """Whether a qube is an enrolled gateway could not be read."""
 
 
-class Gateway:
-    __slots__ = ("name", "anonymising", "label", "upstream", "updates")
-
-    def __init__(self, name: str, anonymising: bool = False, label: str = "",
-                 upstream: str | None = None, updates: bool = False) -> None:
-        self.name, self.anonymising, self.label = name, anonymising, label
-        #: The network an anonymising gateway sat on when the operator marked it.
-        self.upstream = upstream if anonymising else None
-        #: The operator's word that templates' updates may go to that network.
-        self.updates = bool(updates) and self.upstream is not None
-
-    def to_json(self) -> dict:
-        out = {"anonymising": self.anonymising, "label": self.label}
-        if self.upstream is not None:
-            out["upstream"] = self.upstream
-        if self.updates:
-            out["updates"] = True
-        return out
-
-    def __repr__(self):
-        return f"<Gateway {self.name}{' anonymising' if self.anonymising else ''}>"
+def _enrolled_vm(vm, tags=None) -> bool:
+    """Whether `vm` is an enrolled gateway: it wears the use tag, provides
+    network and is no project proxy. Raises `core.Unreadable` (`core.Gone`
+    included) when a read fails."""
+    tags = core.tags_of(vm) if tags is None else tags
+    if core.USE_TAG not in tags:
+        return False
+    return core.is_gateway(vm, tags)
 
 
-def valid_name(name) -> bool:
-    return isinstance(name, str) and _QUBE_RE.match(name) is not None
-
-
-def label_refusal(label) -> str | None:
-    if not isinstance(label, str) or not _LABEL_RE.match(label):
-        return f"a gateway's label is up to {MAX_LABEL} printable ASCII characters"
-    return None
-
-
-def parse(text: str) -> dict:
-    """name -> Gateway, from the file's text. Raises GatewaysUnreadable."""
+def is_enrolled_strict(app, name) -> bool:
+    """Whether the qube called `name` is an enrolled gateway. False for a name
+    that is no qube's (or not one qmcp-mgmt sees); raises `GatewaysUnreadable`
+    when the qube is there and a read of it fails, or the list does not read."""
+    if not core.valid_qube_name(name):
+        return False
     try:
-        doc = json.loads(text)
-    except (ValueError, RecursionError):
-        raise GatewaysUnreadable("not JSON") from None
-    if not isinstance(doc, dict) or doc.get("version") != VERSION or set(doc) != {"version", "gateways"}:
-        raise GatewaysUnreadable(f"top level must be {{'version': {VERSION}, 'gateways': {{...}}}}")
-    entries = doc["gateways"]
-    if not isinstance(entries, dict) or len(entries) > MAX_GATEWAYS:
-        raise GatewaysUnreadable(f"gateways must map at most {MAX_GATEWAYS} qube names to entries")
-    out = {}
-    for name, entry in entries.items():
-        if not valid_name(name):
-            raise GatewaysUnreadable("a gateway's name is not a qube name")
-        if not isinstance(entry, dict) or not {"anonymising", "label"} <= set(entry) \
-                <= {"anonymising", "label", "upstream", "updates"}:
-            raise GatewaysUnreadable(f"{name}: keys must be 'anonymising' and 'label', and "
-                                     f"optionally 'upstream' and 'updates'")
-        if not isinstance(entry["anonymising"], bool) or label_refusal(entry["label"]):
-            raise GatewaysUnreadable(f"{name}: bad anonymising flag or label")
-        upstream = entry.get("upstream")
-        if upstream is not None and not (entry["anonymising"] and valid_name(upstream)):
-            raise GatewaysUnreadable(f"{name}: upstream is a qube name, on an anonymising gateway")
-        updates = entry.get("updates", False)
-        if updates is not False and not (updates is True and upstream is not None):
-            raise GatewaysUnreadable(f"{name}: updates is true, on an anonymising gateway with a "
-                                     f"recorded upstream")
-        out[name] = Gateway(name, entry["anonymising"], entry["label"], upstream, updates)
-    return out
-
-
-def load(path: str | None = None) -> dict:
-    """name -> Gateway. Absent file: none enrolled. Present but bad: raises."""
-    path = GATEWAYS_PATH if path is None else path
+        if name not in app.domains:
+            return False
+        vm = app.domains[name]
+    except Exception:
+        raise GatewaysUnreadable(f"cannot look {name} up") from None
     try:
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read(256 * 1024 + 1)
-    except FileNotFoundError:
-        return {}
-    except (OSError, UnicodeDecodeError) as e:
-        raise GatewaysUnreadable(f"cannot read ({type(e).__name__})") from None
-    if len(text) > 256 * 1024:
-        raise GatewaysUnreadable("file too large")
-    return parse(text)
+        return _enrolled_vm(vm)
+    except core.Gone:
+        return False
+    except core.Unreadable as e:
+        raise GatewaysUnreadable(str(e)) from None
 
 
-def enrolled_names(path: str | None = None) -> frozenset:
-    """The enrolled gateways' names; none at all when the file cannot be read,
-    so every check that needs one refuses (fail closed)."""
+def is_enrolled(app, name) -> bool:
+    """`is_enrolled_strict`, with a read that fails answered "not enrolled":
+    for a caller that refuses on that answer (fail closed)."""
     try:
-        return frozenset(load(path))
+        return is_enrolled_strict(app, name)
+    except GatewaysUnreadable:
+        return False
+
+
+def usable(app, name) -> bool:
+    """Whether `name` is an enrolled gateway that still qualifies
+    (`fleet.gateway_refusal`: the firewall marker, no Whonix gateway, no
+    template the hub manages, guarded inside AI space). For a create's
+    network: an enrolled gateway that stopped qualifying is refused until it
+    is fixed or its `qmcp-use` taken off. A read that fails answers False
+    (fail closed)."""
+    return name in usable_names(app, (name,))
+
+
+def usable_names(app, names=None) -> frozenset:
+    """The enrolled gateways that still qualify, among `names` (every
+    enrolled one when None); none at all when the list does not read, and a
+    gateway whose own reads fail is left out (fail closed)."""
+    try:
+        vms = list(app.domains)
+        by_name = {core.name_of(vm): vm for vm in vms}
+    except Exception:
+        return frozenset()
+    from qmcp import fleet          # fleet imports this module
+    out = set()
+    for name in (sorted(enrolled_names(app)) if names is None else names):
+        if not core.valid_qube_name(name) or name not in by_name:
+            continue
+        try:
+            if not _enrolled_vm(by_name[name]):
+                continue
+        except core.Unreadable:
+            continue
+        try:
+            if fleet.gateway_refusal(by_name, name) is None:
+                out.add(name)
+        except Exception:
+            continue
+    return frozenset(out)
+
+
+def load(app) -> frozenset:
+    """The names of every enrolled gateway. Raises `GatewaysUnreadable` when
+    the list, or a read of any qube that wears the use tag or whose tags do not
+    read, fails: a qube whose tags cannot be read may be one."""
+    try:
+        vms = list(app.domains)
+    except Exception as e:
+        raise GatewaysUnreadable(f"cannot list the qubes ({type(e).__name__})") from None
+    out = set()
+    for vm in vms:
+        try:
+            if _enrolled_vm(vm):
+                out.add(core.name_of(vm))
+        except core.Gone:
+            continue                    # removed since the list was read
+        except core.Unreadable as e:
+            raise GatewaysUnreadable(str(e)) from None
+    return frozenset(out)
+
+
+def enrolled_names(app) -> frozenset:
+    """The enrolled gateways' names; none at all when a read fails, so every
+    check that needs one refuses (fail closed)."""
+    try:
+        return load(app)
     except GatewaysUnreadable:
         return frozenset()
-
-
-def is_enrolled(name, path: str | None = None) -> bool:
-    return valid_name(name) and name in enrolled_names(path)
-
-
-def dump_json(gateways: dict) -> str:
-    return json.dumps({"version": VERSION,
-                       "gateways": {n: g.to_json() for n, g in sorted(gateways.items())}},
-                      indent=2, sort_keys=True) + "\n"
-
-
-def save(gateways: dict, path: str | None = None) -> None:
-    """Validate, then replace the file atomically (same directory, fsync, rename).
-    The caller holds the project records' lock (`projects.Locked`)."""
-    path = GATEWAYS_PATH if path is None else path
-    text = dump_json(gateways)
-    parse(text)
-    directory = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".gateways.", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise

@@ -42,43 +42,69 @@ import stat
 import sys
 import time
 
-from qmcp import projects
+from qmcp import names, projects
 
-UMBRELLA = "ai-managed"
-GUARDED = "qmcp-guarded"
-#: The operator's open window on a guarded qube. The rulebook's A6b
-#: routes on these two badges and on nothing else, because no dom0 code sees
-#: the calls they open: the exec service runs INSIDE the target qube, the copy
-#: is Qubes' own, and the firewall methods are qubesd's. So a badge is the
-#: whole gate, dom0 takes it off when the window ends and at every boot, and
-#: nothing here can consult an expiry at call time.
-#: `OPEN` opens the hub's exec and its copy-in dialog, `OPEN_FW` the two
-#: firewall writes; each works alone, and exec is the greater authority, so
-#: `OPEN` comes off first and goes on last (`fleet._removal_order`).
-#: Deliberately outside `scope.TAG_VOCABULARY`: a principal reads neither,
-#: as it reads no other badge that carries authority.
+UMBRELLA = names.UMBRELLA
+GUARDED = names.badge("guarded")
+#: 1.x's window badges. They grant nothing in 2.0, which has no windows, and
+#: no policy line routes on either. Kept so qmcp can recognise a qube still wearing one after
+#: a migration (`qmcp check` names it, and the role commands take it off). Outside
+#: `scope.TAG_VOCABULARY`, as every badge a principal does not read.
 OPEN = "qmcp-open"
 OPEN_FW = "qmcp-open-fw"
 
 #: A qube that came back from a backup or was copied by hand, held for the
-#: operator's review (`qmcp.restored`). dom0 labels every qube it brings into AI
-#: space or badges with the feature `ID_FEATURE` set to the qube's own UUID; a
+#: operator's review (`qmcp.restored`). qmcp-mgmt labels every qube it brings
+#: into AI space or badges with the feature `ID_FEATURE` set to the qube's own UUID; a
 #: restore and a `qvm-clone` keep the feature and give the qube a new UUID, so
 #: the label stops matching. The gate's pass then puts `QUARANTINE` on it, and
-#: the rulebook's A0 refuses every call into it and out of it. Like the open
-#: badges it is outside `scope.TAG_VOCABULARY`.
-QUARANTINE = "qmcp-quarantine"
-ID_FEATURE = "qmcp-id"
+#: the rulebook's A0 refuses every call into it and out of it. Like 1.x's
+#: window badges it is outside `scope.TAG_VOCABULARY`.
+QUARANTINE = names.badge("quarantine")
+#: The marker every instance shares for a held or blocked qube: on before
+#: the hold or the block, off after it, so no other instance's hub or AI space
+#: reaches a qube this one holds.
+HELD_MARKER = "mcp-held"
+#: On every AI qube, beside `ai-managed`, in every instance: qubesd puts it on
+#: what qmcp-mgmt creates, qmcp-mgmt on a qube it adopts, before `ai-managed`;
+#: it never comes off (the policy has no tag.Remove line for it).
+AI_MARKER = "mcp-ai"
+#: The tags that put a qube in qmcp-mgmt's scope besides `UMBRELLA`.
+BIRTH_TAG, ADOPT_TAG = names.badge("birth"), names.badge("adopt")
+#: The operator's tag that lets qmcp-mgmt read a qube outside its scope: on a
+#: qube that provides network it enrolls it as a gateway; on a template, AI
+#: may build on it. Read-only.
+USE_TAG = names.badge("use")
+#: The feature a revoke or a reject sets first and takes off in its last step
+#: ("revoke" or "reject"): a qube that wears it was left part-way, blocked and
+#: guarded, and only that command finishes it. A feature, which neither AI
+#: space nor the hub can write, so the block it explains is told apart from a
+#: create's or a move's.
+LEAVING_FEATURE = names.badge("leaving")
 
-#: A project proxy (1.2.0): a member of one slot that provides network to
-#: that slot's members only. dom0 puts it on when the qube becomes one (a
+
+def leaving(vm) -> str | None:
+    """The command a qube was left part-way by ("revoke", "reject"), or None.
+    Raises `Unreadable` (`Gone` for a qube removed meanwhile): each caller
+    takes its own restrictive answer."""
+    try:
+        v = vm.features.get(LEAVING_FEATURE, None)
+    except KeyError:
+        raise Gone(f"{name_of(vm)} no longer exists") from None
+    except Exception:
+        raise _gone_or_unreadable(vm, "the leaving mark") from None
+    return str(v) if v else None
+ID_FEATURE = names.badge("id")
+
+#: A project proxy: a member of one slot that provides network to
+#: that slot's members only. qmcp-mgmt puts it on when the qube becomes one (a
 #: principal's spawn with `provides_network`, or `qmcp project move --proxy`),
 #: before `provides_network` is set; nothing in AI space can tag. A qube that
 #: provides network without it is a gateway, guarded whatever it carries.
 #: `qmcp check` proves the rest (`fleet` check 3): one slot, not a lead, its
 #: clients all of that slot, its own network an enrolled gateway on the slot's
 #: list, another proxy of the slot, or none.
-PROXY = "qmcp-proxy"
+PROXY = names.badge("proxy")
 #: How far up a chain of proxies a check walks before it calls the chain broken.
 #: qubesd refuses loops; this bounds a walk over a fleet read that changed under it.
 PROXY_DEPTH = 16
@@ -87,37 +113,38 @@ PROXY_DEPTH = 16
 #: state, so nothing that reads it can take it for none.
 UNREADABLE = "<unreadable>"
 
+def admin_app():
+    """qubesd through the Admin API: from qmcp-mgmt, a qube, every call is a
+    qrexec call the policy decides (qubesadmin picks the remote client there);
+    elsewhere (the tests), the local socket. No cache: a read is always qubesd's answer now."""
+    import qubesadmin
+    return qubesadmin.Qubes()
+
+
 HUB_PATH = "/etc/qmcp/hub"
-#: The restore check's record that a qube was proven a restore (`restored.KEPT`):
-#: that qube's own decision, which no copy takes (`birth.fill_copy`).
-OWNER_KEPT_FEATURE = "qmcp-owner-kept"
 RUN_DIR = "/run/qmcp"
-#: Anonymous mode: the one word `anonymous`, written by `install.sh --anonymous`
-#: and removed only by `uninstall.sh --purge`. Absent means normal mode.
-MODE_PATH = "/etc/qmcp/mode"
-ANONYMOUS = "anonymous"
 
 #: Requests larger than this are refused before they are parsed.
 MAX_REQUEST_BYTES = 64 * 1024
-#: Concurrent qmcp.* calls the hub may hold open in dom0.
+#: Concurrent qmcp.* calls the hub may hold open in qmcp-mgmt.
 MAX_CONCURRENT_CALLS = 8
 #: Concurrent calls one lead may hold, and all leads together. The leads' pool
-#: is separate from the hub's slots, so no lead can lock the hub out. Measured
-#: on Qubes 4.3.1: a call costs dom0 about 14 MiB, so the worst case of
-#: 8 + 16 calls stays near 330 MiB.
+#: is separate from the hub's slots, so no lead can lock the hub out. Each
+#: call is a Python process in qmcp-mgmt (an AppVM, memory 400 / maxmem 4000 as
+#: the README makes it). Measured on Qubes 4.3 (2026-12-23): with 8 hub calls
+#: held and 16 lead calls, qmcp-mgmt used 457 of 1321 MiB,
+#: a 9th hub call and a 5th from one lead were refused, and `qmcp gate` ran in
+#: 0.53 s.
 LEAD_CALLS = 4
 LEADS_POOL = 16
 LEADS_POOL_KEY = "@leads"
 
-#: A Qubes qube name. Used on everything that becomes a lookup, so a name that
-#: could not exist is refused without asking qubesd about it.
-_QUBE_NAME_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9_.-]{0,30}\Z")
-
 NOT_FOUND = {"ok": False, "error": "not found"}
 GUARDED_REFUSAL = {"ok": False, "error": "guarded: reference only"}
-BLOCKED_REFUSAL = {"ok": False, "error": "stopped by the anonymity gate"}
+BLOCKED_REFUSAL = {"ok": False, "error": "blocked: the qube is being created, moved, revoked or rejected"}
 QUARANTINE_REFUSAL = {"ok": False, "error": "held for the operator's review"}
 NOT_AUTHORIZED = {"ok": False, "error": "caller is not a qmcp principal"}
+FOREIGN_REFUSAL = {"ok": False, "error": "another qmcp instance holds or reaches this qube"}
 
 
 class Unreadable(Exception):
@@ -145,8 +172,9 @@ def refuse(error: str) -> Refusal:
     return Refusal({"ok": False, "error": error})
 
 
-def valid_qube_name(name) -> bool:
-    return isinstance(name, str) and _QUBE_NAME_RE.match(name) is not None
+#: A Qubes qube name. Used on everything that becomes a lookup, so a name that
+#: could not exist is refused without asking qubesd about it.
+valid_qube_name = projects.valid_qube_name
 
 
 # --------------------------------------------------------------- the caller
@@ -160,12 +188,9 @@ def caller(environ=None) -> str:
     return name
 
 
-def read_hub(path: str | None = None) -> str | None:
-    """The hub's name from the operator file, or None.
-
-    Written once by the installer: which qube is the hub is fixed at install. Absent, empty or malformed means there is no hub, so every
-    call is refused rather than any caller being trusted.
-    """
+def read_hub_word(path: str | None = None) -> str | None:
+    """The qube name the hub file holds, whatever it is, or None: for the
+    check's and setup's words only. Authority reads `read_hub`."""
     try:
         with open(HUB_PATH if path is None else path, encoding="utf-8") as fh:
             word = fh.read(256).split("#", 1)[0].strip()
@@ -174,40 +199,29 @@ def read_hub(path: str | None = None) -> str | None:
     return word if valid_qube_name(word) else None
 
 
-class ModeUnreadable(Exception):
-    """`/etc/qmcp/mode` exists but cannot be read or does not say `anonymous`."""
+def read_hub(path: str | None = None) -> str | None:
+    """The hub's name from the operator file, or None.
 
-
-def anonymous_mode(path: str | None = None) -> bool:
-    """Whether this installation runs in anonymous mode: every project
-    anonymous, and the hub with its own qubes under the anonymity gate.
-
-    An absent file is normal mode, which is how an install starts. A file that
-    exists but cannot be read, or says anything but `anonymous`, raises
-    ModeUnreadable: each caller turns that into its restrictive answer (a
-    create or an enrollment refused, the gate blocking the hub without a
-    kill), never into normal mode.
+    Written once by `qmcp setup`, naming this instance's hub (names.HUB), the
+    one qube the policy file lets call as the hub. Absent, empty, malformed or
+    naming any other qube means there is no hub, so the hub's calls are
+    refused rather than another caller being trusted as the hub.
     """
-    try:
-        with open(MODE_PATH if path is None else path, encoding="utf-8") as fh:
-            word = fh.read(256).split("#", 1)[0].strip()
-    except FileNotFoundError:
-        return False
-    except (OSError, UnicodeDecodeError):
-        raise ModeUnreadable(f"{MODE_PATH if path is None else path} cannot be read") from None
-    if word != ANONYMOUS:
-        raise ModeUnreadable(f"{MODE_PATH if path is None else path} does not hold the one "
-                             f"word '{ANONYMOUS}'")
-    return True
+    word = read_hub_word(path)
+    return word if word == names.HUB else None
 
 
 class Principal:
     """Who is calling: the hub, or a lead with its project record."""
 
-    __slots__ = ("name", "kind", "project")
+    __slots__ = ("name", "kind", "project", "uuid")
 
-    def __init__(self, name: str, kind: str, project=None) -> None:
+    def __init__(self, name: str, kind: str, project=None, uuid=None) -> None:
         self.name, self.kind, self.project = name, kind, project
+        #: A lead's own UUID, read with its badges: the qube that sent the
+        #: call, which a later check must find again under the same name
+        #: (`principal`'s `sender`). None for the hub.
+        self.uuid = uuid
 
     @property
     def slot(self):
@@ -222,9 +236,9 @@ class Principal:
 
 def lead_badges_agree(tags, slot: str) -> bool:
     """A lead wears the umbrella, `qmcp-lead` and exactly its own slot's lead
-    badge, no member badge and no model badge, and is not guarded. A lead the
-    anonymity gate stopped (`qmcp-blocked`) is no principal: the operator may
-    start it by hand to look at it, and it acts on nothing. Nor is one held for
+    badge, no member badge and no model badge, and is not guarded. A blocked
+    lead (`qmcp-blocked`: being born, or being revoked) is no principal, and
+    acts on nothing. Nor is one held for
     the operator's review (`qmcp-quarantine`): a lead restored from a backup is
     a lead again only once the operator accepts it."""
     tags = set(tags)
@@ -234,46 +248,104 @@ def lead_badges_agree(tags, slot: str) -> bool:
             and not projects.model_slots(tags))
 
 
-def principal(app, caller_name: str, hub: str | None = None) -> Principal:
+#: `sender_uuid`'s answer when the sender's UUID could not be read.
+SENDER_UNREAD = object()
+
+
+def _uuid_by_name(app, name: str) -> str:
+    """The UUID of the qube named `name` now, by one qubesd read. Raises
+    Unreadable when the read fails or answers nothing."""
+    try:
+        text = app.qubesd_call(name, "admin.vm.property.Get", "uuid").decode(errors="replace")
+    except Exception as e:
+        raise Unreadable(f"uuid ({type(e).__name__})") from None
+    parts = text.split(" ", 2)
+    uid = (parts[2] if len(parts) == 3 else "").strip().lower()
+    if not uid:
+        raise Unreadable("uuid (empty)")
+    return uid
+
+
+def sender_uuid(app, caller_name: str, hub: str | None):
+    """Which qube sent this call, read when the call starts and before its
+    request is read: the UUID of the qube a project record names as a lead
+    under the caller's name, or None for any other caller (the hub, and a
+    caller that is no lead, whom `principal` refuses by name). SENDER_UNREAD
+    when it could not be read: `principal` then refuses a lead as a read that
+    failed. A lead replaced under the same name (`qmcp project lead`) while
+    the request was still arriving is then another qube by the time it is
+    checked, and refused."""
+    if hub is not None and caller_name == hub:
+        return None
+    try:
+        if projects.by_lead(projects.load(), caller_name) is None:
+            return None
+    except projects.ProjectsUnreadable:
+        # No record read is no answer about who the caller is: a failed read,
+        # never "nothing to bind".
+        return SENDER_UNREAD
+    try:
+        return _uuid_by_name(app, caller_name)
+    except Unreadable:
+        return SENDER_UNREAD
+
+
+def principal(app, caller_name: str, hub: str | None = None, sender=None) -> Principal:
     """The caller as a principal, or NOT_AUTHORIZED.
 
-    The hub is recognised from its file, at no qubesd cost. A lead must be
+    The hub is recognised by its name alone, from its file, at no qubesd
+    cost: it is no qube of `qmcp-mgmt`'s scope, so its tags are not read. A
+    blocked or held hub is refused by the rulebook (A0 refuses every call from
+    a qube wearing `qmcp-blocked` or `qmcp-quarantine`), before any service
+    runs; nothing of qmcp's puts either on it. A lead must be
     named as the lead of a project in the record file AND wear that slot's
     lead badges, read with one qubesd call. A record without the badges, or
     badges without a record, is no principal: the record says what a slot
     may do, and the badges are what the rulebook routes on.
+
+    A lead is also bound to its qube: its UUID is read after its badges, and
+    when `sender` is given (the UUID read when the call started,
+    `sender_uuid`, or a principal's own on a check made again under a lock)
+    it must be the same qube, or the caller is no principal: a lead change
+    reuses the old lead's name. A read of the lead's badges or UUID that
+    fails raises Unreadable, which the funnel answers as a read that failed:
+    a principal it could not read is no answer about who the caller is.
     """
     if hub is None:
         hub = read_hub()
     if hub is not None and caller_name == hub:
-        # The rulebook refuses a blocked hub every call (anonymous mode stops
-        # the hub), and a held one (a hub in anonymous mode wears qmcp-anon, so
-        # a hub restored from a backup is held for review); the services refuse
-        # both too, as they refuse a blocked or held lead. One read of its tags.
-        try:
-            raw = app.qubesd_call(caller_name, "admin.vm.tag.List")
-            stopped = bool({projects.BLOCKED, QUARANTINE}
-                           & set(raw.decode(errors="replace").split()))
-        except Exception:
-            stopped = True
-        if stopped:
-            raise Refusal(NOT_AUTHORIZED)
         return Principal(caller_name, "hub")
     try:
         records = projects.load()
     except projects.ProjectsUnreadable:
-        raise Refusal(NOT_AUTHORIZED) from None
+        # No lead is recognised, and the caller is told the read failed: a
+        # record file that does not read is no verdict on who it is.
+        print("principal: the project records did not read", file=sys.stderr)
+        raise Unreadable("project records") from None
     project = projects.by_lead(records, caller_name)
     if project is None or project.slot == projects.HUB_SLOT:
         raise Refusal(NOT_AUTHORIZED)
     try:
         raw = app.qubesd_call(caller_name, "admin.vm.tag.List")
         tags = set(raw.decode(errors="replace").split())
-    except Exception:
-        raise Refusal(NOT_AUTHORIZED) from None
+    except Exception as e:
+        print(f"principal: the caller's tags did not read ({type(e).__name__})",
+              file=sys.stderr)
+        raise Unreadable(f"tags ({type(e).__name__})") from None
     if not lead_badges_agree(tags, project.slot):
         raise Refusal(NOT_AUTHORIZED)
-    return Principal(caller_name, "lead", project)
+    if sender is SENDER_UNREAD:
+        print("principal: the sender's uuid did not read when the call started",
+              file=sys.stderr)
+        raise Unreadable("sender uuid")
+    try:
+        uid = _uuid_by_name(app, caller_name)
+    except Unreadable as e:
+        print(f"principal: the caller's {e} did not read", file=sys.stderr)
+        raise
+    if sender is not None and uid != sender:
+        raise Refusal(NOT_AUTHORIZED)
+    return Principal(caller_name, "lead", project, uid)
 
 
 # ------------------------------------------------------------------ the caps
@@ -310,7 +382,7 @@ def read_request(stream, limit: int | None = None) -> dict:
     """Read and parse one JSON request object, at most `limit` bytes.
 
     The cap is checked on the raw bytes before json.loads runs, so an
-    oversized payload costs dom0 one bounded read and nothing more. The
+    oversized payload costs qmcp-mgmt one bounded read and nothing more. The
     refusal text never echoes the payload or the parser's message.
     """
     limit = MAX_REQUEST_BYTES if limit is None else limit
@@ -334,7 +406,7 @@ def acquire_call_slot(caller_name: str, run_dir: str | None = None,
                       limit: int | None = None) -> int:
     """Take one of the caller's `limit` concurrency slots, or refuse.
 
-    Each qrexec call is its own dom0 process, so the slot is an flock on one
+    Each qrexec call is its own process in qmcp-mgmt, so the slot is an flock on one
     of `limit` files; the kernel releases it when this process exits. Fails
     closed: without the runtime directory there is no limit to enforce, and
     that is reported rather than skipped. The leads' shared pool uses the
@@ -345,10 +417,9 @@ def acquire_call_slot(caller_name: str, run_dir: str | None = None,
         path = os.path.join(base, f"{caller_name}.{i}")
         # A slot file removed while this call held it open (`retire_caller`,
         # the gate's sweep) is a slot no other call can see: opened again, the
-        # one at the path. Made as every shared lock file is (`_open_lock_file`:
-        # group-readable and -writable whatever the service's umask, never
-        # through a link), so the gate's user can remove it once its caller is
-        # gone.
+        # one at the path. Made as every lock file is (`_open_lock_file`: never
+        # through a link), so the gate's sweep can remove it once its caller
+        # is gone.
         for _ in range(3):
             try:
                 fd = _open_lock_file(path)
@@ -373,7 +444,7 @@ QUBE_LOCK_SUBDIR = "qubes"
 #: How long a service waits for a qube's lock before it refuses.
 QUBE_WAIT_S = 30.0
 #: How long an operator command waits. One that takes authority away goes on
-#: without the lock after this (and guard, revoke and seal wait again after).
+#: without the lock after this (and guard and revoke wait again after).
 OPERATOR_WAIT_S = 60.0
 BUSY_REFUSAL = {"ok": False, "error": "busy: the qube is being changed; try again"}
 
@@ -397,13 +468,9 @@ def queue_path(lock_path: str) -> str:
 
 
 def _open_lock_file(path: str) -> int:
-    """Open (creating it group-writable) a lock file the services and the
-    operator's commands share. Raises OSError."""
-    old = os.umask(0o007)
-    try:
-        return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o660)
-    finally:
-        os.umask(old)
+    """Open (creating it, never through a link) a lock file the services and
+    the operator's commands share. Raises OSError."""
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
 
 
 def _wait_flock(fd: int, deadline: float, step: float, mode: int = fcntl.LOCK_EX) -> bool:
@@ -486,24 +553,20 @@ def acquire_qube_lock(name: str, timeout: float | None = None,
     Taken only on a qube the caller may already see: a service resolves the
     qube first and checks again under the lock, so a name outside its reach
     never waits on a lock an operator command holds, and contention is no
-    oracle over names. The services (a non-root dom0 user in `qubes`) and the
-    operator's commands (root) share the files, so each is made group-writable
-    in the setgid directory tmpfiles declares; the directory is made here too
-    when it is missing. Raises `Refusal` when the lock cannot be opened at
+    oracle over names. The services and the operator's commands share the
+    files (one user runs both in qmcp-mgmt; the gate's units too); the
+    directory is made here when it is missing. Raises `Refusal` when the lock cannot be opened at
     all: a lock that cannot be opened never lets a service, or a command that
     grants authority, go on."""
     if not valid_qube_name(name):
         raise Refusal(NOT_FOUND)
     path = qube_lock_path(name)
-    old = os.umask(0o007)
     try:
-        os.mkdir(os.path.dirname(path), 0o2770)
+        os.mkdir(os.path.dirname(path), 0o700)
     except FileExistsError:
         pass
     except OSError:
         raise refuse("qmcp runtime directory unavailable") from None
-    finally:
-        os.umask(old)
     try:
         return take_queued_lock(path, QUBE_WAIT_S if timeout is None else timeout, 0.05, queue)
     except OSError:
@@ -548,9 +611,9 @@ def drain_caller(caller: str, timeout: float | None = None) -> int | None:
                             OPERATOR_WAIT_S if timeout is None else timeout, 0.05, True)
 
 
-def open_run_file(path: str, flags: int = os.O_RDONLY, mode: int = 0o660) -> int:
-    """An fd on a file in a directory the services' group may write, opened
-    as root must open one there: never through a link at its name, never
+def open_run_file(path: str, flags: int = os.O_RDONLY, mode: int = 0o600) -> int:
+    """An fd on one of qmcp's state files, opened as a file qmcp trusts must
+    be: never through a link at its name, never
     blocking on a FIFO, never a terminal, and refused unless it is a plain file
     (a device or a FIFO planted at the name is not one). `flags` may add
     O_RDWR, O_WRONLY, O_CREAT, O_TRUNC. Raises OSError."""
@@ -565,8 +628,7 @@ def open_run_file(path: str, flags: int = os.O_RDONLY, mode: int = 0o660) -> int
 
 
 def read_run_file(path: str, limit: int = 4096) -> str:
-    """A record under `RUN_DIR`, a directory the services' group may write:
-    never through a link, never a FIFO or device (opened non-blocking, then
+    """A record under `RUN_DIR`: never through a link, never a FIFO or device (opened non-blocking, then
     required to be a plain file), at most `limit` bytes, as UTF-8. Raises
     OSError (FileNotFoundError when absent) or ValueError."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -579,8 +641,7 @@ def read_run_file(path: str, limit: int = 4096) -> str:
 
 
 def write_run_file(path: str, text: str) -> None:
-    """Replace a record under `RUN_DIR` in one rename, 0660 in the directory's
-    group: written to a temporary file created afresh (never opened through a
+    """Replace a record under `RUN_DIR` in one rename: written to a temporary file created afresh (never opened through a
     link someone planted at its name, nor one already there), then renamed
     over the record, which replaces a link at that name rather than following
     it. Raises OSError, and leaves no temporary file behind."""
@@ -589,15 +650,10 @@ def write_run_file(path: str, text: str) -> None:
         os.unlink(tmp)
     except FileNotFoundError:
         pass
-    old = os.umask(0o007)
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     0o660)
-    finally:
-        os.umask(old)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o600)
     try:
         try:
-            os.fchmod(fd, 0o660)
             os.write(fd, text.encode("utf-8"))
         finally:
             os.close(fd)
@@ -613,9 +669,8 @@ def write_run_file(path: str, text: str) -> None:
 def _remove_if_free(path: str) -> str | None:
     """Remove the lock file at `path` under its own lock, exclusive, taken
     without waiting: None when it is gone, or the reason it was left. Never
-    made where it is missing. Opened read-only, which is all a lock needs, so
-    the gate's user can remove an in-qube lock root made 0640; and without
-    blocking, so a FIFO planted under a lock's name never holds the pass up
+    made where it is missing. Opened read-only, which is all a lock needs, and
+    without blocking, so a FIFO planted under a lock's name never holds the pass up
     (it is left: only a regular file is a lock file)."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -715,12 +770,9 @@ def retire_qube_locks(name: str, held=()) -> list:
     return left
 
 
-#: Where the files go that the services' side creates or removes beside the
-#: lock directories: `RUN_DIR` itself is 2750, so nobody but root renames or
-#: replaces what sits in it (a subdirectory swapped for a link would send
-#: root's opens through it); this subdirectory, like calls/ and qubes/, is
-#: 2770. Holds the audit-dropped counter, the restore check's failure records
-#: and the in-qube writer locks.
+#: Where the files go that the services and the passes create or remove
+#: beside the lock directories (calls/ and qubes/): the audit-dropped counter,
+#: the restore check's failure records and the store's locks.
 STATE_SUBDIR = "state"
 
 
@@ -730,22 +782,13 @@ def state_dir(run_dir: str | None = None) -> str:
 
 def state_dir_ready() -> None:
     """The state directory, which tmpfiles declares; made here when a boot or
-    a test has not (only root can, in a 2750 RUN_DIR), setgid from RUN_DIR."""
-    d = state_dir()
-    if not os.path.isdir(d):
-        old = os.umask(0o007)
-        try:
-            os.makedirs(d, 0o2770, exist_ok=True)
-        except OSError:
-            pass
-        finally:
-            os.umask(old)
+    a test has not."""
+    try:
+        os.makedirs(state_dir(), 0o700, exist_ok=True)
+    except OSError:
+        pass        # the open that needs it fails then, and says so
 
 
-#: The in-qube services' writer lock of a qube (`inqube._OneWriter`): one
-#: prepare or install at a time, `<RUN_DIR>/state/inqube-<name>.lock`.
-INQUBE_LOCK_PREFIX = "inqube-"
-INQUBE_LOCK_SUFFIX = ".lock"
 _SLOT_RE = re.compile(r"\A(.+)\.([0-9]{1,2})\Z")
 
 
@@ -787,9 +830,8 @@ def sweep_qube_locks(app) -> int:
     """Remove the runtime lock files of names that are no longer qubes: a
     disposable qubesd removed itself after a kill, a qube removed outside
     qmcp (`qvm-remove`). Run by every pass of the gate's timer; the number of
-    names whose files it removed, counted once per kind of file. Three kinds:
-    a qube's lock and turnstile under `qubes/`; its in-qube writer lock
-    (`inqube-<name>.lock`); and, under `calls/`, the call slots, acting lock
+    names whose files it removed, counted once per kind of file. Two kinds:
+    a qube's lock and turnstile under `qubes/`; and, under `calls/`, the call slots, acting lock
     and acting turnstile of a caller that is no qube any more (a lead
     removed by hand). Never a caller's counter (`<caller>.refused`): it is
     that principal's day of the audit budget and the evidence `qmcp check`
@@ -802,7 +844,7 @@ def sweep_qube_locks(app) -> int:
     list that cannot be read, or reads without dom0 (then it is not qubesd's
     list), removes nothing. A list that is wrong some other way costs
     nothing: only a free file is removed, and every taker re-checks it. A file
-    a call or a prepare holds is left for the next pass, and one whose name
+    a call holds is left for the next pass, and one whose name
     is a qube is never touched. Each file goes only under its own lock,
     taken without waiting (`_remove_if_free`), and every taker checks, once
     it has a lock, that its file is still the one at the path, so a qube or
@@ -825,18 +867,6 @@ def sweep_qube_locks(app) -> int:
                     names.add(f[:-len(suffix)])
         for name in sorted(names - live):
             if not retire_qube_locks(name):
-                swept += 1
-        state = state_dir()
-        try:
-            files = os.listdir(state)
-        except OSError:
-            files = []
-        for f in sorted(files):
-            if not (f.startswith(INQUBE_LOCK_PREFIX) and f.endswith(INQUBE_LOCK_SUFFIX)):
-                continue
-            name = f[len(INQUBE_LOCK_PREFIX):-len(INQUBE_LOCK_SUFFIX)]
-            if valid_qube_name(name) and name not in live \
-                    and _remove_if_free(os.path.join(state, f)) is None:
                 swept += 1
         hub = read_hub()
         if hub is None:
@@ -890,16 +920,65 @@ class qube_lock:
 
 # ------------------------------------------------------------------ the states
 
+def _gone_or_unreadable(vm, what: str) -> Unreadable:
+    """The answer to a read of `vm` that failed. qmcp-mgmt is refused a qube
+    that left its sight (removed, or out of its scope since) exactly as qubesd
+    fails a read, so the read alone cannot say which: qubesd's own list,
+    read afresh, does. A qube it no longer lists is `Gone` (skipped where the
+    fleet is counted); a listed one, or a list that does not read, is a read
+    that failed."""
+    live = _listed_names(getattr(vm, "app", None)) if getattr(vm, "app", None) is not None \
+        else None
+    if live is not None and name_of(vm) not in live:
+        return Gone(f"{name_of(vm)} no longer exists")
+    return Unreadable(f"cannot read {what} of {name_of(vm)}")
+
+
 def tags_of(vm) -> set:
     """A qube's tags, one qubesd read. Raises `Unreadable`: tags that could
     not be read are not "no tags", which would read as outside AI space,
-    unguarded and wearing no badge."""
+    unguarded and wearing no badge. dom0 has none qmcp reads, and qmcp-mgmt
+    may not read its tags: qubesd's filtered list always holds dom0, so every
+    whole-fleet pass would otherwise be refused there. Its class comes with
+    the list, so that answer is no call; a class that does not read leaves
+    the tags to be read, and to decide."""
+    try:
+        if klass_of(vm) == "AdminVM":
+            return set()
+    except Unreadable:
+        pass
     try:
         return set(vm.tags)
     except KeyError:
         raise Gone(f"{name_of(vm)} no longer exists") from None
     except Exception:
-        raise Unreadable(f"cannot read the tags of {name_of(vm)}") from None
+        raise _gone_or_unreadable(vm, "the tags") from None
+
+
+def ref_name(value):
+    """The name a property's value refers to (a qube, a label), or None for
+    none: qubesadmin gives an object with a `name`, a test a plain string."""
+    if value is None:
+        return None
+    return str(getattr(value, "name", value))
+
+
+def fresh(domains):
+    """`app.domains`, with qubesadmin's cached list dropped, so the next
+    look-up asks qubesd."""
+    clear = getattr(domains, "clear_cache", None)
+    if clear is not None:
+        clear()
+    return domains
+
+
+def is_gone(app, name: str) -> bool:
+    """True only when qubesd says the qube `name` no longer exists; False
+    when that cannot be read either."""
+    try:
+        return name not in fresh(app.domains)
+    except Exception:
+        return False
 
 
 def name_of(vm) -> str:
@@ -942,7 +1021,7 @@ def is_netvm(vm) -> bool:
 
 def is_gateway(vm, tags=None) -> bool:
     """A qube that provides network and is no project proxy: a router, which
-    AI space never operates. A proxy is one only in the form dom0 makes it
+    AI space never operates. A proxy is one only in the form qmcp-mgmt makes it
     (`proxy_form`); a stray badge, on a qube outside AI space, in no slot or
     two, or on a lead, exempts nothing. `tags`, when the caller read them
     already. Raises `Unreadable` when either read fails."""
@@ -952,7 +1031,7 @@ def is_gateway(vm, tags=None) -> bool:
 
 
 def proxy_form(tags) -> bool:
-    """The badges of a project proxy as dom0 makes one: `PROXY` and the
+    """The badges of a project proxy as qmcp-mgmt makes one: `PROXY` and the
     umbrella on a member of exactly one slot that is no lead."""
     return (PROXY in tags and UMBRELLA in tags and len(projects.member_slots(tags)) == 1
             and projects.LEAD not in tags and not projects.lead_slots(tags))
@@ -977,10 +1056,10 @@ def proxy_problem(app, name, slot: str, roots) -> str | None:
             tags = tags_of(vm)
             if not proxy_form(tags) or projects.member_slots(tags) != {slot}:
                 return f"{here} is not a proxy of {slot}"
-            if tags & {QUARANTINE, projects.BLOCKED, projects.STOPPED}:
+            if tags & {QUARANTINE, projects.BLOCKED}:
                 # A start of a qube behind it would start it: qubesd starts
                 # a client's network first.
-                return f"{here} is held or stopped"
+                return f"{here} is held or blocked"
             if not is_netvm(vm):
                 return f"{here} does not provide network"
             up = netvm_of(vm)
@@ -1028,7 +1107,7 @@ def netvm_of(vm):
         ref = vm.netvm
     except Exception:
         raise Unreadable(f"cannot read the network of {name_of(vm)}") from None
-    return None if ref is None else str(getattr(ref, "name", ref))
+    return ref_name(ref)
 
 
 def default_dispvm_of(vm):
@@ -1079,16 +1158,6 @@ def is_guarded(vm, tags=None) -> bool:
         return True
 
 
-def state(vm) -> str | None:
-    """'managed', 'guarded', or None for anything outside AI space, from one
-    tag read. Raises `Unreadable` when the tags cannot be read; a qube whose
-    network role cannot be read is guarded."""
-    tags = tags_of(vm)
-    if UMBRELLA not in tags:
-        return None
-    return "guarded" if is_guarded(vm, tags) else "managed"
-
-
 def lookup(app, name):
     """The qube called `name`, or None. Never raises."""
     if not valid_qube_name(name):
@@ -1101,81 +1170,56 @@ def lookup(app, name):
         return None
 
 
-#: A valid qube name no qube carries: the balancing read of `tag_read_by_name`
-#: after a read of a qube that exists. Should a qube ever be given this name,
-#: the balance degrades to the gap it closes, never to a new one.
-BALANCE_MISSING = "qmcp-no-such-qube"
-#: The qube the balancing read goes to after a read that failed: it always exists.
-BALANCE_PRESENT = "dom0"
-
-
 def tag_read_by_name(app, name, method: str, *args) -> bytes:
     """A tag read of the qube called `name` (`admin.vm.tag.List` or `.Get`),
-    which costs the same whether or not that qube exists. Raises what the read
-    raised.
+    one qubesd call. Raises what the read raised.
 
-    qubesd answers a missing qube sooner than it reads an existing one's tags:
-    measured on the development box (Qubes 4.3.1, 2026-10-18), about 0.22 ms a
-    read, for `tag.List` and `tag.Get` alike. So every read by name is followed
-    by one more of the same method: on a qube that does not exist when the read
-    found its qube, on dom0 when it did not. Each name then costs one read of
-    an existing qube and one of a missing one (measured: -0.003 ms apart, 600
-    pairs). The second read's answer is never used."""
-    ok = False
-    try:
-        out = app.qubesd_call(name, method, *args)
-        ok = True
-        return out
-    finally:
-        try:
-            app.qubesd_call(BALANCE_MISSING if ok else BALANCE_PRESENT, method, *args)
-        except Exception:
-            pass
+    A qube outside `qmcp-mgmt`'s scope and a name no qube carries are both
+    refused by the policy daemon before qubesd runs (qrexec turns a missing
+    target into `@default`, which no line of `qmcp-mgmt`'s allows), without
+    Qubes' notice (M5's quiet badge-read lines). Measured on Qubes 4.3.2, 200
+    calls each, interleaved: a name out of scope and a missing one, medians
+    6.3 and 6.5 ms, p90 7.8 and 7.9. A qube in `qmcp-mgmt`'s sight is answered
+    by qubesd, which costs more: measured on Qubes 4.3.2, 2026-12-23,
+    medians 10.94 against 7.63 ms at the qrexec level, but at the service level (a lead's
+    GetPropertyAIManaged, the same refusal either way) 110.79 against
+    108.44 ms, p90 126 and 125, P(in sight slower) 0.60: lost in the service's
+    own time. Not equalised; re-measure if a service gets much faster."""
+    return app.qubesd_call(name, method, *args)
 
 
-def in_ai_space_by_name(app, name, hub: bool = False) -> bool:
-    """Is the qube called `name` in AI space (and, for the hub, not hidden
-    from it)? One qubesd round trip either way.
+def in_ai_space_by_name(app, name) -> bool:
+    """Is the qube called `name` in AI space? One by-name call either way.
 
-    A qube outside AI space must cost exactly what a missing one costs, or the
-    response time says which names exist. Answering a missing
-    name from the domain list and an existing one with a tag read was measured
-    on 2026-10-01 at ~0.7 ms apart. `admin.vm.tag.Get` answers "1"/"0" for a
-    qube and fails for a missing one, after the same single call. For the hub
-    the one call is `admin.vm.tag.List`, so a qube of a hidden anonymous project
-    (`qmcp-hubblind`) takes the same calls as a missing one. qubesd answers a
-    missing qube sooner, which made such a service call about 1 ms slower
-    than one naming a missing qube (measured on the development box,
-    2026-10-18), so each read is balanced (`tag_read_by_name`).
+    A qube outside AI space must answer as a missing one does. One call to
+    `admin.vm.tag.Get` either way, never a domain-list shortcut (measured on
+    2026-10-01 at ~0.7 ms apart): it answers "1"/"0" for a qube in sight, and
+    the policy refuses a missing one and one out of scope alike. What the
+    call costs for a qube in sight against a missing name: `tag_read_by_name`.
     """
     if not valid_qube_name(name):
         return False
     try:
-        if hub:
-            tags = set(tag_read_by_name(app, name, "admin.vm.tag.List")
-                       .decode(errors="replace").split())
-            return UMBRELLA in tags and projects.HUBBLIND not in tags
         return tag_read_by_name(app, name, "admin.vm.tag.Get", UMBRELLA).strip() == b"1"
     except Exception:
         return False
 
 
-def _resolve(app, name, refusal: "Refusal", hub: bool = False):
-    """The VM object for `name`, which must be in AI space, else `refusal`;
-    for the hub, not of a hidden anonymous project either.
+def _resolve(app, name, refusal: "Refusal"):
+    """The VM object for `name`, which must be in AI space, else `refusal`.
 
     The by-name check decides; the object is fetched only for a qube already
     known to be in AI space, and re-checked, since its tags may have changed
     in between.
     """
-    if not in_ai_space_by_name(app, name, hub):
+    if not in_ai_space_by_name(app, name):
         raise refusal
     vm = lookup(app, name)
     try:
         if vm is None:
             raise refusal
         tags = tags_of(vm)
-        if UMBRELLA not in tags or (hub and projects.HUBBLIND in tags):
+        if UMBRELLA not in tags:
             raise refusal
     except Unreadable:
         raise refusal from None
@@ -1191,9 +1235,10 @@ def is_member(vm, slot: str) -> bool:
 
 
 def member_by_name(app, name, slot: str) -> bool:
-    """Is the qube called `name` a member of `slot`? One qubesd round trip
-    either way, for the same reason as `in_ai_space_by_name`: a lead must not
-    tell a qube of another project, or of the hub, from a missing name."""
+    """Is the qube called `name` a member of `slot`? One by-name call either
+    way, for the same reason as `in_ai_space_by_name`: a lead must not tell a
+    qube of another project, or of the hub, from a missing name (what the call
+    costs either way: `tag_read_by_name`)."""
     if not valid_qube_name(name):
         return False
     try:
@@ -1230,8 +1275,7 @@ def visible(vm, who: "Principal | None", tags=None) -> bool:
     if UMBRELLA not in tags:
         return False
     if who is None or who.is_hub():
-        # A hidden anonymous project is not the hub's to see, nor any reference to it.
-        return projects.HUBBLIND not in tags
+        return True
     p = who.project
     name = name_of(vm)
     return (projects.member_badge(p.slot) in tags and projects.LEAD not in tags) \
@@ -1242,17 +1286,17 @@ def operand(app, name, who: Principal):
     """A qube the caller is about to operate: it must be managed, and for a
     lead, a member of its project.
 
-    Missing and out of scope collapse to one answer, in content and in cost,
-    so this is no existence oracle. The caller is never its own object: the
+    Missing and out of scope collapse to one answer, in content and in the
+    calls made (their cost: `tag_read_by_name`). The caller is never its own object: the
     hub is never in AI space and a lead is never a member, so that refusal
     fires only on a misconfigured fleet, which `qmcp check` reports. A guarded
     qube gets its own refusal: it is already visible in the list, so saying
-    why costs nothing. So does a qube the anonymity gate stopped
-    (`qmcp-blocked`): no service starts, changes or clones one, as the rulebook
-    lets nothing reach one; only the operator starts one, by hand.
+    why costs nothing. So does a blocked qube (`qmcp-blocked`: being born or
+    revoked): no service starts, changes or clones one, as the rulebook lets
+    nothing reach one.
     """
     if who.is_hub():
-        vm = _resolve(app, name, Refusal(NOT_FOUND), hub=True)
+        vm = _resolve(app, name, Refusal(NOT_FOUND))
     else:
         vm = _resolve_member(app, name, who.slot, Refusal(NOT_FOUND))
     if name == who.name:
@@ -1267,6 +1311,11 @@ def operand(app, name, who: Principal):
         raise Refusal(QUARANTINE_REFUSAL)
     if is_guarded(vm, tags):
         raise Refusal(GUARDED_REFUSAL)
+    # Another qmcp instance's badge or its hold beside this instance's own
+    # (`qmcp check` fails on it): never operated or copied from here, as
+    # `reference` never builds on such a qube.
+    if names.foreign_scope(tags):
+        raise Refusal(FOREIGN_REFUSAL)
     return vm
 
 
@@ -1275,7 +1324,7 @@ def readable(app, name, who: Principal):
     member, or one of its approved templates or worker networks (names it
     already knows, so looking them up reveals nothing)."""
     if who.is_hub():
-        return _resolve(app, name, Refusal(NOT_FOUND), hub=True)
+        return _resolve(app, name, Refusal(NOT_FOUND))
     p = who.project
     if name in p.templates or name in p.named_networks():
         return _resolve(app, name, Refusal(NOT_FOUND))
@@ -1285,25 +1334,30 @@ def readable(app, name, who: Principal):
 def reference(app, name, what: str, who: Principal):
     """A qube used only as a reference (a template, a disposable template).
 
-    Managed or guarded both qualify. A lead may reference only the templates
-    on its project's approved list, decided on the list alone, before any
-    lookup. The refusal never echoes the name, so a create is no oracle over
-    names outside AI space.
+    Managed or guarded both qualify; never a qube outside AI space, whatever
+    tag it wears. A lead may reference only the templates on its project's
+    approved list, decided on the list alone, before any lookup. The refusal
+    never echoes the name, so a create is no oracle over names outside AI
+    space.
     """
     if not who.is_hub() and name not in who.project.templates:
         raise refuse(f"{what} is not on this project's approved list")
-    vm = _resolve(app, name, refuse(f"{what} must reference an ai-managed qube"),
-                  hub=who.is_hub())
-    # A qube the anonymity gate stopped is nothing to build on: a create from
-    # it would make a fresh, unblocked child on the path the gate stopped.
+    refusal = refuse(f"{what} must reference an {UMBRELLA} qube")
+    vm = _resolve(app, name, refusal)
+    # A blocked qube (being born or revoked) is nothing to build on: a create
+    # from it would make a fresh, unblocked child of a qube not yet settled.
     try:
         tags = tags_of(vm)
     except Unreadable:
-        raise refuse(f"{what} must reference an ai-managed qube") from None
-    if tags & {projects.BLOCKED, projects.STOPPED}:
+        raise refuse(f"{what} must reference an {UMBRELLA} qube") from None
+    if projects.BLOCKED in tags:
         raise Refusal(BLOCKED_REFUSAL)
     if QUARANTINE in tags:
         raise Refusal(QUARANTINE_REFUSAL)
+    # Another qmcp instance's qube (its AI space, a slot of its, its hold): its
+    # AI may have root in it, so nothing of this instance is built on it.
+    if names.foreign_scope(tags):
+        raise refusal
     return vm
 
 
@@ -1313,7 +1367,7 @@ class Call:
     """One invocation: what the audit line will say about it."""
 
     __slots__ = ("service", "caller", "principal", "summary", "error_class", "fds", "acting",
-                 "landed", "noop", "where", "reached", "proposed")
+                 "landed", "noop")
 
     def __init__(self, service: str) -> None:
         self.service = service
@@ -1338,18 +1392,19 @@ class Call:
         #: The call succeeded without changing anything (a value the qube
         #: already had): capped like a failed call, though it answers ok.
         self.noop = False
-        #: The projects its line belongs to (`audit.place`), worked out before
-        #: the call acts and again after; () until then: no project.
-        self.where = ()
-        #: The qubes the service judged within its caller's reach, by the same
-        #: check that lets it act on them (`operand`, `reference`), or that
-        #: this call created. A refused call's line is placed, and names a
-        #: qube, only by these (`audit.OUT_OF_REACH` for any other).
-        self.reached: set = set()
-        #: A create's proposed name, judged inside its caller's own name
-        #: space: kept on a refused call's line as given, though it places
-        #: nothing until the call creates it.
-        self.proposed: set = set()
+
+
+#: The longest error an audit line keeps (`emit`): a backstop under the fixed
+#: phrases, so no text a caller or a qube controls puts a long line on the log.
+AUDIT_ERROR_MAX = 256
+
+
+def _audit_error(call: "Call", payload: dict):
+    err = payload.get("error")
+    if err is None:
+        return None
+    err = err if isinstance(err, str) else repr(err)
+    return err if len(err) <= AUDIT_ERROR_MAX else err[:AUDIT_ERROR_MAX] + "...(clipped)"
 
 
 def emit(call: Call, payload: dict, audit: bool, out=None) -> int:
@@ -1362,10 +1417,13 @@ def emit(call: Call, payload: dict, audit: bool, out=None) -> int:
         try:
             from qmcp import audit as audit_mod
             audit_mod.audit(call.service, call.caller, call.summary,
-                            bool(payload.get("ok")), payload.get("error"),
-                            error_class=call.error_class, slots=call.where)
-        except Exception:
-            pass
+                            bool(payload.get("ok")), _audit_error(call, payload),
+                            error_class=call.error_class)
+        except Exception as e:
+            # Best-effort by design (the reply never depends on it); said on
+            # stderr, which the service's journal keeps.
+            print(f"{call.service}: audit line not written ({type(e).__name__})",
+                  file=sys.stderr)
     stream = sys.stdout if out is None else out
     stream.write(json.dumps(payload) + "\n")
     stream.flush()

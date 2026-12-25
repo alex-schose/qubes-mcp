@@ -1,16 +1,18 @@
-#!/usr/bin/python3
-"""Every qmcp.* qrexec service in dom0.
+#!/usr/bin/python3 -I
+"""Every qmcp.* qrexec service of qmcp-mgmt.
 
-deploy/install.sh installs this one file under each service name in
-/etc/qubes-rpc/ (qmcp.ListAIManagedQubes, qmcp.SpawnAIManagedQube, ...); it
-dispatches on the name it was started as. All logic lives in the qmcp library.
-If the library cannot be imported this exits with no reply, which the caller
-sees as a refusal.
+deploy/mgmt/install-in-template.sh installs this one file in
+qmcp-mgmt-tpl, under each service name in /etc/qubes-rpc/
+(qmcp.ListAIManagedQubes, qmcp.SpawnAIManagedQube, ...); qmcp-mgmt takes it
+from its template at every start, and qrexec runs it there as `user`, the one
+user qmcp-mgmt runs everything as. It dispatches on the name it was started
+as. All logic lives in the qmcp library (/usr/lib/qmcp). If the library cannot
+be imported this exits with no reply, which the caller sees as a refusal.
 """
 import os
 import sys
 
-sys.path.insert(0, "/usr/local/lib/qmcp")
+sys.path.insert(0, "/usr/lib/qmcp")
 from qmcp.services import main  # noqa: E402
 
 sys.exit(main(os.path.basename(sys.argv[0]).split("+", 1)[0]))

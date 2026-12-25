@@ -1,0 +1,24 @@
+# /usr/lib/systemd/system/qmcp-pass.service -- qubes-mcp, in qmcp-mgmt
+#
+# The restore check's pass: hold for the operator's review every qube in
+# scope whose qmcp-id label is missing or not its own UUID (it came back from
+# a backup or a copy), after a sweep of stale lock files. qmcp-events
+# runs it as soon as qubesd announces a qube; this timer (every 15 s) is the
+# floor, so a missed event costs at most that.
+
+[Unit]
+# Never in qmcp-mgmt-tpl itself: its root is what every qmcp-mgmt starts from.
+ConditionPathExists=!/run/qubes/this-is-templatevm
+Description=qubes-mcp: the restore check
+After=qubes-qrexec-agent.service
+
+[Service]
+Type=oneshot
+User=user
+ExecStart=/usr/bin/qmcp gate
+# 3: something could not be judged; `qmcp check` reports it, the next run tries again.
+# Never 1: an uncaught error exits 1, and the unit must then read failed, which
+# `qmcp check` (passes) names.
+SuccessExitStatus=3
+TimeoutStartSec=60
+NoNewPrivileges=yes

@@ -3,10 +3,10 @@
 The window (`qmcp.gui`, started as `qmcp-gui`) is a front end over the `qmcp`
 command, never a second implementation of it:
 
-- it reads by running `qmcp ...` (JSON wherever the command offers it) as the
-  operator's own dom0 user, and changes things only by running
-  `/usr/bin/sudo -n qmcp ...`, the command a person would type, which it then
-  shows. It never imports qubesadmin and never runs as root, so it can do
+- it reads by running `qmcp ...` (JSON wherever the command offers it) as
+  qmcp-mgmt's one user, and changes things only by running `qmcp ...` too,
+  the command a person would type, which it then shows. It never imports
+  qubesadmin and never runs as root, so it can do
   nothing the command cannot, and every change it makes has a command the
   operator can read and replay;
 - every string it displays passes through `esc()`, which shows text the way
@@ -22,8 +22,9 @@ command, never a second implementation of it:
 - a proposal is accepted with the fingerprint of the `proposal show` on
   display, so the command refuses a stored file that changed after the
   operator read it;
-- the networks the forms offer are the enrolled gateways (`gateway list`),
-  and a lead's firewall is shown from its own read (`project firewall NAME
+- the networks the forms offer are the enrolled gateways (`gateway list`:
+  a qube qmcp-mgmt sees wearing `qmcp-use` that provides network, which the
+  operator tags in dom0), and a lead's firewall is shown from its own read (`project firewall NAME
   --json`): rules that could not be read are never shown as an empty list;
 - a lead's model is a remote endpoint or a self-hosted model qube. The forms
   offer as a model qube only the qubes the command would take, as their `list`
@@ -31,28 +32,17 @@ command, never a second implementation of it:
   says in red before OK when the lead has one, and a qube that already serves
   another project carries the command's own warning that sharing it is a path
   between them;
-- an anonymous project (`project create --anonymous`) is judged by the
-  anonymity gate on every refresh (`gate --json`, which acts on what it finds,
-  as its timer does). Its gate status, whether it is hidden from the hub and
-  whether the gate stopped it are shown with the project, and every qube's
-  anonymity badges are marked in the tree, read from the badges the rulebook
-  routes on. A gate that did not answer keeps the last verdicts it gave, never
-  "no anonymous project". The forms refuse what the command refuses for an
-  anonymous project where the fields show why, and say in red what decides a
-  hidden project's safety: that the hub may have operated what it runs on, and
-  that a router it shares ties it to another project or the hub;
 - a qube that came back from a backup, or was copied by hand, wears
-  `qmcp-quarantine` once the gate's pass holds it, and the rulebook refuses
+  `qmcp-quarantine` once the restore check holds it, and the rulebook refuses
   every call into it and out of it: it is placed under Needs attention from
   that badge, with its row of `restored list --json` beside it, until the
   operator accepts or rejects it. One whose label does not match and that is
   not held yet is placed there from that row, since `qmcp check` fails on it;
-- the in-qube services are written into a TemplateVM or a StandaloneVM by
-  `template prepare`, from its row or from a list of every such qube, in AI
-  space or not; packages go into a TemplateVM in AI space by their exact names
-  (`template install`), from its row; and the operator files change through
-  `settings set`, and travel through `export` and `import`, from the Settings
-  tab.
+- the operator files change through `settings set`, from the Settings tab;
+- a form refuses only what it cannot build into a command (a field missing
+  or malformed) and a read that changed since it opened (the `*_changed`
+  checks); everything the command checks, it checks when OK runs it, and its
+  refusal is the report's.
 
 It cannot go stale: `tests/test_gui.py` walks the command's parser and the
 JSON each read returns, and fails on any command, option or field the window
@@ -61,12 +51,12 @@ neither offers nor exempts here by name, with a reason.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 
-from qmcp import anon, audit, birth, core, firewall, fleet, gateways, inqube, projects, proposals
+from qmcp import audit, birth, core, firewall, fleet, names, projects, proposals
 
-QMCP = "/usr/local/bin/qmcp"
-SUDO = ("/usr/bin/sudo", "-n")
+QMCP = "/usr/bin/qmcp"
 #: Audit lines the viewer reads.
 AUDIT_TAIL = 200
 
@@ -142,7 +132,8 @@ def read_cmd(*args) -> list:
 
 
 def write_cmd(*args) -> list:
-    return [*SUDO, QMCP, *args]
+    """A command that changes something; it runs as the same user as a read."""
+    return [QMCP, *args]
 
 
 def shown(argv) -> Shown:
@@ -150,10 +141,10 @@ def shown(argv) -> Shown:
     return esc(shlex.join(argv))
 
 
-#: Everything a refresh runs, as the operator's own dom0 user.
+#: Everything a refresh runs, as qmcp-mgmt's user.
 READS = {
-    # The anonymity gate acts on what it finds (the badge, the kill), so it
-    # runs first and alone (`FIRST_READS`): the reads after it show what it did.
+    # The restore check acts on what it finds (the hold), so it runs first and
+    # alone (`FIRST_READS`): the reads after it show what it held.
     "gate": read_cmd("gate", "--json"),
     "fleet": read_cmd("list", "--all", "--json"),
     "projects": read_cmd("project", "list", "--json"),
@@ -163,16 +154,15 @@ READS = {
     "audit_status": read_cmd("audit", "status", "--json"),
     "proposals": read_cmd("proposal", "list", "--json"),
     "gateways": read_cmd("gateway", "list", "--json"),
-    # After the gate, whose pass holds what came back from a backup first.
+    # After the restore check, which holds what came back from a backup first.
     "restored": read_cmd("restored", "list", "--json"),
 }
 #: The reads a refresh runs before the others start.
 FIRST_READS = ("gate",)
-#: The reads that act as well (the gate's badges and kills; `check` runs the
-#: gate): the window stops waiting for one at its timeout but never kills it,
-#: so a stop is never cut off half-way and the run ends as the timer's would.
+#: The reads that act as well (the restore check's holds; `check` holds what
+#: the restore check finds too): the window stops waiting for one at its
+#: timeout but never kills it, so a hold is never cut off half-way.
 ACTING_READS = frozenset({"gate", "check"})
-AUDIT_VERIFY = read_cmd("audit", "verify")
 
 
 def audit_tail(caller=None) -> list:
@@ -184,8 +174,8 @@ def audit_tail(caller=None) -> list:
 
 
 def audit_callers(settings, project_rows) -> list:
-    """The callers the Audit tab offers: dom0's own and the principals."""
-    out = ["operator", "gate", "refresh", "rotate"]
+    """The callers the Audit tab offers: qmcp's own and the principals."""
+    out = ["operator", "gate", "rotate"]
     hub = (settings or {}).get("hub") if isinstance(settings, dict) else None
     if isinstance(hub, str) and hub and hub not in out:
         out.append(hub)
@@ -238,8 +228,11 @@ STANDALONE_FROM_TEMPLATE = ("a cloned or promoted lead keeps the class of the qu
                             "from: a standalone lead is made from a template")
 
 
-def _lead(source, origin, lead_name, lead_netvm, lead_class="appvm") -> list:
-    if source not in ("template", "clone", "promote"):
+def _lead(source, origin, lead_name, lead_netvm, lead_class="appvm",
+          allow_existing=False) -> list:
+    """`allow_existing`: a new project may re-enter a lead that already wears
+    its slot's badges (`--lead-existing`); a lead change never does."""
+    if source not in ("template", "clone", "promote") + (("existing",) if allow_existing else ()):
         raise FormError("say where the lead comes from")
     if lead_class not in fleet.LEAD_CLASSES:
         raise FormError("the lead is an AppVM or a standalone")
@@ -249,18 +242,12 @@ def _lead(source, origin, lead_name, lead_netvm, lead_class="appvm") -> list:
             raise FormError(STANDALONE_FROM_TEMPLATE)
         out += ["--lead-class", lead_class]
     if lead_name:
-        if source == "promote":
-            raise FormError("a promoted lead keeps its own name")
+        if source in ("promote", "existing"):
+            raise FormError("a promoted or re-entered lead keeps its own name")
         out += ["--lead-name", _qube(lead_name, "the lead's name")]
     if lead_netvm is not None:
         out += ["--lead-netvm", _network(lead_netvm, "the lead's network")]
     return out
-
-
-def _option(flag, value) -> list:
-    """`--flag VALUE`; `--flag=VALUE` when the value would read as an option
-    (a label may start with `-`)."""
-    return [f"{flag}={value}"] if value.startswith("-") else [flag, value]
 
 
 def _model(text) -> str:
@@ -303,14 +290,6 @@ def _model_options(model, model_qube, lead_netvm, allow_none=False) -> list:
     return ["--model-qube", _model_qube(model_qube, allow_none)]
 
 
-def _gateway_label(label) -> str:
-    """A gateway's label, checked with the command's own check."""
-    why = gateways.label_refusal(label) if isinstance(label, str) else "a label is text"
-    if why:
-        raise FormError(why)
-    return label
-
-
 def _quota(text) -> str:
     """Checked with the command's own check (`fleet._quota`, which create and
     edit run on the text they are given), so the window never accepts a size
@@ -325,12 +304,6 @@ def _quota(text) -> str:
     except Exception:
         raise FormError("the quota is a size such as 20G") from None
     return text
-
-
-def check_label(label) -> str:
-    if not isinstance(label, str) or projects.label_refusal(label):
-        raise FormError(projects.label_refusal(label) if isinstance(label, str) else "give a label")
-    return label
 
 
 def lead_name_from(typed, space):
@@ -348,54 +321,19 @@ def lead_name_from(typed, space):
     return name
 
 
-def check_note(note) -> str:
-    """An anonymous project's private note, checked with the command's own check."""
-    why = projects.note_refusal(note)
-    if why:
-        raise FormError(why)
-    return note
-
-
-#: Why an anonymous project's lead comes only from a template, in the command's words.
-FRESH_LEAD = ("an anonymous project's lead is only ever made fresh from a template "
-              "(--lead-template), never a clone or a promoted qube with a past")
-
-
 def create_project(label, lead_source, lead_origin, lead_name=None, lead_netvm=None,
                    templates=(), networks=(), quota=None, dump=False, model=None,
-                   model_qube=None, anonymous=False, hub_sees=False, note=None,
-                   lead_class="appvm") -> list:
-    """`model` is the lead's model endpoint, or None. Whether the lead needs
-    one depends on its network, which `lead_model()` judges with the fleet.
-    `model_qube` is a self-hosted model qube instead; then the lead has no
-    network. An `anonymous` project has no label (dom0 picks one at random) and
-    no lead name, and its lead comes from a template; `hub_sees` and `note` go
-    with it only, as the command has it (`fleet._create_project`)."""
-    if anonymous:
-        if label:
-            raise FormError("an anonymous project's label is picked by dom0 at random, so a "
-                            "name an agent leaks links to nothing: leave the label out")
-        if lead_name:
-            raise FormError("an anonymous project's lead is named by dom0 (<label>-lead): "
-                            "leave --lead-name out")
-        if note is not None:
-            check_note(note)
-    else:
-        check_label(label)
-        if hub_sees or note is not None:
-            raise FormError("--hub-sees and --note go with --anonymous")
+                   model_qube=None, lead_class="appvm") -> list:
+    """`model` is the lead's model endpoint, or None; whether the lead needs
+    one is the command's to judge. `model_qube` is a self-hosted model qube
+    instead; then the lead has no network."""
+    if not isinstance(label, str) or not label:
+        raise FormError("give a label")
     if not networks:
         raise FormError("tick at least one worker network (a gateway, or none)")
-    lead = _lead(lead_source, lead_origin, lead_name, lead_netvm, lead_class)
-    if anonymous and lead_source != "template":
-        raise FormError(FRESH_LEAD)
-    argv = write_cmd("project", "create", *([] if anonymous else [label]))
-    if anonymous:
-        argv.append("--anonymous")
-    if hub_sees:
-        argv.append("--hub-sees")
-    if note is not None:
-        argv += _option("--note", note)
+    lead = _lead(lead_source, lead_origin, lead_name, lead_netvm, lead_class,
+                 allow_existing=True)
+    argv = write_cmd("project", "create", label)
     argv += lead
     argv += _model_options(model, model_qube, lead_netvm)
     for t in templates:
@@ -451,12 +389,6 @@ def change_lead(key, lead_source, lead_origin, lead_name=None, lead_netvm=None,
     return argv + _model_options(model, model_qube, lead_netvm, allow_none=True)
 
 
-def unblock_project(key) -> list:
-    """Take the anonymity gate's stop off a project, once a fresh gate run
-    finds it sound; autostart stays off."""
-    return write_cmd("project", "unblock", _key(key))
-
-
 def add_dump(key, sink_name=None) -> list:
     argv = write_cmd("project", "dump", _key(key))
     if sink_name:
@@ -475,14 +407,15 @@ def move(qube, target, confirm=False, proxy=False) -> list:
     return argv
 
 
-def delete_plan(key) -> list:
+def delete_plan(key, sink_removed=False) -> list:
     """Without --yes the command prints what it would remove and changes
-    nothing, so it runs as a read, without sudo."""
-    return read_cmd("project", "delete", _key(key))
+    nothing, so it runs as a read."""
+    return read_cmd("project", "delete", _key(key), *(["--sink-removed"] if sink_removed else []))
 
 
-def delete_project(key) -> list:
-    return write_cmd("project", "delete", _key(key), "--yes")
+def delete_project(key, sink_removed=False) -> list:
+    return write_cmd("project", "delete", _key(key), "--yes",
+                     *(["--sink-removed"] if sink_removed else []))
 
 
 def role(action, qube, keep_running=False, remove=False) -> list:
@@ -513,62 +446,8 @@ def guard_qube(qube) -> list:
     return role("guard", qube) + ["--only-in-ai-space"]
 
 
-def open_qube(qube, duration, firewall=False) -> list:
-    """Open a guarded qube to the hub for a bounded time. `duration` is what
-    the operator typed: the command parses it, so the form never has a second
-    opinion about what "2h" means."""
-    argv = write_cmd("open", _qube(qube, "the qube"), "--for", str(duration or "").strip())
-    if firewall:
-        argv.append("--firewall")
-    return argv
-
-
-def seal_qube(qube) -> list:
-    return write_cmd("seal", _qube(qube, "the qube"))
-
-
 def audit_rotate() -> list:
     return write_cmd("audit", "rotate")
-
-
-def project_audit(key, mode) -> list:
-    """Where a project's audit lines go from now: disk, ram or off."""
-    if mode not in projects.AUDIT_MODES:
-        raise FormError("choose disk, ram or off")
-    return write_cmd("project", "audit", _key(key), mode)
-
-
-def enroll_gateway(qube, anonymising=False, label=None, updates=False) -> list:
-    """Let AI space use `qube` as a network. An empty label is no label.
-    `updates`: the qube above it carries templates' updates anonymously."""
-    argv = write_cmd("gateway", "enroll", _qube(qube, "the gateway"))
-    if updates and not anonymising:
-        raise FormError("templates' updates count only through an anonymising gateway")
-    if anonymising:
-        argv.append("--anonymising")
-    if updates:
-        argv.append("--updates")
-    if label:
-        argv += _option("--label", _gateway_label(label))
-    return argv
-
-
-def change_gateway(qube, anonymising=None, label=None, updates=None) -> list:
-    """Only what changed: None leaves a part as it is; an empty label clears it."""
-    argv = write_cmd("gateway", "set", _qube(qube, "the gateway"))
-    if anonymising is None and label is None and updates is None:
-        raise FormError("nothing changed")
-    if anonymising is not None:
-        argv += ["--anonymising", "yes" if anonymising else "no"]
-    if updates is not None:
-        argv += ["--updates", "yes" if updates else "no"]
-    if label is not None:
-        argv += _option("--label", _gateway_label(label))
-    return argv
-
-
-def remove_gateway(qube) -> list:
-    return write_cmd("gateway", "remove", _qube(qube, "the gateway"))
 
 
 def show_lead_firewall(key) -> list:
@@ -683,24 +562,23 @@ def settings_set(pool_cap=None, private_cap=None, birth_egress=None,
     return argv
 
 
-def prepare_template(qube) -> list:
-    """Write qmcp's two in-qube services into a TemplateVM or a StandaloneVM,
-    which the command starts if it is halted and shuts down again after."""
-    return write_cmd("template", "prepare", _qube(qube, "the template or standalone"))
+def setup(pool_cap, private_cap) -> list:
+    """The one-time setup of a fresh qmcp-mgmt: both caps are needed."""
+    return write_cmd("setup", "--pool-cap", _size(pool_cap, "the pool cap", "200G"),
+                     "--private-cap", _size(private_cap, "the private-volume cap", "20G"))
 
 
-def install_packages(template, packages) -> list:
-    """Install packages, by their exact names, into a TemplateVM in AI space.
-    `packages` is the text the operator typed, the names separated by
-    whitespace; the list is checked with the command's own check
-    (`inqube.packages_refusal`), so the form never sends one the command
-    refuses, or refuses one it takes."""
-    name = _qube(template, "the template")
-    names = packages.split() if isinstance(packages, str) else None
-    why = inqube.packages_refusal(names)
-    if why:
-        raise FormError(why)
-    return write_cmd("template", "install", name, *names)
+def setup_refusal(settings) -> str | None:
+    """Set up already: the command would refuse, so OK is off and says why."""
+    hub = (settings or {}).get("hub")
+    if hub:
+        return f"{names.MGMT} is set up already (the hub is {hub}): use Edit settings"
+    return None
+
+
+def setup_title() -> str:
+    """The Set up form's title: this instance's qmcp-mgmt, by its name."""
+    return f"Set up {names.MGMT}"
 
 
 def restored_accept(qubes) -> list:
@@ -718,63 +596,24 @@ def restored_reject(qube) -> list:
     return write_cmd("restored", "reject", _qube(qube, "the held qube"))
 
 
-def _path(text, what: str) -> str:
-    """A file the command reads or writes, as a full path. The command runs in
-    the window's own working directory, which the operator does not see, so a
-    relative path would name a file the form cannot show."""
-    text = (text if isinstance(text, str) else "").strip()
-    if not text.startswith("/"):
-        raise FormError(f"{what}: give the full path, starting with /")
-    return text
-
-
-def export_config(file=None) -> list:
-    """`file` None: the command's own default, `qmcp-export-<UTC time>.json`
-    in the home of the user who ran sudo, which is the window's user. The
-    command never writes over a file that exists."""
-    argv = write_cmd("export")
-    if file is not None:
-        argv.append(_path(file, "the file to write"))
-    return argv
-
-
-def import_config(file) -> list:
-    """Onto a fresh install only: the command refuses otherwise, and changes
-    nothing then."""
-    return write_cmd("import", _path(file, "the export to import"))
-
-
 #: Every builder the window calls. The parity test calls each one.
 BUILDERS = (create_project, edit_project, remove_lead, change_lead, add_dump, move,
-            delete_plan, delete_project, role, guard_qube, open_qube, seal_qube,
-            audit_rotate, project_audit, show_proposal, accept_proposal,
-            reject_proposal, enroll_gateway, change_gateway, remove_gateway,
-            show_lead_firewall, set_lead_model, set_lead_model_qube, set_lead_rules,
-            accept_lead_rules, unblock_project, settings_set, prepare_template,
-            install_packages, restored_accept, restored_reject, export_config, import_config,
-            audit_tail)
+            delete_plan, delete_project, role, guard_qube,
+            audit_rotate, show_proposal, accept_proposal,
+            reject_proposal, show_lead_firewall, set_lead_model, set_lead_model_qube,
+            set_lead_rules, accept_lead_rules, settings_set, setup, restored_accept, restored_reject, audit_tail)
 
 #: Commands and options the window does not offer, and why the operator types
 #: them. An entry covers everything under it. Adding one is a decision, not a
 #: way to get the suite green.
 CLI_ONLY = {
-    ("migrate",): "a one-time step from v0.9.16, run before the first install of this release",
-    ("audit", "--path"): "reads a chain other than the install's, such as a rotated file "
-                         "or a project's RAM chain under /run/qmcp/audit; the window shows the "
-                         "install's own chain",
-    ("audit", "--auto"): "the hourly rotation and removal: qmcp-audit.timer runs it as root, and "
-                         "the window rotates by hand with Rotate",
-    ("seal", "--all"): "the boot seal: qmcp-seal.service runs it before any user session exists, "
-                       "so there is no window open for the operator to close by hand",
-    ("seal", "--expired"): "the expiry pass: the gate's timer runs it every 15 seconds, and the "
-                           "window closes a single qube's window with Seal",
-    ("restored", "accept", "--all"): "accepts whatever is held when it runs, after an import, "
-                                     "typed by hand; the window's Accept all names the qubes "
+    ("audit", "--path"): "reads a log other than the live one, such as a rotated file; "
+                         "the window shows the install's live log",
+    ("audit", "--auto"): "the hourly rotation and removal: qmcp-audit.timer runs it, and the "
+                         "window rotates by hand with Rotate",
+    ("restored", "accept", "--all"): "accepts whatever is held when it runs, typed by hand; the window's Accept all names the qubes "
                                      "it showed, so a qube held after the last refresh is never "
                                      "accepted unseen",
-    ("template", "refresh"): "the in-qube services' refresh: its own timer runs it, writing only "
-                             "into running qubes already prepared, and the window writes them "
-                             "into one qube with Prepare",
 }
 #: Commands the window shows without running them, and where.
 SHOWN_BY = {
@@ -788,9 +627,9 @@ SHOWN_BY = {
 #: Every field of a `list` row, as the details pane names it.
 QUBE_FIELDS = (
     ("name", "Name"), ("state", "State"), ("klass", "Class"), ("template", "Template"),
-    ("netvm", "Network"), ("power", "Power"), ("open", "Open window"),
+    ("netvm", "Network"), ("power", "Power"),
     ("slot", "Slot badges"), ("lead", "Lead badge"),
-    ("model", "Model qube of"), ("owner", "Created by"), ("gateway", "Provides network"),
+    ("model", "Model qube of"), ("gateway", "Provides network"),
     ("proxy", "Project proxy"), ("dvmt", "Disposable template"), ("badges", "Badges"),
 )
 #: Every field of a `project list` row.
@@ -800,41 +639,28 @@ PROJECT_FIELDS = (
     ("networks", "Worker networks (first is the default)"), ("dump", "Dump sink"),
     ("model", "Lead's model endpoint"), ("model_qube", "Lead's model qube"),
     ("lead_firewall", "Lead firewall you accepted"),
-    ("anonymous", "Anonymous"), ("hidden", "Hidden from the hub"), ("note", "Note (dom0 only)"),
-    ("audit", "Audit log"),
-    ("blocked", "Stopped by the anonymity gate"),
+    ("blocked", "A create, revoke or move under way"),
 )
 #: Every field of `settings --json`.
 SETTINGS_FIELDS = (
-    ("hub", "Hub (fixed at install)"), ("hub_power", "Hub power"),
+    ("hub", "Hub (fixed at install)"),
     ("name_prefix", "Reserved name prefix"), ("pool_cap", "Pool cap (all of AI space)"),
     ("ai_space_bytes", "AI space disk used"), ("private_cap", "Private-volume cap (one qube)"),
     ("birth_egress", "Birth egress"), ("gateways_enrolled", "Gateways enrolled"),
-    ("mode", "Mode (fixed at install)"), ("version", "qubes-mcp version"),
-    ("audit_mode", "Audit log (set at install)"), ("audit_keep_days", "Keep rotated audit logs"),
+    ("version", "qubes-mcp version"),
+    ("audit_mode", "Audit log (/etc/qmcp/audit-mode)"), ("audit_keep_days", "Keep rotated audit logs"),
 )
-#: How the Settings tab says the mode.
-MODE_TEXT = {
-    "anonymous": ("anonymous: every project is anonymous, and the anonymity gate judges the hub "
-                  "and the rest of AI space too. qmcp cannot check whose account the hub's model "
-                  "uses, nor what the hub qube did before the mode. No qmcp command turns it "
-                  "off; uninstall.sh --purge does"),
-    "normal": "normal: anonymous projects are a per-project choice (install.sh --anonymous "
-              "turns on anonymous mode)",
-}
 #: Every field of a `check --json` finding, and of the document.
 CHECK_FIELDS = (("status", "Status"), ("check", "Check"), ("detail", "Detail"))
 CHECK_DOC_FIELDS = ("result", "findings")
-#: Every field of an audit line the viewer shows, and those it leaves to Verify.
+#: Every field of an audit line the viewer shows, and those it does not.
 AUDIT_FIELDS = (
-    ("seq", "#"), ("ts", "Time (UTC)"), ("caller", "Caller"), ("service", "Service"),
+    ("ts", "Time (UTC)"), ("caller", "Caller"), ("service", "Service"),
     ("ok", "OK"), ("args", "Request (as logged)"), ("error", "Refusal"),
     ("error_class", "Failure class"),
 )
 AUDIT_NOT_SHOWN = {
     "v": "the record's schema version",
-    "prev": "the chain link Verify checks",
-    "hash": "the chain link Verify checks",
 }
 SIZE_FIELDS = frozenset({"used", "quota", "pool_cap", "private_cap", "ai_space_bytes"})
 #: Fields that hold firewall rules: shown a rule per line.
@@ -858,23 +684,13 @@ def field_text(key, value) -> Shown:
     if key in RULE_FIELDS:
         return rules_text(value, "none on record")
     if key == "gateways_enrolled" and value is None:
-        return esc("not known: the registry cannot be read")
-    if key == "mode":
-        return esc(MODE_TEXT.get(value, f"{value}: /etc/qmcp/mode cannot be read, so the gate "
-                                        f"blocks the hub"))
+        return esc("not known: whether a qube is enrolled cannot be read")
     if key == "audit_mode":
         return esc(AUDIT_MODE_TEXT.get(value, AUDIT_MODE_UNREAD))
     if key == "audit_keep_days":
         return esc(keep_days_text(value))
-    if key == "audit":
-        return esc(PROJECT_AUDIT_TEXT.get(value, f"{value}: not a mode qmcp writes"))
     if key == "blocked":
         return esc(BLOCKED_TEXT.get(value, value))
-    if key == "open":
-        # The command answers in seconds, which is the one form that cannot be
-        # read two ways; a person reads a duration. Drawn on the box before
-        # this was wired: the pane showed "899".
-        return esc(window_left({"open": value}))
     return esc(value)
 
 
@@ -914,7 +730,7 @@ def parse_audit(result: Result) -> list:
 
 def audit_cells(rec: dict) -> list:
     if "unparseable" in rec:
-        return [esc(v) for v in ("?", "", "", "unparseable line", "", rec["unparseable"], "", "")]
+        return [esc(v) for v in ("", "", "unparseable line", "", rec["unparseable"], "", "")]
     return [esc(rec.get(key)) if key != "ok" else esc(bool(rec.get("ok")))
             for key, _ in AUDIT_FIELDS]
 
@@ -928,36 +744,31 @@ def audit_detail(rec: dict) -> Shown:
     return Shown("\n".join(f"{esc(k)}: {esc(rec.get(k))}" for k in keys if k in rec))
 
 
-#: Where the lines the Audit tab cannot show are: it reads the install's
-#: chain only (`audit tail`), never a project's own.
-AUDIT_ELSEWHERE = ("A project whose audit log is ram keeps its lines on a chain of its own "
-                   "under /run/qmcp/audit, and one set to off keeps none; neither shows here.")
-
-
 def audit_hint(rows, status=None, caller=None) -> str:
     """What the pane under the audit list says before a line is selected.
     `status`: `audit status --json` as read, for the install's mode, or None
     when it was not read. `caller`: the one the rows were read for."""
     mode = status.get("mode") if isinstance(status, dict) else None
     if not rows and caller:
-        return (f"No line of {caller} on the install's chain. Choose every caller to see "
+        return (f"No line of {caller} in the install's log. Choose every caller to see "
                 f"the others'.")
     if not rows:
         if mode == "none":
-            return ("This install keeps no audit log (install mode none, set by install.sh "
-                    "--audit-log): no qmcp audit line is written anywhere, so this tab stays "
+            return ("This install keeps no audit log (install mode none, set in "
+                    "/etc/qmcp/audit-mode): no qmcp audit line is written anywhere, so this tab stays "
                     "empty.")
-        where = ("the install's RAM chain (install mode ram), gone at shutdown" if mode == "ram"
+        where = ("the install's RAM log (install mode ram), gone at shutdown" if mode == "ram"
                  else "the install's audit log")
         return (f"Nothing on {where} yet. It records every call the hub and the leads make to "
-                f"dom0's state-changing services, and every command of yours that changes "
+                f"qmcp's state-changing services, and every command of yours that changes "
                 f"something, as caller operator: accepting and rejecting proposals included. A "
-                f"rotation starts a new log with a line of its own. " + AUDIT_ELSEWHERE)
+                f"rotation starts a new log with a line of its own.")
     first = rows[0] if isinstance(rows[0], dict) else {}
     if first.get("service") == "qmcp.audit-rotate":
         cont = (first.get("args") or {}).get("continues", "?")
-        return (f"This log starts at a rotation. The lines before it are in /var/log/{cont}; "
-                f"qmcp audit tail 200 --path /var/log/{cont} reads them. Select a line to "
+        before = os.path.join(os.path.dirname(audit.LOG_PATH), cont)
+        return (f"This log starts at a rotation. The lines before it are in {before}; "
+                f"qmcp audit tail 200 --path {before} reads them. Select a line to "
                 "see it in full.")
     return "Select a line to see it in full."
 
@@ -991,29 +802,8 @@ def light(doc) -> str:
 
 
 def light_text(doc) -> str:
-    """What the light says. An open window is the one thing a GREEN check
-    carries that the operator must see without opening the Check tab: it is
-    their own deliberate exception, it clears itself, and while it lasts the
-    hub is inside a qube that normally refuses it. Drawn on the dev box, a
-    plain GREEN said nothing about it, though the window's own text promised
-    the light would."""
-    result = light(doc)
-    note = open_window_note(doc)
-    return f"qmcp check: {result}" + (f" — {note}" if note else "")
-
-
-#: What the light adds while a window is open. A fixed phrase, not the check
-#: item's own words: a light is a status and not a sentence, and the Check tab
-#: and the details pane are where the qube and its time are named.
-OPEN_NOTE = "a guarded qube is open"
-
-
-def open_window_note(doc) -> str:
-    """OPEN_NOTE while the open-windows item is the warning it is, else ""."""
-    for row in (doc or {}).get("findings") or ():
-        if row.get("check") == "open windows" and row.get("status") == "warn":
-            return OPEN_NOTE
-    return ""
+    """What the light says."""
+    return f"qmcp check: {light(doc)}"
 
 
 # ======================================================================= the tree
@@ -1064,18 +854,18 @@ def badges(row) -> dict:
     """The badges the rulebook routes on, read from a `list` row."""
     tags = set(row.get("badges") or ())
     parts = [p for p in (projects.slot_badge_parts(t) for t in tags) if p]
-    return {"umbrella": "ai-managed" in tags, "guarded": "qmcp-guarded" in tags,
+    return {"umbrella": core.UMBRELLA in tags, "guarded": core.GUARDED in tags,
             "lead_tag": projects.LEAD in tags, "drop_box": projects.DROP_BOX in tags,
             "member": {s for k, s in parts if k == "proj"},
             "lead": {s for k, s in parts if k == "lead"},
             "dump": {s for k, s in parts if k == "dump"},
             "model": {s for k, s in parts if k == "model"},
-            # The open window's badges, which the rulebook routes on exactly
-            # as it does on the slot badges above.
-            "open": tags & {core.OPEN, core.OPEN_FW},
             # The restore check's hold: the rulebook refuses every call into
             # the qube and out of it while it wears it.
-            "held": core.QUARANTINE in tags}
+            "held": core.QUARANTINE in tags,
+            # The operator's tag that lets qmcp-mgmt read a qube outside AI
+            # space: a gateway is enrolled only once it wears it.
+            "use": core.USE_TAG in tags}
 
 
 #: Why a qube is under Needs attention: (the Role column, the details pane).
@@ -1086,28 +876,24 @@ def badges(row) -> dict:
 ATTENTION = {
     "held": ("held for review",
              "held for your review: it came back from a backup or was copied by hand, so its "
-             "qmcp-id label did not match its UUID when the gate held it. The rulebook refuses every call into it and out "
+             f"{core.ID_FEATURE} label did not match its UUID when the gate held it. The rulebook refuses every call into it and out "
              "of it, and the services will not operate it or create from it, until you accept it "
-             "(it is labelled, the hold comes off and its badges stay, but an owner badge the "
-             "restore check did not record as a restore's comes off) or reject it (every qmcp "
+             "(it is labelled, the hold comes off and its badges stay) or reject it (every qmcp "
              "badge comes off; the qube stays)"),
     "unheld": ("restored, not held yet",
-               "its qmcp-id label is missing or not its own UUID: it came back from a backup or was copied "
+               f"its {core.ID_FEATURE} label is missing or not its own UUID: it came back from a backup or was copied "
                "by hand, and the gate's pass has not held it yet, so the rulebook still acts on "
                "its badges. qmcp check fails on it until the next pass holds it (Refresh runs "
                "one), or until you accept or reject it"),
     "hub": ("the hub in AI space", "the hub is in AI space"),
-    "drop_box": ("drop box in AI space", "a drop box (ai-dump, or a sink badge) is in AI space"),
+    "drop_box": ("drop box in AI space", f"a drop box ({projects.DROP_BOX}, or a sink badge) is in AI space"),
     "lead": ("lead badges, no record",
              "lead badges the records do not back: the rulebook acts on them"),
     "two_slots": ("in two slots", "member badges of two slots"),
     "template_member": ("template in a project", "a template or gateway wears a project's member badge"),
     "gateway": ("gateway not guarded",
-                "a gateway without qmcp-guarded: the rulebook lets the hub run commands in it"),
+                f"a gateway without {core.GUARDED}: the rulebook lets the hub run commands in it"),
     "outside": ("badges outside AI space", "slot badges outside AI space: the rulebook acts on them"),
-    "open_outside": ("open badge outside AI space",
-                     "an open window's badge outside AI space: the rulebook's window lines act on "
-                     "the badge alone, so the hub may run commands in it. Seal... takes it off"),
     "sink": ("stray sink badge", "a sink badge that is not its record's"),
     "model_kind": ("model badge on a template or gateway",
                    "a model badge on a template, a disposable template, a disposable or a "
@@ -1179,10 +965,6 @@ def classify(row, records, hub=None, by_name=None, review=None):
     if row.get("state") is None:
         if b["member"] or b["lead"] or b["lead_tag"] or b["model"]:
             return _attention("outside")
-        # The window's lines route on the badge alone, so it opens the qube to
-        # the hub wherever it is; the row is where Seal takes it off.
-        if b["open"]:
-            return _attention("open_outside")
         if b["dump"] and records is not None:
             slot = next(iter(b["dump"]))
             rec = records.get(slot)
@@ -1305,7 +1087,7 @@ def _model_place(row, b, records, by_name):
 
 
 def _qube_node(row, role, attention=None) -> Node:
-    """A qube's row. Its Role cell adds what its anonymity badges mean
+    """A qube's row. Its Role cell adds what its blocking badge means
     (`qube_marks`); the role the window acts on stays as it is."""
     marks = qube_marks(row)
     shown_role = ", ".join([role] + marks) if marks else role
@@ -1323,7 +1105,7 @@ def _ref(slot, what, name, role, shared=None) -> Node:
     return Node(f"ref:{slot}:{what}", "ref", _cells(name, role), data)
 
 
-def build_tree(fleet_rows, project_rows, settings, gate=None, restored=None) -> list:
+def build_tree(fleet_rows, project_rows, settings, restored=None) -> list:
     """The tree: the hub with p00 and the qubes in no slot, the projects with
     their leads, workers, sinks and model qubes, templates, gateways, model
     qubes, other guarded qubes, and Needs attention: the qubes whose badges
@@ -1332,9 +1114,7 @@ def build_tree(fleet_rows, project_rows, settings, gate=None, restored=None) -> 
     model qube may serve several projects, so it has one row, under Model
     qubes, and each project it serves a reference to it. `project_rows` None
     means the records could not be read, and nothing is judged against them.
-    `gate`: the verdicts of `gate --json`, None when never read; an anonymous
-    project's row says what kind it is, its note, whether the gate stopped it
-    and what the gate found (`project_role`). `restored`: the rows of
+    `restored`: the rows of
     `restored list --json`, None when never read. `fleet_rows` None: the
     qubes were never read, and a recorded lead, sink or model qube is "not
     read", never "missing"; `settings` None: never read, and the hub is "not
@@ -1378,7 +1158,7 @@ def build_tree(fleet_rows, project_rows, settings, gate=None, restored=None) -> 
                     model_shared(records.get(slot), rows))
 
     hub = Node("hub", "hub", _cells(hub_name or ("(no hub)" if settings_read else "(not read)"),
-                                    "hub", {"power": settings.get("hub_power")}),
+                                    "hub"),
                {"name": hub_name})
     p00 = Node("slot:p00", "slot", _cells("p00", "the hub's own qubes"), {"slot": "p00"})
     p00.children = buckets.pop("p00", [])
@@ -1402,9 +1182,8 @@ def build_tree(fleet_rows, project_rows, settings, gate=None, restored=None) -> 
                 node.children = members
                 projects_node.children.append(node)
             continue
-        name = f"{slot} {rec.get('label')}" + (f": {rec['note']}" if rec.get("note") else "")
-        node = Node(f"project:{slot}", "project",
-                    _cells(name, project_role(rec, verdict_for(slot, gate))), dict(rec))
+        name = f"{slot} {rec.get('label')}"
+        node = Node(f"project:{slot}", "project", _cells(name, project_role(rec)), dict(rec))
         leads = [m for m in members if m.data.get("role") == "lead"]
         lead_name = rec.get("lead")
         if lead_name and not leads:
@@ -1475,14 +1254,7 @@ def model_notes(row, project_rows=None) -> list:
                           f"{projects.MODEL_PORT}"))]
     if len(slots) > 1:
         out.append(("Shared", esc(fleet.SHARED_MODEL_WARNING)))
-    anon = sorted(s for s in slots if any(isinstance(p, dict) and p.get("slot") == s
-                                          and p.get("anonymous") for p in project_rows or ()))
     out.append(("Maintenance", esc(
-        (f"guarded, as the anonymity gate requires for {_and(anon)}: Manage... stops "
-         f"{'that project' if len(anon) == 1 else 'those projects'} (the gate blocks and kills "
-         f"the lead and members) until you guard it again and unblock "
-         f"{'it' if len(anon) == 1 else 'each'}")
-        if b["guarded"] and anon else
         "guarded: the hub cannot operate it. Manage... opens it to the hub while it needs changes, "
         "and qmcp check warns until Guard... closes it again" if b["guarded"] else
         "not guarded: the hub may operate it (run commands in it as root, change it) until you "
@@ -1490,13 +1262,10 @@ def model_notes(row, project_rows=None) -> list:
     return out
 
 
-def details(node: Node, project_rows=None, fleet_rows=None, gate=None, hub=None,
-            restored=None) -> list:
+def details(node: Node, project_rows=None, fleet_rows=None, restored=None) -> list:
     """(heading, text) pairs for the details pane. `fleet_rows` say whether
-    a project's model qube serves other projects too, and with `hub` whether
-    a hidden project shares a router; `gate` holds the anonymity gate's
-    verdicts (None: never read); `restored` the rows of `restored list
-    --json` (None: never read), a qube's own under its role."""
+    a project's model qube serves other projects too; `restored` the rows of
+    `restored list --json` (None: never read), a qube's own under its role."""
     if node.kind == "qube":
         rows = [(label, field_text(key, node.data.get(key))) for key, label in QUBE_FIELDS
                 if key in node.data]
@@ -1505,17 +1274,11 @@ def details(node: Node, project_rows=None, fleet_rows=None, gate=None, hub=None,
                  if str(node.data.get("role") or "").startswith("model qube") else [])
         return ([("Role", esc(node.data.get("role")))] + ([("Why", esc(why[1]))] if why else [])
                 + restored_section(node.data, restored)
-                + anonymity_notes(node.data) + proxy_notes(node.data, fleet_rows) + notes + rows)
+                + badge_notes(node.data) + proxy_notes(node.data, fleet_rows) + notes + rows)
     if node.kind == "project":
         out = [(label, field_text(key, node.data.get(key))) for key, label in PROJECT_FIELDS]
         shared = model_shared(node.data, fleet_rows)
         out += [("Its model qube is shared", esc(shared))] if shared else []
-        if node.data.get("anonymous"):
-            out.append(("Anonymity gate", esc(gate_status_text(
-                verdict_for(node.data.get("slot"), gate), gate is not None))))
-            routers = shared_routers(node.data, project_rows, fleet_rows, hub)
-            if routers:
-                out.append(("Shares a router", esc(shared_router_warning(routers))))
         return out
     if node.kind == "slot":
         return [("Slot", esc(node.data.get("slot")))]
@@ -1553,30 +1316,24 @@ def proxy_notes(row, fleet_rows=None) -> list:
 #: is one because the button sends `--only-in-ai-space` (`guard_qube`): without it,
 #: on a qube revoked since the view was read, `qmcp guard` would add it to
 #: AI space, guarded, where the hub lists it.
-LOWERING = frozenset({"seal", "revoke", "guard", "reject_restored"})
+LOWERING = frozenset({"revoke", "guard", "reject_restored"})
 
 
 def actions(node: Node | None, records: dict, firewall_pane=None, fleet_rows=None,
-            hub=None, mode=None) -> set:
+            hub=None) -> set:
     """The buttons that make sense for a selection. The command decides; a
     button left on is refused with the command's own reason. Reject restored
     is never offered for `hub`, the hub's name, which the command refuses
     (nor while the hub is not known, as it refuses then too). The lead's
     firewall buttons come from `firewall_pane`, the selected project's last
-    firewall read, and only while it is that project's and read; Set lead
-    model unless `model_refusal` finds why the command refuses it. `mode`
-    (the settings' mode) offers Unblock on badges left from anonymous mode
-    (`leftover_block`)."""
+    firewall read, and only while it is that project's and read."""
     out = {"new_project", "add_to_ai_space"}
     if node is None:
         return out
     if firewall_pane is not None:
         out |= firewall_pane.actions(firewall_key(node, records), fleet_rows)
-    if (blocked_project(node, records) is not None
-            or leftover_block(node, records, mode, fleet_rows) is not None):
-        out.add("unblock")
     if node.kind == "project":
-        out |= {"edit_project", "delete_project", "audit_mode"}
+        out |= {"edit_project", "delete_project"}
         # A lead held for review is accepted or rejected first: the command
         # refuses to change or remove it until then.
         if not held_row(node.data.get("lead"), fleet_rows):
@@ -1601,35 +1358,16 @@ def actions(node: Node | None, records: dict, firewall_pane=None, fleet_rows=Non
             out.add("accept_restored")
             if hub is not None and node.data.get("name") != hub:
                 out.add("reject_restored")
-        # Seal shows whenever a badge is on, on any row: a drop box or a qube
-        # under Needs attention included. It only takes authority away, and
-        # it is how the operator takes a badge off without waiting for the pass.
-        if open_window_of(node.data) is not None:
-            out.add("seal")
         if attention or state is None:
             return out
-        # Into its own root: never one the gate stopped, which the command
-        # refuses; a held one is under Needs attention, returned above.
-        if node.data.get("klass") in OWN_ROOT and not stopped_qube(node.data):
-            out.add("prepare")
-        # Packages go into a template's root, and only in AI space, which a
-        # row with no state is not; the gate's stop is refused as for Prepare.
-        if node.data.get("klass") == "TemplateVM" and not stopped_qube(node.data):
-            out.add("packages")
-        if (role in ("worker", "hub's qube", "hub's qube, no slot")
+        # A proxy moves too (`qmcp project move` judges where it may go: one
+        # that serves anyone stays in its slot), so its row offers Move.
+        if (role in ("worker", "hub's qube", "hub's qube, no slot", "proxy")
                 and node.data.get("klass") in fleet.WORKLOAD_KLASSES
                 and not stopped_qube(node.data)):
             out.add("move")
         if state == "guarded" and role != "gateway":
             out.add("manage")
-        # The window is the bounded alternative to Manage, on a guarded qube
-        # the command will take: never a gateway, never one the gate blocked
-        # or a hidden project's, whose badges the command refuses
-        # (`fleet._open_refusal`); `attention` and `state is None` returned
-        # above cover the rest. Seal is decided above, for every row.
-        if (state == "guarded" and role != "gateway" and not open_window_of(node.data)
-                and not {projects.BLOCKED, projects.HUBBLIND} & set(node.data.get("badges") or ())):
-            out.add("open")
         # A model qube is managed only for its maintenance window, which Guard closes.
         if state == "managed" and (role in ("hub's qube, no slot", "template", "disposable template")
                                    or role.startswith("model qube")):
@@ -1639,70 +1377,12 @@ def actions(node: Node | None, records: dict, firewall_pane=None, fleet_rows=Non
     return out
 
 
-def open_window_of(row) -> str | None:
-    """What a row's badges say about its window: None when it is not open,
-    else a short phrase for a button's reach and a form's text. Read from the
-    badges, which is what the rulebook routes on, never from the `open` field,
-    which is the record's view and may be UNREADABLE."""
-    worn = set(badges(row or {}).get("open") or ())
-    if not worn:
-        return None
-    return "open, firewall rules too" if core.OPEN_FW in worn else "open"
-
-
-def window_left(row) -> str:
-    """The `open` field as the details pane shows it (`field_text`)."""
-    left = (row or {}).get("open")
-    if left is None:
-        return "sealed"
-    if left == UNREADABLE:
-        return f"{UNREADABLE} (a badge is on and its record will not read; qmcp check fails)"
-    if left <= 0:
-        return "ran out; the next pass of the gate's timer seals it"
-    return f"{left // 60} min left" if left >= 60 else f"{left} s left"
-
-
-def open_intro(row) -> str:
-    """What opening a guarded qube does, for the form that asks."""
-    name = (row or {}).get("name")
-    return (f"{name} is guarded, so the rulebook refuses the hub every service into it but reading "
-            f"its firewall rules and its dialog asks. A window "
-            f"lets the hub run commands in it as root, and copy a file in, which Qubes asks you "
-            f"to confirm one file at a time. With the firewall box ticked it may also write the "
-            f"qube's firewall rules; it can never change which network the qube is on, which "
-            f"stays yours. The window ends by itself, and at every boot, and Seal ends it at "
-            f"once. qmcp check shows amber while it is open.")
-
-
-def seal_intro(row) -> str:
-    """What sealing does, for the form that asks. The kill is the part worth
-    saying plainly: it is why a window is closed deliberately and not left to
-    run out while something is mid-install."""
-    name = (row or {}).get("name")
-    return (f"{name} goes back to sealed at once: the badges come off, and if it is running it is "
-            f"KILLED, and what the hub had running in it is stopped. A package manager stopped "
-            f"part-way may leave the qube needing repair. Its files stay: what the hub wrote "
-            f"to disk is still there, and whatever is set to start from there runs at its next "
-            f"start.")
-
-
-def _anonymous_served(row, records) -> list:
-    """The anonymous projects a model qube serves, as `records` has them."""
-    return sorted(s for s in badges(row)["model"]
-                  if isinstance((records or {}).get(s), dict) and records[s].get("anonymous"))
-
-
-def role_intro(action, row, records=None) -> str:
+def role_intro(action, row) -> str:
     """What Manage or Guard does to a qube, for the form that confirms it. A
     model qube's says what it means for the leads it serves: managed is the
-    operator's maintenance window, during which the hub may operate it. For an
-    anonymous project there is none: its gate requires the model qube guarded,
-    so managing it stops the project (`manage_red`)."""
+    operator's maintenance window, during which the hub may operate it."""
     name = row.get("name")
-    hidden = projects.HUBBLIND in set(row.get("badges") or ())
-    becomes, what = (("managed", "it is hidden from the hub, so the hub cannot operate it, "
-                                 "managed or not" if hidden else
-                                 "the hub may run commands in it as root and change it")
+    becomes, what = (("managed", "the hub may run commands in it as root and change it")
                      if action == "manage" else
                      ("guarded", "it is listed and referenced, never operated"))
     text = f"{name} becomes {becomes}: {what}."
@@ -1711,21 +1391,7 @@ def role_intro(action, row, records=None) -> str:
     kind = row.get("klass") in ("AppVM", "StandaloneVM") and row.get("dvmt") is False \
         and row.get("gateway") is False
     serves = sorted(badges(row)["model"]) if kind else []
-    anon = _anonymous_served(row, records) if kind else []
-    if anon and action == "manage":
-        plain = [s for s in serves if s not in anon]
-        text += (f" It stays the model qube of {_and(serves)}, but {_and(anon)} "
-                 f"{'is' if len(anon) == 1 else 'are'} anonymous, and the anonymity gate needs "
-                 f"the model qube of an anonymous project guarded: when this command ends, or "
-                 f"at the gate's next pass within about 15 s, the gate stops "
-                 f"{'it' if len(anon) == 1 else 'them'} (see in red), and qmcp check fails "
-                 f"until you guard it again, then unblock {'it' if len(anon) == 1 else 'each'} "
-                 f"and start its qubes."
-                 + (f" The leads of {_and(plain)} still reach it on port {projects.MODEL_PORT}."
-                    if plain else ""))
-        if not hidden:
-            text += " Until you guard it again the hub may operate it, as any managed qube."
-    elif serves and action == "manage":
+    if serves and action == "manage":
         text += (f" It stays the model qube of {_and(serves)}, and their leads still reach it on "
                  f"port {projects.MODEL_PORT}: this opens its maintenance window, and qmcp check "
                  f"warns until you guard it again.")
@@ -1739,26 +1405,9 @@ def role_intro(action, row, records=None) -> str:
 
 
 def remove_lead_intro(record) -> str:
-    """What Remove lead does, for the form that confirms it. A hidden
-    project's workers are refused to the hub too."""
-    who = ("nothing in AI space reaches them" if record.get("hidden")
-           else "only the hub reaches them")
+    """What Remove lead does, for the form that confirms it."""
     return (f"Removes {record.get('lead')}: its badges, then the record, then the qube. The "
-            f"project keeps its workers; {who} until it has a new lead.")
-
-
-def manage_red(row, records) -> str | None:
-    """What Manage on a model qube of an anonymous project does to that project,
-    in red: the gate stops it. None for any other qube."""
-    if not (row.get("klass") in ("AppVM", "StandaloneVM") and row.get("dvmt") is False
-            and row.get("gateway") is False):
-        return None
-    anon = _anonymous_served(row, records)
-    if not anon:
-        return None
-    return (f"This stops {_and(anon)}: the anonymity gate blocks and kills {'its' if len(anon) == 1 else 'their'} lead "
-            f"and members and turns their autostart off, and the leads lose the model qube. Work "
-            f"they have part-finished is interrupted.")
+            f"project keeps its workers; only the hub reaches them until it has a new lead.")
 
 
 def revoke_note(row) -> str:
@@ -1770,45 +1419,6 @@ def revoke_note(row) -> str:
     return (f"It is the model qube of {_and(serves)}: revoking takes its model badges too, so "
             f"their leads no longer reach it, and qmcp check warns until each project gets "
             f"another (Set model qube...).")
-
-
-def remove_refusal(row, records, fleet_rows) -> str | None:
-    """Why `qmcp revoke --remove` refuses `row`'s qube, as far as the view
-    shows it, in the command's words (`fleet._remove_refusal`): a guarded
-    qube (a gateway is one), a model qube by record or badge, a project's
-    recorded lead or dump sink, an approved template or worker network, and a
-    qube another qube on show is built on or sits on. None when the view
-    shows no reason; the command reads everything again, and refuses more
-    (another qube's default disposable template, a global setting)."""
-    if not isinstance(row, dict):
-        return None
-    name, b = row.get("name"), badges(row)
-    if b["guarded"] or row.get("state") == "guarded" or row.get("gateway") is True:
-        return (f"'{name}' is guarded: qmcp removes no guarded qube or gateway; qvm-remove it "
-                f"by hand if you mean to")
-    recs = [r for r in (records or {}).values() if isinstance(r, dict)] \
-        if isinstance(records, dict) else []
-    serves = sorted(r.get("label") or r.get("slot") for r in recs if r.get("model_qube") == name)
-    if serves or b["model"]:
-        return (f"'{name}' is the model qube of {', '.join(serves) or 'a project'}: take it off "
-                f"first (qmcp project firewall PROJECT --model-qube none)")
-    named = sorted(r.get("label") or r.get("slot") for r in recs
-                   if name in (r.get("lead"), r.get("dump")))
-    if named:
-        return f"'{name}' is the lead or dump sink a project's record names ({', '.join(named)})"
-    listing = sorted(r.get("label") or r.get("slot") for r in recs
-                     if name in (r.get("templates") or ()) or name in (r.get("networks") or ()))
-    if listing:
-        return (f"'{name}' is an approved template or worker network of {', '.join(listing)}: "
-                f"take it off the list first (qmcp project edit)")
-    users = sorted(r.get("name") for r in fleet_rows or ()
-                   if isinstance(r, dict) and r.get("name") != name
-                   and name in (r.get("template"), r.get("netvm")))
-    if users:
-        shown = ", ".join(users[:5]) + (", ..." if len(users) > 5 else "")
-        return (f"'{name}' is in use by {len(users)} qube(s) (their template or network): "
-                f"{shown}; qubesd would refuse the remove")
-    return None
 
 
 def slot_of(node: Node) -> str | None:
@@ -1873,8 +1483,6 @@ PROPOSAL_BY_PART = {
 #: it, in this order. `type` and `title` are the fields above them.
 PROPOSAL_OPTIONS = (
     ("label", "Label"), ("project", "Project"),
-    ("anonymous", "Anonymous (dom0 picks its label; the hub is never told it)"),
-    ("hub_sees", "The hub may see it"),
     ("lead", "Lead"), ("lead_class", "Lead class (standalone: its own copy of the root)"),
     ("lead_name", "Lead name"), ("lead_netvm", "Lead network"),
     ("model", "Lead's model endpoint"), ("model_qube", "Lead's model qube"),
@@ -1882,23 +1490,19 @@ PROPOSAL_OPTIONS = (
     ("add_old_network", "Add the old lead's network to the worker networks"),
     ("templates", "More approved templates"),
     ("networks", "Worker networks (first is the default)"), ("quota", "Workers' disk quota"),
-    ("dump", "Also create its dump sink"), ("name", "Sink name"),
+    ("dump", "Also create its dump sink"),
     ("add_templates", "Templates to add"), ("remove_templates", "Templates to remove"),
     ("add_networks", "Worker networks to add"), ("remove_networks", "Worker networks to remove"),
     ("default_network", "New default worker network"),
     ("rules", "Lead firewall rules"),
-    ("qube", "Qube"), ("for", "The window lasts"),
-    ("firewall", "Also lets the hub write that qube's firewall rules"),
+    ("qube", "Qube"),
     ("shutdown", "Shut down"),
-    ("template", "Template to install into"), ("packages", "Packages (exact names)"),
 )
 #: Where an option's heading depends on the type: the qube a proposal names is
-#: opened, managed or revoked, and the pane says which.
+#: managed or revoked, and the pane says which.
 PROPOSAL_OPTION_HEADINGS = {
-    ("qube-open", "qube"): "Guarded qube to open",
     ("qube-manage", "qube"): "Qube to manage",
     ("qube-revoke", "qube"): "Qube to revoke",
-    ("qube-revoke", "remove"): "Then remove the qube and its storage",
 }
 
 
@@ -2073,8 +1677,6 @@ def _option_text(key, value) -> Shown:
         return esc(_plain(key, value))      # exact: what the operator accepts is what runs
     if key == "model_qube" and value == "none":
         return esc("none: the project's model qube is taken away")
-    if key == "packages" and isinstance(value, list):
-        return esc(" ".join(str(p) for p in value))        # as the command line names them
     if key == "shutdown" and isinstance(value, bool):
         return esc("yes: the command kills it if it runs" if value else
                    "no: it keeps running (--no-shutdown)")
@@ -2175,12 +1777,8 @@ def proposal_details(doc) -> list:
 
 
 def _subject(doc) -> str:
-    """What a proposal is about, for a form's words: an anonymous create has
-    no label until dom0 picks one."""
-    if doc.get("subject"):
-        return str(doc["subject"])
-    options = doc.get("proposal") if isinstance(doc.get("proposal"), dict) else {}
-    return "a new anonymous project" if options.get("anonymous") else "-"
+    """What a proposal is about, for a form's words."""
+    return str(doc["subject"]) if doc.get("subject") else "-"
 
 
 def accept_intro(doc) -> str:
@@ -2192,14 +1790,11 @@ def accept_intro(doc) -> str:
     if doc.get("type") == "project-firewall":
         runs += (" It changes what the lead can reach on the network: compare its firewall "
                  "now and after accepting, beside the list.")
-    if doc.get("type") == "template-install":
-        runs += (" An install may take many minutes: the window waits for it, and makes no "
-                 "other change until it ends.")
     tick = (" The second tick goes with it: if the command finds other reasons than the ones "
             "in red, it refuses and runs nothing; if it finds none, one click was enough and "
             "it runs." if tick_of(doc) else "")
     return (f"Accepts proposal {doc.get('id')} from {doc.get('caller')}: {doc.get('type')} "
-            f"{_subject(doc)}. Its command runs as root and checks the fleet as it is "
+            f"{_subject(doc)}. Its command runs as you would type it and checks the fleet as it is "
             f"when it runs. Once it runs, the proposal closes: accepted, or failed with the "
             f"command's report.{tick} {runs}")
 
@@ -2315,32 +1910,31 @@ class ProposalPane(ReadPane):
 
 #: Every field of a `gateway list --json` row, as the details pane names it.
 GATEWAY_FIELDS = (
-    ("name", "Gateway"), ("anonymising", "Anonymising"), ("label", "Label"),
+    ("name", "Gateway"),
     ("problem", "Problem"), ("in_ai_space", "In AI space"),
     ("upstream", "Upstream (its own network)"),
-    ("recorded_upstream", "Upstream recorded when marked anonymising"),
-    ("updates", "Templates' updates may go to that upstream"),
     ("upstream_ignores_firewall", "Its upstream ignores its firewall rules"),
     ("used_by", "AI qubes on it"), ("projects", "Projects that list it"),
 )
 #: The list's columns: (key, heading); `used` and `notes` are composed.
-GATEWAY_COLUMNS = (("name", "Gateway"), ("anonymising", "Anonymising"), ("label", "Label"),
-                   ("upstream", "Upstream"), ("used", "In use"), ("notes", "Notes"))
+GATEWAY_COLUMNS = (("name", "Gateway"), ("upstream", "Upstream"), ("used", "In use"),
+                   ("notes", "Notes"))
 #: Beside an enrolled gateway whose own upstream is a Whonix gateway, which
 #: hands its clients' traffic to Tor inside itself and applies none of their
 #: firewall rules (measured on Qubes 4.3.1 with Whonix 18).
 UPSTREAM_IGNORES = "its own firewall rules have no effect upstream"
 #: The line above the Gateways tab's list.
 GATEWAYS_NOTE = ("The networks AI space may use: a project lists some of them for its workers, "
-                 "a lead is born on one, and the hub's own creates use one. Enroll routers of "
-                 "your own, outside AI space or guarded. Enrolling, changing or removing one "
-                 "changes no qube.")
+                 "a lead is born on one, and the hub's own creates use one. A router of your "
+                 f"own is enrolled when it provides network and you tag it {core.USE_TAG} in "
+                 f"dom0 (qvm-tags QUBE add {core.USE_TAG}); taking the tag off unenrolls it. "
+                 "Neither changes any other qube.")
 
 
 def gateways_note(rows) -> str:
     """The line above the Gateways tab's list; `rows` None: never read."""
     if rows is None:
-        return "The gateway registry has not been read."
+        return "The enrolled gateways have not been read."
     if not gateway_list(rows):
         return (GATEWAYS_NOTE + " None is enrolled: AI space can use no network until you "
                 "enroll one.")
@@ -2357,35 +1951,13 @@ def enrolled(gw_rows) -> list:
     return sorted(r["name"] for r in gateway_list(gw_rows))
 
 
-def moved_note(row) -> str | None:
-    """What to know about an anonymising gateway's upstream against the one
-    recorded when it was marked (the gate's networks condition): none
-    recorded, moved since, or not readable now. None otherwise."""
-    if row.get("anonymising") is not True:
-        return None
-    recorded, now = row.get("recorded_upstream"), row.get("upstream")
-    if recorded is None:
-        return ("no upstream recorded: mark it anonymising again (Change...), or the gate stops "
-                "every anonymous project on it")
-    if now == UNREADABLE:
-        return (f"whether it is still on {recorded}, as recorded, cannot be read now; refresh")
-    if now != recorded:
-        return (f"MOVED: it is on {now or 'no network'}, not on {recorded} as recorded: the gate "
-                f"stops every anonymous project on it. Put it back, or mark it again (Change...)")
-    return None
-
-
 def gateway_notes(row) -> list:
     """What to know about an enrolled gateway before using it: that the
-    command's checks no longer pass it, that an anonymising one is not on the
-    upstream recorded for it, and that its upstream ignores its rules or that
-    this cannot be read now."""
+    command's checks no longer pass it, and that its upstream ignores its
+    rules or that this cannot be read now."""
     out = []
     if row.get("problem"):
         out.append(f"NOT USABLE: {row['problem']}")
-    moved = moved_note(row)
-    if moved:
-        out.append(moved)
     if row.get("upstream_ignores_firewall") is True:
         out.append(UPSTREAM_IGNORES)
     elif row.get("upstream_ignores_firewall") == UNREADABLE:
@@ -2411,8 +1983,8 @@ def gateway_details(row) -> list:
     for key, heading in GATEWAY_FIELDS:
         value = row.get(key)
         if key == "problem":
-            value = (f"NOT USABLE: {value}. qmcp check fails on it until that is fixed or it is "
-                     f"removed" if value else "none: AI space may use it")
+            value = (f"NOT USABLE: {value}. qmcp check fails on it until that is fixed or its "
+                     f"{core.USE_TAG} tag comes off" if value else "none: AI space may use it")
         elif key == "upstream_ignores_firewall":
             value = (f"yes: {UPSTREAM_IGNORES}. Its upstream, {row.get('upstream')}, is a "
                      f"Whonix gateway, which sends its clients' traffic to Tor inside itself "
@@ -2420,211 +1992,42 @@ def gateway_details(row) -> list:
                      else "cannot be read now; refresh" if value == UNREADABLE else "no")
         elif key in ("used_by", "projects") and not value:
             value = "none"
-        elif key == "recorded_upstream":
-            value = ("- (not anonymising)" if row.get("anonymising") is not True else
-                     moved_note(row) or f"{value}, where it is now")
-        elif key == "updates":
-            value = ("- (not anonymising)" if row.get("anonymising") is not True else
-                     f"yes: you said {row.get('recorded_upstream')} carries them anonymously"
-                     if value is True else
-                     "no: a template whose updates go there stops an anonymous project (tick it "
-                     "with Change... when the qube above this router is the anonymiser itself, "
-                     "never sys-firewall)")
         out.append((heading, esc(value)))
     return out
-
-
-def gateway_actions(row) -> set:
-    """Enroll, and Change and Remove for the selected gateway."""
-    return {"enroll_gateway"} | ({"change_gateway", "remove_gateway"}
-                                 if isinstance(row, dict) else set())
-
-
-def gateway_in_use(row) -> str | None:
-    """Why the command refuses to remove a gateway, as its row shows it, in
-    the command's words (`fleet.remove_gateway`): a project lists it, or an
-    AI qube is on it. None when the row shows neither."""
-    listing = [str(p) for p in row.get("projects") or ()]
-    users = [str(q) for q in row.get("used_by") or ()]
-    if not listing and not users:
-        return None
-    return (f"'{row.get('name')}' is in use: projects {listing or '-'}, qubes {users or '-'}; "
-            f"take it off their lists and clear their networks first")
-
-
-def remove_gateway_intro(row) -> str:
-    return (f"Takes {row.get('name')} out of the gateway registry: AI space may no longer use "
-            f"it as a network, and the forms stop offering it. The qube itself does not "
-            f"change. The command refuses while a project lists it or an AI qube is on it, or, "
-            f"if templates' updates go to it, while the anonymity gate would then stop a "
-            f"project or the hub.")
-
-
-def enroll_choices(fleet_rows, gw_rows, hub=None) -> list:
-    """The qubes the enroll form offers: every qube that provides network
-    (`list --all`), in AI space or not, that is not enrolled, but the hub."""
-    have = set(enrolled(gw_rows))
-    return sorted(r["name"] for r in fleet_rows or () if isinstance(r, dict)
-                  and isinstance(r.get("name"), str) and r.get("gateway") is True
-                  and r["name"] not in have and r["name"] != hub)
-
-
-def _enroll_why(row, hub=None) -> str | None:
-    b = badges(row)
-    if unread_row(row):
-        return "cannot be read now; refresh"
-    if not row.get("gateway"):
-        return "does not provide network"
-    if row.get("name") == hub:
-        return "is the hub"
-    if b["drop_box"] or b["lead_tag"] or b["member"] or b["lead"]:
-        return "is a drop box, a lead or a project's member"
-    if b["held"]:
-        return "is held for your review: accept or reject it first (qmcp restored)"
-    if row.get("state") is not None and not b["guarded"]:
-        return f"is in AI space without qmcp-guarded (qmcp guard {row.get('name')})"
-    return None
-
-
-def anonymising_refusal(name, netvm) -> str | None:
-    """Why the command refuses to mark gateway `name` anonymising, given its
-    network now (`fleet._recorded_upstream`), in its words: one with no
-    network carries nothing anonymously, and one whose network cannot be read
-    cannot have it recorded."""
-    if netvm == UNREADABLE:
-        return f"the network of '{name}' cannot be read; try again"
-    if netvm is None:
-        return (f"'{name}' has no network of its own, so it cannot carry anything anonymously; "
-                f"give it its upstream (sys-whonix, a VPN qube) first")
-    return None
-
-
-def mode_clearnet_refusal(mode) -> str:
-    """Why a form refuses a gateway that is not anonymising, in the command's
-    words (`fleet.MODE_CLEARNET`), or why it cannot tell."""
-    if mode == "anonymous":
-        return fleet.MODE_CLEARNET
-    return ("whether anonymous mode is on is not known (Settings: Mode); a clearnet gateway is "
-            "refused until it is")
-
-
-def unmark_refusal(name, project_rows, fleet_rows) -> str | None:
-    """Why the command refuses to take the anonymising mark off gateway
-    `name` (`fleet.set_gateway`), in its words: an anonymous project uses it."""
-    users = anonymous_users(name, project_rows, fleet_rows)
-    if users:
-        return (f"'{name}' carries the anonymous project(s) {', '.join(users)}; they would be "
-                f"stopped. Delete them, or give them other networks, first")
-    return None
-
-
-def enroll_refusal(row, hub=None) -> str | None:
-    """Why the command refuses to enroll a qube, where the form can see it in
-    the qube's `list` row, in the command's order and words
-    (`fleet.gateway_refusal`): not a gateway; the hub; a drop box, a lead or a
-    member; in AI space without qmcp-guarded. Qubes' firewall marker and the
-    templates the qube is built on are the command's to check."""
-    if not isinstance(row, dict):
-        return "choose a qube that provides network"
-    why = _enroll_why(row, hub)
-    return None if why is None else f"'{row.get('name')}' cannot be enrolled: {why}"
-
-
-def enroll_text(row, hub=None) -> str:
-    """A qube as the enroll form lists it: its name, where it is, and why the
-    command will refuse it, when the form can see why."""
-    where = "in AI space" if row.get("state") is not None else "outside AI space"
-    why = _enroll_why(row, hub)
-    return f"{row['name']} ({where}" + (f"; cannot be enrolled: {why})" if why else ")")
 
 
 def network_choices(gw_rows) -> list:
     """The networks a form offers a project or a lead: none first, then the
     enrolled gateways, the only ones the command takes. One that no longer
     qualifies is still listed and marked (`network_text`), so a list can be
-    rid of it; choosing it is refused, as the command refuses it (`usable`)."""
+    rid of it; the command refuses choosing it."""
     return ["none"] + enrolled(gw_rows)
 
 
-def network_text(name, gw_rows, anonymising=False) -> str:
-    """A network as a form lists it: its name, and what to know about it;
-    with `anonymising`, also whether it is marked anonymising (a project
-    form, where an anonymous project takes only those)."""
+def network_text(name, gw_rows) -> str:
+    """A network as a form lists it: its name, and what to know about it."""
     if name == "none":
         return "none"
     row = next((r for r in gateway_list(gw_rows) if r["name"] == name), None)
     if row is None:
         return f"{name} (not enrolled)"
-    notes = (["anonymising"] if anonymising and row.get("anonymising") is True else []) \
-        + gateway_notes(row)
+    notes = gateway_notes(row)
     return f"{name} ({'; '.join(notes)})" if notes else name
 
 
-def usable(net, gw_rows) -> None:
-    """A network given to a lead or put on a project's list, refused as the
-    command refuses it (`fleet._usable_gateway`), in its words: not enrolled,
-    or enrolled but no longer qualifying (the row's `problem`, which
-    `qmcp check` fails on). Taking such a gateway off a list is never refused
-    for not qualifying."""
-    row = next((r for r in gateway_list(gw_rows) if r["name"] == net), None)
-    if row is None:
-        raise FormError(f"'{net}' is not an enrolled gateway (qmcp gateway enroll {net})")
-    if row.get("problem"):
-        raise FormError(f"'{net}' is enrolled but not usable: {row['problem']}")
-
-
-def check_networks(networks, gw_rows) -> list:
-    """A new list of worker networks as the command checks it
-    (`fleet._check_networks`): every entry, in order, an enrolled gateway that
-    still qualifies, or none. An entry already on the list is checked again:
-    a new list that keeps a gateway that stopped qualifying is refused."""
-    for n in networks:
-        if n not in (None, "none"):
-            usable(n, gw_rows)
-    return list(networks)
-
-
-def lead_network(source, origin, lead_netvm, fleet_rows, gw_rows):
-    """The network a new lead will have, worked out as the command does
-    (`fleet._lead_network`): a fresh lead's is the one chosen, or none; a
-    promoted lead keeps its own, since no network moves, unless it is given
-    none. It must be an enrolled gateway, or none, or the command refuses,
-    and so does the form."""
+def lead_network(source, origin, lead_netvm, fleet_rows):
+    """The network a new lead will have, for the line under the fields, as
+    the command works it out (`fleet._lead_network`): a fresh lead's is the
+    one chosen, or none; a promoted lead keeps its own (it may read
+    `<unreadable>`), since no network moves, unless it is given none. The
+    command refuses what it refuses."""
     lead_netvm = lead_netvm or None
-    if source == "promote":
+    if source in ("promote", "existing"):
         row = next((r for r in fleet_rows or () if isinstance(r, dict)
                     and r.get("name") == origin), None)
         current = row.get("netvm") if row else None
-        if current == fleet.UNREADABLE:
-            raise FormError(f"the network of '{origin}' cannot be read")
-        if lead_netvm not in (None, "none", current):
-            raise FormError("a promoted lead keeps its own network, since no network moves: "
-                            "give it none (--lead-netvm none), or make a fresh lead")
-        net = None if lead_netvm == "none" else current
-    else:
-        net = None if lead_netvm in (None, "none") else lead_netvm
-    if net is not None:
-        usable(net, gw_rows)
-    return net
-
-
-def lead_model(network, model, carried=None):
-    """What the form sends as the lead's model endpoint, refused where the
-    command refuses (`fleet._lead_rules`): a lead with a network needs one,
-    typed or `carried` (a new lead of a project takes the project's), and a
-    lead with no network takes none. The typed endpoint, or None."""
-    typed = (model or "").strip()
-    if typed:
-        _model(typed)
-        if network is None:
-            raise FormError("a lead with no network reaches no model endpoint: leave the model "
-                            "empty")
-        return typed
-    if network is not None and not carried:
-        raise FormError("a lead with a network needs its model endpoint, host:port: dom0 writes "
-                        "its firewall to allow that endpoint, DNS when it is a host name, and "
-                        "nothing else")
-    return None
+        return None if lead_netvm == "none" else current
+    return None if lead_netvm in (None, "none") else lead_netvm
 
 
 def lead_info(network, carried=None, change=False, qube=None, project_qube=None) -> str:
@@ -2644,12 +2047,15 @@ def lead_info(network, carried=None, change=False, qube=None, project_qube=None)
         return (f"The lead will have no network: a lead whose model is a qube has none. It "
                 f"reaches {qube or project_qube} on port {projects.MODEL_PORT}, and needs no "
                 f"firewall.")
+    if network == fleet.UNREADABLE:
+        return ("The lead's network cannot be read now: a promoted lead keeps its own, and the "
+                "command reads it again when OK runs it.")
     if network is None:
         if change and project_qube:
             return (f"The lead will have no network: leave the endpoint empty. It needs no "
                     f"firewall, and reaches the project's model qube {project_qube}.")
         return "The lead will have no network: leave the model empty. It needs no firewall."
-    text = (f"The lead will be on {network}: dom0 writes its firewall to allow its model "
+    text = (f"The lead will be on {network}: qmcp writes its firewall to allow its model "
             f"endpoint, DNS when that is a host name, and nothing else.")
     if not change:
         return text + " Give its model endpoint."
@@ -2784,23 +2190,6 @@ def model_qube_info(qube, fleet_rows=(), slot=None, current=None) -> str:
             f"{projects.MODEL_PORT}.")
 
 
-def model_qube_refusal(doc, choice, fleet_rows) -> str | None:
-    """Why the command refuses `--model-qube choice` for the firewall view's
-    project, where the window can see why, in its words
-    (`fleet._set_model_qube`): nothing chosen, a lead held for review (only
-    none is taken then), and a lead whose network cannot be read, which it
-    must take to none."""
-    if not choice:
-        return "choose the model qube, or none"
-    lead = (doc or {}).get("lead")
-    if choice != "none" and held_row(lead, fleet_rows):
-        return f"the lead {lead} {fleet.HELD_WHY}: accept or reject it first"
-    lrow = _row(fleet_rows, lead)
-    if choice != "none" and lrow is not None and lrow.get("netvm") == UNREADABLE:
-        return f"the network of {lead} cannot be read"
-    return None
-
-
 def old_lead_network(record, fleet_rows, gw_rows, keep_old, add_old_network) -> str:
     """What happens to the old lead's network, in words, as the command
     decides it: kept as a worker, it keeps its network if the project lists
@@ -2824,8 +2213,6 @@ def old_lead_network(record, fleet_rows, gw_rows, keep_old, add_old_network) -> 
         if len(record.get("networks") or ()) >= projects.MAX_NETWORKS:
             raise FormError(f"the project lists {projects.MAX_NETWORKS} networks already; take "
                             f"one off before adding the old lead's")
-        # The command checks the whole new list, the entries already on it too.
-        check_networks(list(record.get("networks") or ()) + [net], gw_rows)
         return (f"{old} is on {net}, which {label} does not list: the tick adds {net} to the "
                 f"worker networks, and {old} keeps it.")
     return (f"{old} is on {net}, which {label} does not list: without the tick it goes to no "
@@ -2913,66 +2300,18 @@ def held_row(name, fleet_rows) -> bool:
     return row is not None and badges(row)["held"]
 
 
-def lead_on_network(doc, fleet_rows):
-    """Whether the lead the view names has a network, from the lead's `list`
-    row: True, False, or None when no row of that name is on show or its
-    network could not be read, and the command decides."""
-    lead = doc.get("lead") if isinstance(doc, dict) else None
-    row = next((r for r in fleet_rows or () if isinstance(r, dict) and r.get("name") == lead),
-               None) if lead else None
-    if row is None or row.get("netvm") == fleet.UNREADABLE:
-        return None
-    return row.get("netvm") is not None
-
-
-def model_refusal(doc, fleet_rows) -> str | None:
-    """Why the command refuses `--model` for the view's lead where the window
-    can see why, in its words (`fleet._set_lead_firewall`): a project whose
-    model is a qube, whose lead has no network; a lead whose network cannot
-    be read; and a lead with no network, which reaches no model endpoint. Its
-    rules can still be set or accepted."""
-    lead = doc.get("lead") if isinstance(doc, dict) else None
-    if lead and doc.get("model_qube"):
-        project = doc.get("project")
-        return (f"the model of {project} is the qube {doc['model_qube']}, and its lead has no "
-                f"network: a remote model takes a new lead on a network (qmcp project lead "
-                f"{project} ... --lead-netvm NET --model HOST:PORT)")
-    if lead and any(isinstance(r, dict) and r.get("name") == lead
-                    and r.get("netvm") == fleet.UNREADABLE for r in fleet_rows or ()):
-        return f"the network of {lead} cannot be read"
-    if lead_on_network(doc, fleet_rows) is False:
-        return (f"{doc.get('lead')} has no network, so it reaches no model endpoint; set its "
-                f"rules, or give the project a new lead on a network")
-    return None
-
-
-def lead_rules_refusal(doc) -> str | None:
-    """Why the command refuses `--rule` and `--accept-current` for the view's
-    project, in its words (`fleet._set_lead_firewall`): its model is a qube,
-    and its lead has no network, so no firewall to set or accept."""
-    if isinstance(doc, dict) and doc.get("model_qube"):
-        return (f"the model of {doc.get('project')} is the qube {doc['model_qube']}, and its lead "
-                f"has no network, so it has no firewall to set or accept")
-    return None
-
-
 def firewall_actions(doc, fleet_rows=None) -> set:
     """Set model qube for any project read, one with no lead yet included, as
-    the command takes it; Set rules while the project has a lead and its model
-    is no qube (`lead_rules_refusal`), and Set model too unless
-    `model_refusal` finds, in `fleet_rows`, why the command refuses it; Accept
-    current rules on the same terms as Set rules, while its live rules were
-    read, hold some, and are not the ones accepted. The command decides the
-    rest."""
+    the command takes it; Set rules and Set model while the project has a lead;
+    Accept current rules on the same terms, while its live rules were read,
+    hold some, and are not the ones accepted. The command decides the rest."""
     if not isinstance(doc, dict):
         return set()
     # A held lead's firewall waits for the review; taking the project's model
-    # qube away does not, as the command takes it (`model_qube_refusal`).
-    if not doc.get("lead") or lead_rules_refusal(doc) or held_row(doc.get("lead"), fleet_rows):
+    # qube away does not, as the command takes it (`fleet.model_qube_refusal`).
+    if not doc.get("lead") or held_row(doc.get("lead"), fleet_rows):
         return {"set_model_qube"}
-    out = {"set_model_qube", "set_rules"}
-    if model_refusal(doc, fleet_rows) is None:
-        out.add("set_model")
+    out = {"set_model_qube", "set_rules", "set_model"}
     live = doc.get("live")
     if isinstance(live, list) and live and doc.get("same") is not True:
         out.add("accept_rules")
@@ -3006,38 +2345,19 @@ class FirewallPane(ReadPane):
 
 def firewall_section(pane, key, fleet_rows=None) -> list:
     """The rows under a selection's details: how the lead's firewall was
-    read, why Set lead model is off when the window can see the command's
-    reason, then every field of that read. Nothing for a selection without a
+    read, then every field of that read. Nothing for a selection without a
     lead firewall, or before the pane is this selection's."""
     if key is None or pane.key != key:
         return []
-    out = [("Lead firewall", esc(pane.note()))]
-    why = model_refusal(pane.doc, fleet_rows)
-    if why:
-        out.append(("Set lead model", esc(f"off: {why}")))
-    why = lead_rules_refusal(pane.doc)
-    if why:
-        out.append(("Lead rules", esc(f"Set lead rules and Accept current rules are off: {why}")))
-    doc = pane.doc if isinstance(pane.doc, dict) else {}
-    if firewall.dns_left_open(doc.get("model"), doc.get("accepted")):
-        out.append(("Lead DNS", esc(f"open, as written before 0.9.22, though an endpoint given as "
-                                    f"an address needs none; qmcp check warns. Set lead model with "
-                                    f"the same endpoint, {doc.get('model')}, writes the rules "
-                                    f"without it")))
-    return out + firewall_details(pane.doc)
+    return [("Lead firewall", esc(pane.note()))] + firewall_details(pane.doc)
 
 
 def firewall_changed(opened, ident, pane, fleet_rows=None) -> str | None:
     """Why a form opened on the read `opened` may no longer run `ident`, or
     None. Asked at OK: the pane must still allow it, with the fleet as it is
     now, and hold the same project, lead, model and rules, read again since
-    if a refresh ran. A model for a lead that has lost its network since is
-    refused in the command's words."""
+    if a refresh ran."""
     doc = pane.doc
-    why = (model_refusal(opened, fleet_rows) if ident == "set_model" else
-           lead_rules_refusal(doc) if ident in ("set_rules", "accept_rules") else None)
-    if why:
-        return why
     if (not isinstance(opened, dict)
             or ident not in pane.actions(opened.get("project"), fleet_rows)
             or not isinstance(doc, dict)
@@ -3121,687 +2441,81 @@ def accept_rules_intro(doc, read_at=None) -> str:
             f"{read_at or '?'}, they are the ones under Live now.")
 
 
-# ======================================================================= anonymous projects
+# ======================================================================= the blocking badge
 
-#: What a qube's anonymity badges mean, as the rulebook routes on them, in the
-#: order the Role cell names them: (badge, the mark, the details pane's line).
-ANON_MARKS = (
-    (projects.ANON, "anonymous",
-     "a lead or member of an anonymous project: the anonymity gate watches it"),
-    (projects.HUBBLIND, "hidden from the hub",
-     "wears qmcp-hubblind: the rulebook refuses the hub every call into it, and the "
-     "services leave it out of everything the hub reads"),
-    (projects.BLOCKED, "BLOCKED by the gate",
-     "wears qmcp-blocked: the anonymity gate stopped its project, and the rulebook refuses "
-     "every call into it, so qrexec cannot wake it. While the project is unsound, every run "
-     "of the gate kills it if it runs, whoever started it. Unblock... takes the badge off once "
-     "the gate finds the project sound"),
-    (projects.STOPPED, "stopped by the gate",
-     "wears qmcp-stopped: the gate stopped it for a violation (killed it, or found it halted). "
-     "Running again while the project is unsound, the gate's next run kills it again; "
-     "Unblock... takes this badge off too"),
+#: What a qube's blocking badge means, as the rulebook routes on it: (badge,
+#: the mark the Role cell adds, the details pane's line).
+BADGE_MARKS = (
+    (projects.BLOCKED, "BLOCKED",
+     f"wears {projects.BLOCKED}: a create, a revoke or a move of it has not finished, and the "
+     "rulebook refuses every call into it and out of it. qmcp check names it; run the "
+     "command again, or take the badge off in dom0 once qmcp check is clean"),
 )
 #: A project's `blocked`, in words.
 BLOCKED_TEXT = {
-    True: "yes: the anonymity gate stopped it: it badges its qubes qmcp-blocked and turns their "
-          "autostart off, and after a violation kills any running (after a read that failed "
-          "twice, it kills none). Unblock... takes the badges off once the gate finds it sound",
+    True: f"yes: its lead or a member wears {projects.BLOCKED} (a create, a revoke or a move of it "
+          "has not finished); qmcp check names it",
     False: "no",
     None: "not known: its members could not be read",
 }
-#: A verdict's status, in words.
-GATE_STATUS = {
-    "green": "green: sound",
-    "red": "RED: not anonymous",
-    "unreadable": "could not be judged",
-    None: "not judged",
-}
-#: Why a project has no verdict from a gate read that answered: it was made
-#: after that run (a run that cannot have the gate answers nothing and exits 3,
-#: which is a failed read, never an empty one).
-NOT_JUDGED = ("not judged by this refresh's run: it was made after the gate ran. Refresh")
-#: The line above the Anonymity tab's list.
-GATE_NOTE = ("Each refresh runs qmcp gate --json, which judges every anonymous project now and "
-             "stops one that is not sound: its lead and members are badged qmcp-blocked and "
-             "their autostart turned off, and those running are killed when it finds the project "
-             "unsound (one it cannot judge is blocked, not killed). Its timer runs it every 15 seconds as well, and "
-             "every qmcp command that changes qubes, projects or gateways runs it at its end.")
 
 
 def qube_marks(row) -> list:
-    """The marks a qube's anonymity badges give it in the tree, from its
-    `list` row: the badges the rulebook routes on, whatever the records say."""
+    """The marks a qube's blocking badge gives it in the tree, from its `list`
+    row: the badges the rulebook routes on, whatever the records say."""
     tags = set(row.get("badges") or ())
-    return [mark for badge, mark, _ in ANON_MARKS if badge in tags]
+    return [mark for badge, mark, _ in BADGE_MARKS if badge in tags]
 
 
-def anonymity_notes(row) -> list:
-    """(heading, text) for the details pane: what each anonymity badge a qube
+def badge_notes(row) -> list:
+    """(heading, text) for the details pane: what the blocking badge a qube
     wears means."""
     tags = set(row.get("badges") or ())
-    return [(mark[0].upper() + mark[1:], esc(text)) for badge, mark, text in ANON_MARKS
+    return [(mark[0].upper() + mark[1:].lower(), esc(text)) for badge, mark, text in BADGE_MARKS
             if badge in tags]
 
 
-def _slots_of(row) -> set:
-    b = badges(row)
-    return b["member"] | b["lead"]
-
-
-def anonymous_qube(row, records) -> bool:
-    """Whether the command refuses to move this qube as a qube of an
-    anonymous project (`fleet.move`): it wears an anonymity badge, or is a
-    member of a project recorded anonymous."""
-    tags = set(row.get("badges") or ())
-    if tags & {projects.ANON, projects.HUBBLIND, projects.BLOCKED}:
-        return True
-    return any((records or {}).get(s, {}).get("anonymous") for s in badges(row)["member"])
-
-
-def blocked_project(node, records):
-    """The record of the anonymous project the gate stopped that the selection
-    is, or a lead or member of; None for anything else. A qube is placed by
-    its badges, as the rulebook routes, and must be in the tree as one."""
-    if node is None:
-        return None
-    if node.kind == "project":
-        rec = node.data
-    elif node.kind == "qube" and not node.data.get("attention") and node.data.get("state"):
-        slots = _slots_of(node.data)
-        rec = (records or {}).get(next(iter(slots))) if len(slots) == 1 else None
-    else:
-        return None
-    if isinstance(rec, dict) and rec.get("anonymous") and rec.get("blocked") is True \
-            and rec.get("label"):
-        return rec
-    return None
-
-
-def leftover_block(node, records, mode, fleet_rows=()):
-    """In normal mode, p00's stand-in for Unblock on a qube that still wears
-    qmcp-blocked or qmcp-stopped from anonymous mode: the hub, or a qube in
-    AI space or p00 that no anonymous project owns as its lead, member or
-    model qube (`anon.hub_candidates`). `qmcp project unblock p00` takes both
-    badges off every such qube, with no gate run first, since in normal mode
-    nothing about the hub claims anonymity. None for anything else, a qube
-    under Needs attention included, and in any other mode."""
-    if mode != "normal" or node is None or records is None:
-        return None
-    if node.kind == "hub":
-        row = _row(fleet_rows, node.data.get("name"))
-    elif node.kind == "qube" and not node.data.get("attention"):
-        row = node.data
-        b = badges(row)
-        if not (b["umbrella"] or projects.HUB_SLOT in b["member"]):
-            return None
-        owned = {s for s in _slots_of(row) if (records.get(s) or {}).get("anonymous")}
-        owned |= {s for s, r in records.items() if isinstance(r, dict) and r.get("anonymous")
-                  and r.get("model_qube") == row.get("name")}
-        if owned - {projects.HUB_SLOT}:
-            return None
-    else:
-        return None
-    if row is None or unread_row(row) or not stopped_qube(row):
-        return None
-    return {"slot": projects.HUB_SLOT, "label": projects.HUB_SLOT, "leftover": True}
-
-
-def verdict_for(slot, gate):
-    """The gate's verdict on `slot` from the verdicts on show, or None."""
-    return next((v for v in gate or () if isinstance(v, dict) and v.get("slot") == slot), None)
-
-
-def _conditions(verdict) -> list:
-    """The conditions a verdict fails, each once, in the gate's order."""
-    order = anon.CONDITIONS + ("read",)
-    found = {p.get("condition") for p in verdict.get("problems") or () if isinstance(p, dict)}
-    return [c for c in order if c in found] + sorted(str(c) for c in found - set(order))
-
-
-def _condition_words(verdict) -> str:
-    return ", ".join(anon.CONDITION_WORDS.get(c, c) for c in _conditions(verdict))
-
-
-def gate_status_text(verdict, read=True) -> str:
-    """A project's gate status, naming the conditions it fails. `read`:
-    whether the gate was read at all; a project it did not judge says so."""
-    if not read:
-        return "not known: the anonymity gate has not been read"
-    if verdict is None or verdict.get("status") not in ("green", "red", "unreadable"):
-        return NOT_JUDGED
-    status = verdict["status"]
-    if status == "green":
-        return GATE_STATUS["green"]
-    details = "; ".join(f"{p.get('condition')}: {p.get('detail')}"
-                        for p in verdict.get("problems") or () if isinstance(p, dict))
-    if status == "red":
-        return f"{GATE_STATUS['red']}: {_condition_words(verdict)} ({details})"
-    return (f"{GATE_STATUS['unreadable']}: {details}. The gate stops it without killing its "
-            f"qubes until it can be judged")
-
-
-def project_role(rec, verdict=None) -> str:
-    """A project's Role cell: an anonymous one says whether the hub sees it,
-    whether the gate stopped it, and what the gate found when it was not
-    sound."""
-    if not rec.get("anonymous"):
-        return "project"
-    out = ["anonymous project", "hidden from the hub" if rec.get("hidden") else "visible to the hub"]
+def project_role(rec) -> str:
+    """A project's Role cell: `project`, and whether a create, revoke or move
+    in it has not finished."""
     if rec.get("blocked") is True:
-        out.append("BLOCKED by the gate")
-    elif rec.get("blocked") is None:
-        out.append("blocked: not known")
-    status = verdict.get("status") if isinstance(verdict, dict) else None
-    if status == "red":
-        out.append(f"gate RED: {_condition_words(verdict)}")
-    elif status == "unreadable":
-        out.append("gate could not judge it")
-    return ", ".join(out)
+        return "project, BLOCKED"
+    if rec.get("blocked") is None:
+        return "project, blocked: not known"
+    return "project"
 
 
-def qube_network(fleet_rows, name):
-    """A qube's network from its `list` row; None when it has none, has no
-    row, or its network cannot be read: the command's own reading for a
-    warning (`fleet._qube_network`)."""
-    row = _row(fleet_rows, name)
-    net = row.get("netvm") if row else None
-    return None if net == UNREADABLE else net
-
-
-def routers_shared(mine, slot, project_rows, fleet_rows, hub) -> list:
-    """The networks among `mine` that another project (its worker networks,
-    its lead's) or the hub is on: `fleet.shared_routers` from the window's
-    reads. `slot`: the project `mine` belongs to, None for a new one."""
-    theirs = {qube_network(fleet_rows, hub)}
-    for q in project_rows or ():
-        if isinstance(q, dict) and q.get("slot") != slot and q.get("label"):
-            theirs |= {n for n in q.get("networks") or () if n}
-            theirs.add(qube_network(fleet_rows, q.get("lead")))
-    return sorted(n for n in set(mine) & theirs if n)
-
-
-def shared_routers(record, project_rows, fleet_rows, hub) -> list:
-    """The routers a hidden project shares with another project or the hub:
-    its worker networks and its lead's, against theirs. None for a project
-    that is not hidden: the warning is about what ties a hidden one to them."""
-    if not (isinstance(record, dict) and record.get("hidden")):
-        return []
-    mine = {n for n in record.get("networks") or () if n}
-    mine.add(qube_network(fleet_rows, record.get("lead")))
-    return routers_shared(mine, record.get("slot"), project_rows, fleet_rows, hub)
-
-
-def shared_router_warning(shared) -> str:
-    """The command's warning about shared routers, in its words."""
-    if not shared:
-        return ""
-    return (f"WARNING: it shares {', '.join(shared)} with another project or the hub: "
-            f"{fleet.SHARED_ROUTER_WARNING}")
-
-
-def hidden_warning() -> str:
-    """The command's warning for a hidden project, in its words."""
-    return f"WARNING: {fleet.HIDDEN_WARNING}"
-
-
-def _usable_row(net, gw_rows):
-    usable(net, gw_rows)
-    return next(r for r in gateway_list(gw_rows) if r["name"] == net)
-
-
-def anonymous_networks(networks, gw_rows) -> None:
-    """Networks an anonymous project may use, refused as the command refuses
-    them (`fleet._anonymous_network`), in its words: an enrolled gateway that
-    still qualifies, marked anonymising, still on the network recorded when it
-    was marked; or none."""
-    for net in networks:
-        if net in (None, "", "none"):
-            continue
-        row = _usable_row(net, gw_rows)
-        if row.get("anonymising") is not True:
-            raise FormError(f"'{net}' is not an anonymising gateway: an anonymous project's "
-                            f"networks are anonymising gateways, or none")
-        recorded, now = row.get("recorded_upstream"), row.get("upstream")
-        if recorded is None:
-            raise FormError(f"'{net}' has no recorded network: mark it again (qmcp gateway set "
-                            f"{net} --anonymising yes)")
-        if now == UNREADABLE:
-            raise FormError(f"the network of '{net}' cannot be read; try again")
-        if now != recorded:
-            raise FormError(f"'{net}' is on {now or 'no network'}, not on {recorded} as "
-                            f"recorded: put it back, or mark it again (qmcp gateway set {net} "
-                            f"--anonymising yes)")
-
-
-def not_managed(name, fleet_rows, what) -> None:
-    """A template an anonymous project's qubes come from: outside AI space or
-    guarded, refused as the command refuses it (`fleet._not_managed`), in its
-    words. A row that cannot be read is refused too; the command reads it again."""
-    row = _row(fleet_rows, name)
-    if row is None:
-        return                          # the command says there is no such qube
-    if unread_row(row):
-        raise FormError(f"{what} '{name}' cannot be read now; refresh")
-    if row.get("state") == "managed":
-        raise FormError(f"{what} '{name}' is managed, so the hub can change it: guard it first "
-                        f"(qmcp guard {name}), or use another")
-
-
-def anonymous_lead(source, origin, lead_netvm, fleet_rows, gw_rows) -> None:
-    """An anonymous project's new lead, refused as the command refuses it
-    (`fleet._anonymous_lead`): made fresh, from a template the hub cannot
-    change, on an anonymising gateway or none."""
-    if source != "template":
-        raise FormError(FRESH_LEAD)
-    not_managed(origin, fleet_rows, "the lead's template")
-    anonymous_networks([lead_netvm], gw_rows)
-
-
-def anonymous_model_qube(qube, slot, anonymous, fleet_rows, project_rows) -> None:
-    """A model qube refused as the command refuses it (`fleet._plan_model_qube`),
-    in its words, where its `list` row shows why: an anonymous project's model
-    qube serves it alone, and no project shares one that serves an anonymous
-    project. `slot`: the project's, None for a new one."""
-    if not qube or qube == "none":
-        return
-    row = _row(fleet_rows, qube)
-    if row is None or unread_row(row):
-        return
-    others = badges(row)["model"] - {slot}
-    anonymous_slots = {p.get("slot") for p in project_rows or ()
-                       if isinstance(p, dict) and p.get("anonymous")}
-    if others and anonymous:
-        raise FormError(f"'{qube}' already serves {', '.join(sorted(others))}: an anonymous "
-                        f"project's model qube serves it alone")
-    if others & anonymous_slots:
-        raise FormError(f"'{qube}' serves the anonymous project(s) "
-                        f"{', '.join(sorted(others & anonymous_slots))}, which it serves alone")
-
-
-def anonymous_users(name, project_rows, fleet_rows) -> list:
-    """The anonymous projects that list gateway `name` or whose lead is on it
-    (`fleet._anonymous_users`): a lead whose network cannot be read counts."""
-    out = []
-    for p in project_rows or ():
-        if not (isinstance(p, dict) and p.get("anonymous")):
-            continue
-        row = _row(fleet_rows, p.get("lead"))
-        on_it = row is not None and row.get("netvm") in (name, UNREADABLE)
-        if name in (p.get("networks") or ()) or on_it:
-            out.append(str(p.get("label")))
-    return sorted(out)
-
-
-def hub_record(verdict) -> dict | None:
-    """What the Anonymity tab's Unblock works on for the hub's verdict
-    (anonymous mode): p00, standing for the hub and every qube under its
-    check, stopped while any of them wears qmcp-blocked. None for any other
-    verdict."""
-    if not isinstance(verdict, dict) or not verdict.get("hub"):
-        return None
-    return {"slot": "p00", "label": "p00", "anonymous": True, "hub": True,
-            "blocked": verdict.get("blocked") is True}
-
-
-def unblock_refusal(record, verdict) -> str | None:
-    """Why the command refuses `project unblock` where the window can see it,
-    in its words (`anon.unblock`): not an anonymous project, and a gate
-    verdict on show that is not green. The command judges the project again
-    when it runs; the verdict on show is this refresh's. Badges left from
-    anonymous mode (`leftover_block`) come off in normal mode with no verdict."""
-    if record.get("leftover"):
-        return None
-    if record.get("hub"):
-        if verdict is None or verdict.get("status") not in ("green", "red", "unreadable"):
-            return "the gate did not judge the hub on this refresh: Refresh, then unblock it"
-        details = "; ".join(str(p.get("detail")) for p in verdict.get("problems") or ()
-                            if isinstance(p, dict))
-        if verdict["status"] == "unreadable":
-            return f"the gate could not judge the hub ({details}); it stays blocked"
-        if verdict["status"] != "green":
-            return f"the gate still finds the hub unsound, so it stays blocked: {details}"
-        return None
-    label = record.get("label")
-    if not record.get("anonymous"):
-        return f"'{label}' is not an anonymous project"
-    if verdict is None or verdict.get("status") not in ("green", "red", "unreadable"):
-        return f"the gate did not judge {label} on this refresh: Refresh, then unblock it"
-    details = "; ".join(str(p.get("detail")) for p in verdict.get("problems") or ()
-                        if isinstance(p, dict))
-    if verdict["status"] == "unreadable":
-        return f"the gate could not judge {label} ({details}); it stays blocked"
-    if verdict["status"] != "green":
-        return f"the gate still finds {label} unsound, so it stays blocked: {details}"
-    return None
-
-
-def unblock_intro(record) -> str:
-    if record.get("leftover"):
-        return ("Normal mode: takes qmcp-blocked and qmcp-stopped, left from anonymous mode, off "
-                "the hub and every qube in AI space or p00 that no anonymous project owns. "
-                "Nothing about the hub claims anonymity in normal mode, so the command runs no "
-                "gate check first. Their autostart stays off: start the qubes you need by hand.")
-    if record.get("hub"):
-        return ("Takes qmcp-blocked and qmcp-stopped off the hub and every qube under the "
-                "hub's check (every qube in AI space or p00 that no anonymous project owns, "
-                "guarded routers aside) once a fresh run of the anonymity gate finds them sound: the command judges them again, and refuses "
-                "while they are not. Their autostart stays off. The gate stopped them because a "
-                "condition failed; make sure whatever broke it is fixed, not only that it reads "
-                "sound now.")
-    note = f" ({record['note']})" if record.get("note") else ""
-    return (f"Takes qmcp-blocked and qmcp-stopped off the lead and members of "
-            f"{record.get('label')}{note}, "
-            f"{record.get('slot')}, once a fresh run of the anonymity gate finds the project "
-            f"sound: the command judges it again, and refuses while it is not. Their autostart "
-            f"stays off: start the qubes you need by hand. The gate stopped the project because "
-            f"one of its conditions failed; make sure whatever broke it is fixed, not only that "
-            f"it reads sound now.")
-
-
-# ======================================================================= the anonymity gate panel
-
-#: Every field of a `gate --json` verdict, as the panel names it. Its
-#: `blocked` is the project as it was once that run had acted: a project the
-#: run just stopped reads yes, with what it did beside it.
-GATE_FIELDS = (
-    ("label", "Project"), ("slot", "Slot"), ("hidden", "Hidden from the hub"),
-    ("status", "Gate status"), ("blocked", "Stopped, after this run"),
-    ("problems", "What fails"), ("acted", "What this run did"),
-)
-#: The fields only the hub's verdict has (anonymous mode).
-GATE_HUB_FIELDS = (("hub", "The hub's check"), ("offenders", "Qubes in violation"))
-#: Every field of one of its problems.
-GATE_PROBLEM_FIELDS = ("condition", "detail")
-#: The list's columns: (key, heading); `note`, `kind` and `fails` are composed.
-GATE_COLUMNS = (("label", "Project"), ("note", "Note (dom0 only)"), ("slot", "Slot"),
-                ("kind", "Kind"), ("status", "Gate"), ("blocked", "Stopped"),
-                ("fails", "Failing conditions"))
-
-
-def parse_gate(result: Result) -> list:
-    """The verdicts of `gate --json`, or ReadError. The command exits 1 when a
-    project is not sound and 3 when one could not be judged, with its verdicts
-    on stdout; without them (the records could not be read) the read failed,
-    and is never taken for "no anonymous project"."""
-    if result.rc not in (0, 1, 3):
+def parse_gate(result: Result):
+    """`gate --json`: the restore check's pass as one object (exit 3 with one
+    is a pass that ran, part of it unjudged). Raises ReadError when it did not
+    answer as one, and for null, which the command prints when the restore
+    check could not run: a refresh without it is no refresh."""
+    if result.rc not in (0, 3):
         raise _failed(result)
-    doc = parse_json(result)
-    if not isinstance(doc, list) or not all(
-            isinstance(v, dict) and isinstance(v.get("slot"), str)
-            and v.get("status") in ("green", "red", "unreadable")
-            and isinstance(v.get("problems"), list) and isinstance(v.get("acted"), list)
-            for v in doc):
-        raise ReadError(f"{shlex.join(result.argv)}: unexpected answer")
+    try:
+        doc = json.loads(result.out)
+    except ValueError:
+        raise ReadError("gate: not JSON") from None
+    if doc is None:
+        raise ReadError("gate: the restore check could not run")
+    if not isinstance(doc, dict):
+        raise ReadError("gate: unexpected answer")
     return doc
 
-
-def gate_rows(verdicts, project_rows) -> list:
-    """One row per anonymous project for the panel, by slot: each verdict,
-    with the record's note and whether it is stopped now (`blocked_now`, the
-    record's: read after the gate, so it holds what the gate just did); and an
-    anonymous project in the records that the gate did not judge, with no
-    status. `verdicts` None: never read."""
-    if verdicts is None:
-        return []
-    records = {p.get("slot"): p for p in project_rows or () if isinstance(p, dict)}
-    out = {}
-    for v in verdicts:
-        if isinstance(v, dict) and isinstance(v.get("slot"), str):
-            rec = None if v.get("hub") else records.get(v["slot"])
-            out[v["slot"]] = dict(v, note=(rec or {}).get("note"),
-                                  blocked_now=rec.get("blocked") if rec else v.get("blocked"))
-    for slot, p in records.items():
-        if p.get("anonymous") and slot not in out:
-            out[slot] = {"slot": slot, "label": p.get("label"), "hidden": p.get("hidden"),
-                         "status": None, "blocked": None, "problems": [], "acted": [],
-                         "note": p.get("note"), "blocked_now": p.get("blocked")}
-    return [out[s] for s in sorted(out)]
-
-
-def _yes_no(value) -> str:
-    return BLOCKED_TEXT[value].split(":")[0] if value in BLOCKED_TEXT else str(value)
-
-
-def gate_cells(row) -> list:
-    values = {"kind": "the hub and the rest of AI space (anonymous mode)" if row.get("hub")
-              else "hidden" if row.get("hidden") else "visible to the hub",
-              "status": GATE_STATUS.get(row.get("status"), row.get("status")),
-              "fails": _condition_words(row) or "-",
-              "blocked": _yes_no(row.get("blocked_now"))}
-    return [esc(values[key] if key in values else row.get(key)) for key, _ in GATE_COLUMNS]
-
-
-def gate_details(row) -> list:
-    """(heading, text) for the pane beside the list: every field of the
-    verdict, a problem and an action a line each, and the record's note."""
-    if not isinstance(row, dict):
-        return []
-    out = []
-    for key, heading in GATE_FIELDS + (GATE_HUB_FIELDS if row.get("hub") else ()):
-        value = row.get(key)
-        if key == "label" and row.get("note"):
-            out.append((heading, esc(value)))
-            out.append(("Note (dom0 only)", esc(row["note"])))
-            continue
-        if key == "hub":
-            text = esc("yes: in anonymous mode the gate judges the hub qube, its qubes in p00 "
-                       "and every other qube in AI space that is not an anonymous project's "
-                       "lead, member or model qube, guarded routers aside")
-        elif key == "offenders":
-            text = (esc_items(str(n) for n in value) if value else esc("none")) \
-                if isinstance(value, list) else esc(value)
-        elif key == "hidden" and row.get("hub"):
-            text = esc("- (the hub's own check)")
-        elif key == "hidden":
-            text = esc("yes: the hub can neither see nor reach its qubes" if value else
-                       "no: the hub may see and operate it; it is hidden from the network, not "
-                       "from the hub")
-        elif key == "status":
-            text = esc(gate_status_text(row) if value is not None else NOT_JUDGED)
-        elif key == "blocked":
-            out.append(("Stopped now", esc(BLOCKED_TEXT.get(row.get("blocked_now"),
-                                                           row.get("blocked_now")))))
-            text = esc("not judged" if row.get("status") is None else _yes_no(value))
-        elif key == "problems":
-            text = (esc_items(f"{anon.CONDITION_WORDS.get(p.get('condition'), p.get('condition'))}"
-                              f": {p.get('detail')}" for p in value if isinstance(p, dict))
-                    if value else esc("nothing"))
-        elif key == "acted":
-            text = esc_items(str(a) for a in value) if value else esc("nothing")
-        else:
-            text = esc(value)
-        out.append((heading, text))
-    return out
-
-
-def gate_note(rows, read, records_read=True, error=None, read_at=None) -> str:
-    """The line above the Anonymity tab's list. `read`: whether the gate has
-    answered once; `error`: why this refresh's read failed, when it did, and
-    `read_at` when the verdicts on show were read."""
-    if not read:
-        return ("The anonymity gate has not been read." if error is None else
-                f"The anonymity gate did not answer: {error}.")
-    head = GATE_NOTE
-    if error is not None:
-        head = (f"The anonymity gate did not answer on this refresh: {error}. Showing its "
-                f"verdicts from {read_at or 'the last refresh that read everything'}. " + head)
-    elif read_at:
-        head = f"Judged at {read_at}. " + head
-    if not rows:
-        if not records_read:
-            return head + " It judged no project, and the records have not been read."
-        return head + (" No anonymous project: the gate has nothing to judge. New project... "
-                       "makes one with Anonymous ticked.")
-    if any(r.get("status") is None for r in rows):
-        head += f" A project marked not judged: {NOT_JUDGED}."
-    return head
-
-
-def gate_tab(rows, read) -> str:
-    """The tab's label: how many anonymous projects need you (not sound, not
-    judged, or stopped), or `?` when the gate has not been read."""
-    if not read:
-        return "Anonymity (?)"
-    return (f"Anonymity ({sum(1 for r in rows if r.get('status') != 'green' or r.get('blocked_now'))})")
-
-
-# ======================================================================= what the view already holds
 
 def _names(fleet_rows) -> set:
     return {r["name"] for r in fleet_rows or () if isinstance(r, dict)
             and isinstance(r.get("name"), str)}
 
 
-def create_refusal(label, prefix, project_rows, fleet_rows, dump=False, templates=(),
-                   lead_source=None, lead_origin=None) -> str | None:
-    """Why the command refuses a new project, as far as the view tells it, in
-    its order and words (`fleet._create_project`): a label taken, all 15
-    slots in use, qubes already in its name space, its default dump sink
-    existing, and no approved template in AI space (the ticked ones, and the
-    lead's own template when it is in AI space). `label` None: anonymous,
-    dom0 picks it, and nothing that rests on it is judged. The command checks
-    everything again when it runs."""
-    records = [r for r in project_rows or () if isinstance(r, dict)]
-    rows = {r["name"]: r for r in fleet_rows or () if isinstance(r, dict)
-            and isinstance(r.get("name"), str)}
-    if label is not None and label in {r.get("label") for r in records}:
-        return f"label '{label}' is taken"
-    if len([r for r in records if r.get("slot") in projects.PROJECT_SLOTS]) >= len(
-            projects.PROJECT_SLOTS):
-        return f"all {len(projects.PROJECT_SLOTS)} project slots are in use"
-    if label is not None:
-        space = f"{prefix}{label}-"
-        squatters = sorted(n for n in rows if n.startswith(space))
-        if squatters:
-            return f"qubes already sit in '{space}': {', '.join(squatters)}"
-        if dump and f"{label}-dump" in rows:
-            return (f"the dump sink '{label}-dump' would be inside '{prefix}', is no qube name, "
-                    f"or exists")
-    tpl = lead_origin if lead_source == "template" else (rows.get(lead_origin) or {}).get("template")
-    if tpl == UNREADABLE:
-        return None                     # the command reads it again
-    trow = rows.get(tpl) if tpl else None
-    lead_tpl = trow is not None and trow.get("state") is not None
-    if not templates and not lead_tpl:
-        return "a project needs at least one approved template in AI space"
-    return None
-
-
-def dvmt_share_refusal(templates, hidden, slot, project_rows, fleet_rows) -> str | None:
-    """Why `project create` or `edit` refuses a disposable template the view
-    shows shared between a hidden project and one the hub sees, either way
-    round, in the command's words (`fleet._dvmt_share_refusal`). `slot`: the
-    project being edited, None for a new one. A template whose row is missing
-    or does not say whether it is a disposable template is the command's to
-    judge."""
-    rows = {r["name"]: r for r in fleet_rows or () if isinstance(r, dict)
-            and isinstance(r.get("name"), str)}
-    recs = [r for r in project_rows or () if isinstance(r, dict)]
-    for t in templates or ():
-        row = rows.get(t)
-        if row is None or row.get("dvmt") is not True:
-            continue
-        others = [q for q in recs if q.get("slot") != slot and t in (q.get("templates") or ())]
-        if hidden:
-            seen = sorted(q.get("label") or q.get("slot") for q in others if not q.get("hidden"))
-            if seen:
-                return (f"the disposable template {t} is approved by {', '.join(seen)}, which "
-                        f"the hub sees: a hidden project's disposable templates are hidden from "
-                        f"the hub, and that project's disposables would then be refused at "
-                        f"birth; give this project a disposable template of its own")
-            continue
-        hiding = sorted(q.get("label") or q.get("slot") for q in others if q.get("hidden"))
-        if hiding or projects.HUBBLIND in set(row.get("badges") or ()):
-            whose = (f"the hidden project {', '.join(hiding)}'s" if hiding
-                     else f"hidden from the hub ({projects.HUBBLIND}), a hidden project's")
-            return (f"the disposable template {t} is {whose}: a disposable made from it is born "
-                    f"hidden from the hub and refused for a project the hub sees; give this "
-                    f"project a disposable template of its own")
-    return None
-
-
-def lead_name_refusal(name, space, old, keep, fleet_rows) -> str | None:
-    """Why the command refuses the new lead's name, from the view: a qube of
-    that name (`name`, or `<space>lead` when none is typed) exists, and is not
-    the old lead being removed first (`fleet._plan_lead`)."""
-    name = name or f"{space}lead"
-    freed = old if old and not keep else None
-    if name in _names(fleet_rows) and name != freed:
-        return f"'{name}' exists; pass --lead-name for the new lead"
-    return None
-
-
-def dump_refusal(name, prefix, fleet_rows) -> str | None:
-    """Why the command refuses a dump sink's name, in its words
-    (`fleet._add_dump`, `_make_sink`): inside the reserved prefix, or the name
-    of a qube that exists. `name` is the typed name, or the default."""
-    if name.startswith(prefix):
-        return f"a dump sink's name must be a qube name outside '{prefix}'"
-    if name in _names(fleet_rows):
-        return f"'{name}' exists; a dump sink is always a fresh qube"
-    return None
-
-
-def role_refusal(action, row, gw_rows) -> str | None:
-    """Why `qmcp manage` or `qmcp guard` refuses `row`'s qube where its `list`
-    row shows it, in the command's words (`fleet._target`, `_manage`,
-    `_network_enrolled`): a drop box, a gateway made managed, and a qube that
-    is no gateway on a network that is not enrolled. None when the row shows
-    no reason; the command checks everything again when it runs."""
-    if not isinstance(row, dict):
-        return None
-    name, b = row.get("name"), badges(row)
-    if b["drop_box"]:
-        return f"'{name}' is a drop box (ai-dump); a drop box is never in AI space"
-    if action == "manage" and row.get("gateway") is True:
-        return f"'{name}' provides network; gateways are always guarded (qmcp guard)"
-    if action == "guard" and row.get("state") is not None:
-        return None                     # already in AI space: a guard only takes authority away
-    net = row.get("netvm")
-    if net == UNREADABLE:
-        return f"'{name}''s network cannot be read; try again"
-    if net is not None and row.get("gateway") is not True and net not in enrolled(gw_rows):
-        return (f"'{name}' is on {net}, which is not an enrolled gateway: enroll it "
-                f"(qmcp gateway enroll {net}) or clear the qube's network first")
-    return None
-
-
-def networks_in_use(record, networks, fleet_rows) -> str | None:
-    """Why the command refuses a new list of worker networks for `record`, in
-    its words (`fleet._apply_edit`): a member of the slot still sits on a
-    network the list takes off. A qube whose tags cannot be read, or a member
-    whose network cannot be, counts as one, as the command counts it."""
-    slot = record.get("slot")
-    gone = {n for n in record.get("networks") or () if n not in (None, "none")} - set(networks)
-    if not gone:
-        return None
-    out = []
-    for r in fleet_rows or ():
-        if not isinstance(r, dict) or not isinstance(r.get("name"), str):
-            continue
-        if r.get("state") == UNREADABLE:
-            out.append(f"{r['name']} (tags unreadable)")
-            continue
-        b = badges(r)
-        if not (b["umbrella"] and slot in b["member"] and not b["lead_tag"]):    # core.is_member
-            continue
-        if r.get("netvm") == UNREADABLE:
-            out.append(f"{r['name']} (network unreadable)")
-        elif r.get("netvm") in gone:
-            out.append(f"{r['name']} on {r['netvm']}")
-    if not out:
-        return None
-    return (f"still in use: {', '.join(sorted(out))}; remove those workers, or clear their "
-            f"networks, before taking the network off the list")
-
-
 # ======================================================================= choices for the forms
 
 def lead_templates(fleet_rows) -> list:
-    """Any TemplateVM, in AI space or not: one outside it is the stronger
-    choice for a lead, since the hub cannot edit it."""
+    """A TemplateVM in AI space (`fleet._lead_template`): a guarded one is the
+    stronger choice for a lead, since the hub cannot edit it."""
     return sorted(r["name"] for r in fleet_rows if r.get("klass") == "TemplateVM"
-                  and not unread_row(r) and not badges(r)["held"])
+                  and r.get("state") is not None and not unread_row(r)
+                  and not badges(r)["held"])
 
 
 def hubs_own_qubes(fleet_rows, hub=None) -> list:
@@ -3820,11 +2534,44 @@ def hubs_own_qubes(fleet_rows, hub=None) -> list:
     return sorted(out)
 
 
+def existing_leads(fleet_rows, project_rows) -> list:
+    """Managed AppVMs and StandaloneVMs that wear `qmcp-lead` and one slot's
+    lead badge with no record for that slot: a 1.x project's lead after the
+    migration, which `project create --lead-existing` re-enters
+    (`fleet._existing_lead`); never one held or blocked, which it refuses."""
+    recorded = {r.get("slot") for r in project_rows or () if isinstance(r, dict)}
+    out = []
+    for r in fleet_rows or ():
+        slot = r.get("slot") if isinstance(r, dict) else None
+        if (r.get("state") == "managed" and r.get("klass") in fleet.WORKLOAD_KLASSES
+                and r.get("lead") is True and isinstance(slot, str) and slot in projects.PROJECT_SLOTS
+                and slot not in recorded and not r.get("model") and not badges(r)["held"]
+                and projects.BLOCKED not in (r.get("badges") or ())):
+            out.append(r["name"])
+    return sorted(out)
+
+
+def _approvable_row(r) -> bool:
+    """`fleet.approvable_template` from a list row: a template or disposable
+    template in AI space."""
+    return r.get("state") is not None and _is_template_row(r)
+
+
 def approved_template_choices(fleet_rows) -> list:
     """TemplateVMs and disposable templates in AI space, none held for review
-    (`fleet._check_templates` refuses one)."""
-    return sorted(r["name"] for r in fleet_rows if r.get("state") is not None and _is_template_row(r)
+    (`fleet._check_templates` refuses the rest)."""
+    return sorted(r["name"] for r in fleet_rows if _approvable_row(r)
                   and not r.get("gateway") and not unread_row(r) and not badges(r)["held"])
+
+
+#: The Add form's words. qmcp-mgmt sees no qube outside its scope, so the
+#: list holds only qubes the operator already gave the adopt tag in dom0:
+#: adopting is the operator's own typed line, which names the qube.
+ADD_INTRO = ("Managed: the hub may run commands in it as root and change it. Guarded: listed "
+             "and used as a reference, never operated. A qube that provides network can only "
+             "be guarded. qmcp sees no qube outside its scope, so one you want to add is listed "
+             f"here only once you have run, in a dom0 terminal: qvm-tags QUBE add "
+             f"{core.ADOPT_TAG}")
 
 
 def outside_choices(fleet_rows, hub=None, sinks=()) -> list:
@@ -3836,97 +2583,34 @@ def outside_choices(fleet_rows, hub=None, sinks=()) -> list:
 
 
 def move_targets(records: dict) -> list:
-    """(command target, shown text): p00, each project, or no slot. An
-    anonymous project is marked: a move into one needs the second tick."""
+    """(command target, shown text): p00, each project, or no slot."""
     out = [("p00", "p00, the hub's own qubes")]
     for slot in projects.PROJECT_SLOTS:
         rec = records.get(slot)
         if rec is not None and rec.get("label"):
-            kind = "" if not rec.get("anonymous") else \
-                (", anonymous, hidden from the hub" if rec.get("hidden") else ", anonymous")
-            out.append((rec["label"], f"{slot} {rec['label']}{kind}"))
+            out.append((rec["label"], f"{slot} {rec['label']}"))
     out.append(("none", "no slot (hub-only, copies by dialog)"))
     return out
 
 
 def stopped_qube(row) -> bool:
-    """Wears qmcp-blocked or qmcp-stopped: the command moves it only once the
-    gate's stop is cleared."""
+    """Wears qmcp-blocked: a create, a revoke or a move of it has not
+    finished, and the commands that would start or move it refuse it."""
     tags = row.get("badges") if isinstance(row, dict) else None
-    return isinstance(tags, list) and bool({projects.BLOCKED, projects.STOPPED} & set(tags))
+    return isinstance(tags, list) and projects.BLOCKED in tags
 
 
-def shut_down_first(row, where: str) -> str | None:
-    """The command's refusal of a qube that is not shut down, before OK: one
-    that changes slot (other than between p00 and no slot) or is promoted to
-    a lead goes there only halted, and is never killed for it
-    (`fleet._halted_refusal`). A power state the list could not read refuses
-    too, as the command does."""
-    name, power = row.get("name"), row.get("power")
-    if power == "Halted":
-        return None
-    now = ("its power state could not be read" if power in POWER_UNREAD or not power
-           else f"it is {power}")
-    how = (f"qvm-unpause {name}, then qvm-shutdown {name}" if power == "Paused"
-           else f"qvm-shutdown {name}")
-    return (f"{name} goes {where} only when shut down, and {now}: shut it down first "
-            f"({how}), then try again")
-
-
-def move_tick(records: dict, current, target_slot) -> str | None:
+def move_tick(current, target_slot) -> str | None:
     """Why the Move form's tick is needed, in its words, or None: when `qmcp
-    project move` without `--yes` would refuse (`fleet.move`): a move into,
-    out of or between anonymous projects, or out of one slot into another (no
-    slot is not a slot). `current`: the qube's slot as the view has it."""
+    project move` without `--yes` would refuse (`fleet.move`): out of one
+    slot into another (no slot is not a slot). `current`: the qube's slot as
+    the view has it."""
     current = current or None
     if current == target_slot:
         return None
-    if move_warnings(records, current, target_slot):
-        return "tick the box: it moves into or out of anonymous space"
     if current is not None and target_slot is not None:
         return f"tick the box: it leaves {current}"
     return None
-
-
-def move_network_fit(row: dict, records: dict, target) -> str:
-    """What the Move form shows of the qube's network before OK: a project
-    takes a qube only with no network or on one of its worker networks
-    (`fleet.move`); p00 and no slot take any. The command decides."""
-    name = row.get("name")
-    net = row.get("netvm") or "none"
-    if net == "none":
-        return f"{name} has no network: any project takes it, and p00 and no slot too."
-    rec = next((r for r in records.values() if r.get("label") == target), None)
-    if rec is None:
-        on = "'s network cannot be read" if net == UNREADABLE else f" is on {net}"
-        return f"{name}{on}; p00 and no slot take any network."
-    if net == UNREADABLE:
-        return (f"the network of {name} cannot be read, so the command will refuse the move "
-                f"into {target} until it reads.")
-    nets = ["none" if n is None else n for n in rec.get("networks") or ()]
-    fits = net in nets
-    return (f"{name} is on {net}; {target} takes qubes on: {', '.join(nets) or '-'}."
-            + ("" if fits else
-               " Not on that list, so the command will refuse it: change its network first."))
-
-
-def move_warnings(records: dict, current, target_slot) -> list:
-    """What the command says before a move into, out of or between anonymous
-    projects (`fleet.move_warnings`), from the records on show; empty for a
-    move inside clear space."""
-    def anonymous(s):
-        rec = records.get(s) if s is not None else None
-        return isinstance(rec, dict) and bool(rec.get("anonymous")) and s != projects.HUB_SLOT
-
-    def hidden(s):
-        return anonymous(s) and bool(records[s].get("hidden"))
-    current = [s for s in ([current] if isinstance(current, str) else current or ()) if s]
-    if not any(anonymous(s) for s in current) and not anonymous(target_slot):
-        return []
-    out = [fleet.MOVE_PAST_WARNING]
-    if any(hidden(s) for s in current) and not hidden(target_slot):
-        out.append(fleet.MOVE_HIDDEN_WARNING)
-    return out
 
 
 # ======================================================================= qubes back from a backup
@@ -3935,8 +2619,9 @@ def move_warnings(records: dict, current, target_slot) -> list:
 #: names it, in order. A row the command could not judge has `unreadable`
 #: and the name only.
 RESTORED_FIELDS = (
-    ("held", "Held for review"), ("label", "Its qmcp-id label"),
-    ("badges", "Badges it came back with"), ("role", "Its badges make it"),
+    ("held", "Held for review"), ("label", f"Its {core.ID_FEATURE} label"),
+    ("badges", "Badges it came back with"),
+    ("role", "Its badges make it"), ("held_for", "Held for its network"),
     ("agrees", "Agrees with the records"), ("why", "Where they disagree"),
 )
 RESTORED_UNREAD = ("unreadable", "Restore check")
@@ -3944,10 +2629,10 @@ RESTORED_UNREAD = ("unreadable", "Restore check")
 RESTORED_NOT_SHOWN = {"name": "the qube's own: the pane it is shown in is that qube's"}
 #: A row's `label`, in words.
 LABEL_TEXT = {
-    "none": "none: no label from dom0, so its badges did not come from this install's dom0 "
+    "none": "none: no label from qmcp, so its badges did not come from this install "
             "(badged outside qmcp, or back from an older backup)",
     "another qube's": "another qube's UUID: it came back from a backup, or is a copy of a qube "
-                      "dom0 labelled",
+                      "qmcp labelled",
     "its own": "its own UUID, though it is held: an accept that labelled it and stopped before "
                "lifting the hold, or a hold put on by hand; accepting lifts the hold",
 }
@@ -3955,10 +2640,9 @@ LABEL_TEXT = {
 RECORDS_UNREAD = ("not known: the command could not read the project records, so it judged the "
                   "badges against none; refresh")
 #: A qube that wears the hold and has no row: its label is its own.
-HELD_LABELLED = ("it wears the hold, but its qmcp-id label is its own, so qmcp restored list has "
+HELD_LABELLED = (f"it wears the hold, but its {core.ID_FEATURE} label is its own, so qmcp restored list has "
                  "no row for it: the hold stayed on after an accept, or was put on by hand. "
-                 "Accept restored... lifts it, and its badges stay, but an owner badge the "
-                 "restore check did not record as kept comes off")
+                 "Accept restored... lifts it, and its badges stay")
 
 
 def _restored_shape(row) -> bool:
@@ -3970,6 +2654,7 @@ def _restored_shape(row) -> bool:
     # not known, never "disagrees".
     return (isinstance(row.get("held"), bool) and isinstance(row.get("label"), str)
             and isinstance(row.get("badges"), list) and isinstance(row.get("role"), str)
+            and (row.get("held_for") is None or isinstance(row.get("held_for"), str))
             and (row.get("agrees") is None or isinstance(row.get("agrees"), bool))
             and (row.get("why") is None or isinstance(row.get("why"), list)))
 
@@ -4012,6 +2697,10 @@ def restored_text(key, value) -> Shown:
                    "holds it, and qmcp check fails on it" if value is False else value)
     if key == "label":
         return esc(LABEL_TEXT.get(value, value))
+    if key == "held_for":
+        return esc("no" if value is None else
+                   f"yes: {value}. Accept refuses it until that qube is accepted or rejected; "
+                   f"accepting it releases the qubes held only for it")
     if key == "badges":
         return esc(value if value else "none")
     if key == "agrees":
@@ -4069,36 +2758,28 @@ def review_changed(opened, now) -> str | None:
 def accept_restored_intro(name, rec) -> str:
     """What accepting one qube does, for the form that asks."""
     if not isinstance(rec, dict):
-        return (f"{name} wears the hold, though its qmcp-id label is its own. Accepting lifts "
-                f"the hold, and it keeps its badges, which the rulebook then acts on, but an "
-                f"owner badge the restore check did not record as a restore's comes off.")
-    text = (f"{name} came back from a backup or was copied by hand: its qmcp-id label is not "
+        return (f"{name} wears the hold, though its {core.ID_FEATURE} label is its own. Accepting lifts "
+                f"the hold, and it keeps its badges, which the rulebook then acts on.")
+    text = (f"{name} came back from a backup or was copied by hand: its {core.ID_FEATURE} label is not "
             f"its own UUID. Accepting labels it with its own UUID and lifts the hold, if it is "
             f"held.")
-    owners = []
     if "unreadable" in rec:
         text += " It keeps the badges it came back with"
     else:
-        badges = [str(b) for b in rec.get("badges") or ()]
-        owners = [b for b in badges if b.startswith(birth.OWNER_PREFIX)]
-        rest = [b for b in badges if b not in owners]
-        text += (f" It keeps {'its other badges' if owners else 'the badges it came back with'} "
+        rest = [str(b) for b in rec.get("badges") or ()]
+        text += (f" It keeps the badges it came back with "
                  f"({', '.join(rest) or 'none'}), which make it {rec.get('role')}")
     text += (": from then on the rulebook acts on them, and qmcp check judges them against "
              "the project records.")
-    if owners:
-        text += (f" Its owner badge ({', '.join(owners)}) stays only if the restore check "
-                 f"recorded it a restore whose original is gone; otherwise accepting takes it "
-                 f"off, and only you can remove the qube.")
-    elif "unreadable" in rec:
-        text += (" An owner badge it wears stays only if the restore check recorded it a "
-                 "restore whose original is gone; otherwise accepting takes it off.")
     return text
 
 
 def accept_restored_red(rec) -> str:
     """In red before OK: badges that disagree with the records, or that the
     command could not judge against them."""
+    if isinstance(rec, dict) and rec.get("held_for"):
+        return (f"It is held for its network: {rec['held_for']}. The command refuses to accept "
+                f"it until that qube is accepted or rejected; accepting that one releases it.")
     if not isinstance(rec, dict) or "unreadable" in rec or rec.get("agrees") is True:
         return ""
     if rec.get("agrees") is None:
@@ -4110,16 +2791,18 @@ def accept_restored_red(rec) -> str:
 
 
 def reject_restored_intro(name) -> str:
-    return (f"Takes every qmcp badge off {name}: ai-managed, qmcp-guarded, ai-dump and each "
-            f"qmcp- badge, the ones the rulebook routes on first and the hold last, and its qmcp "
-            f"label is removed. It leaves AI space and any project. The qube and its data stay.")
+    return (f"Takes every qmcp badge off {name} but {core.GUARDED}, which it keeps: {core.UMBRELLA}, "
+            f"{projects.DROP_BOX} and each qmcp- badge, the ones the rulebook routes on first and the hold "
+            f"last; its qmcp label is removed. It leaves AI space and "
+            f"any project; {core.GUARDED} only keeps AI space out of it. The qube and its data "
+            f"stay.")
 
 
 def reject_restored_red(name, rec) -> str:
     worn = rec.get("badges") if isinstance(rec, dict) and "unreadable" not in rec else None
-    return (f"Every qmcp badge comes off {name}" + (f": {', '.join(str(b) for b in worn)}"
-                                                    if worn else "")
-            + ". It is out of AI space and every project afterwards.")
+    return (f"Every qmcp badge but {core.GUARDED} comes off {name}"
+            + (f": {', '.join(str(b) for b in worn)}" if worn else "")
+            + f". It is out of AI space and every project afterwards, and keeps {core.GUARDED}.")
 
 
 def accept_all_intro(rows) -> str:
@@ -4127,12 +2810,9 @@ def accept_all_intro(rows) -> str:
     lines (the form shows it through `esc_lines`)."""
     lines = ["Accepts exactly the qubes below, by name (qmcp restored accept QUBE...): each is "
              "labelled with its own UUID, its hold comes off, and it keeps the badges it came "
-             "back with, which the rulebook then acts on; an owner badge the restore check did "
-             "not record as a restore's comes off. It is the last step after a "
-             "reinstall (restore everything, install qubes-mcp, qmcp import, then this; in "
-             "anonymous mode, install.sh --anonymous after it). A "
-             "qube the gate holds after this window last read is not in the list and stays held "
-             "until you look at it.",
+             "back with, which the rulebook then acts on. A "
+             "qube the restore check holds after this window last read is not in the list and "
+             "stays held until you look at it.",
              "Held now, as this window last read it:"]
     lines += [f"- {r['name']}: {r.get('role')} "
               f"({', '.join(str(b) for b in r.get('badges') or ()) or 'no badges'})"
@@ -4156,13 +2836,6 @@ def accept_all_red(rows) -> str:
                       "check fails on them:"] + lines)
 
 
-def accept_all_refusal(rows) -> str | None:
-    # A row that does not read may be held: never "nothing is held" over it.
-    if any(isinstance(r, dict) and "unreadable" in r for r in rows or ()):
-        return "a restored qube cannot be read now, so what is held is not known; refresh"
-    return None if held_rows(rows) else "nothing is held"
-
-
 def held_names(rows) -> list:
     """What an Accept all form is opened on, and asked again at OK."""
     return sorted(r["name"] for r in held_rows(rows))
@@ -4179,189 +2852,25 @@ def held_changed(opened, rows) -> str | None:
     """Why an Accept all form opened on the held qubes' rows `opened`
     (`held_state`) may no longer run, or None: none is held now, or another
     set is, or a row the form showed reads differently now."""
-    why = accept_all_refusal(rows)
-    if why:
-        return why
     if held_state(rows) != opened:
         return ("the qubes held changed since this form opened: look at them again, and open "
                 "the form again")
     return None
 
 
-# ======================================================================= the in-qube services
-
-#: The classes with a root of their own, which a prepare writes into.
-OWN_ROOT = inqube.OWN_ROOT
-#: The power states `list` gives when it could not read one: the command
-#: reads it again, so the form refuses nothing for it.
-POWER_UNREAD = ("NA", "unknown")
-PREPARE_INTRO = (
-    "Writes qmcp's two in-qube services, qmcp.RunInAIManaged and qmcp.CopyToAIManaged, into a "
-    "TemplateVM or a StandaloneVM as root, and labels it with their version (the feature "
-    "qmcp-services), which qmcp check reads. The hub's and the leads' commands and copies run "
-    "inside a qube through them: an AppVM takes them from its template, a StandaloneVM carries "
-    "its own. A halted qube is started for this and shut down again after; a running one keeps "
-    "running, and the qubes built on a template see the change once it has shut down and they "
-    "start again. dom0 reads nothing back from the qube but whether the write succeeded. After "
-    "qmcp is upgraded, a timer brings a prepared qube up to date while it runs.")
-
-
-def _prepare_why(row) -> str | None:
-    """Why the command refuses to prepare the qube of `row` (`inqube.prepare`),
-    as far as its `list` row shows it, in the command's order and words."""
-    if unread_row(row):
-        return "cannot be read now; refresh"
-    klass = row.get("klass")
-    if klass not in OWN_ROOT:
-        return f"is a {klass}, which takes its root from its template: prepare the template instead"
-    tags = set(row.get("badges") or ())
-    if tags & {projects.BLOCKED, projects.STOPPED}:
-        return ("was stopped by the anonymity gate, and preparing it would start it: clear it "
-                "first (qmcp project unblock)")
-    if core.QUARANTINE in tags:
-        return "is held for your review: accept or reject it first (qmcp restored)"
-    power = row.get("power")
-    if isinstance(power, str) and power not in ("Running", "Halted") + POWER_UNREAD:
-        return f"is {power}: prepare it while it runs or is halted"
-    return None
-
-
-def prepare_refusal(row) -> str | None:
-    if not isinstance(row, dict):
-        return "choose a TemplateVM or a StandaloneVM"
-    why = _prepare_why(row)
-    return None if why is None else f"'{row.get('name')}' {why}"
-
-
-def prepare_choices(fleet_rows) -> list:
-    """Every TemplateVM and StandaloneVM (`list --all`), in AI space or not:
-    the templates a lead is best made from are outside it, so the tree has no
-    row for them."""
-    return sorted(r["name"] for r in fleet_rows or () if isinstance(r, dict)
-                  and isinstance(r.get("name"), str) and r.get("klass") in OWN_ROOT)
-
-
-def prepare_text(row) -> str:
-    """A qube as the prepare list shows it: its class, where it is, its power,
-    and why the command will refuse it, when the list shows why."""
-    where = "in AI space" if row.get("state") is not None else "outside AI space"
-    why = _prepare_why(row)
-    return (f"{row['name']} ({row.get('klass')}, {where}, {row.get('power') or 'power not read'}"
-            + (f"; cannot be prepared: {why})" if why else ")"))
-
-
-def prepare_power(row) -> str:
-    """What a prepare or a package install does to the qube's power, as its
-    row shows it: both start a halted qube for the write and shut it down
-    again after, and leave a running one running."""
-    if not isinstance(row, dict):
-        return ""
-    name, power = row.get("name"), row.get("power")
-    if power == "Halted":
-        return f"{name} is halted: the command starts it for this and shuts it down again after."
-    if power == "Running":
-        return f"{name} is running: it keeps running."
-    if power in POWER_UNREAD:
-        return (f"whether {name} runs cannot be read now: the command reads it again, and starts "
-                f"it for this if it is halted.")
-    return ""
-
-
-# ======================================================================= packages into a template
-
-INSTALL_INTRO = (
-    "Installs the packages you name, and what they depend on, into this TemplateVM as root, "
-    "with its own package manager (apt-get, dnf or pacman, which the command finds by a probe), "
-    "from the repositories the template already trusts, through its update proxy. Recommended "
-    "and weak dependencies stay out; an install that would remove an installed package is "
-    "refused, though one may be upgraded when a new one needs it (and on Arch, -Su replaces "
-    "what the repositories say). Each name must be a "
-    "package's exact "
-    "name: inside the template, every name is first checked against its repositories, so that "
-    "no pattern, version, group or provided name is widened into other packages, and one name "
-    "that fails refuses the whole install before anything is installed. On Arch the install "
-    "also upgrades the whole template (pacman -Sy, then -Su with the names), as Qubes' own "
-    "updater does. The install scripts of each package and each dependency run as root, and a "
-    "package can itself add a repository or download more software when it is installed (one "
-    "that configures repositories, such as Fedora's fedora-workstation-repositories, or an "
-    "-installer package, such as Debian's ttf-mscorefonts-installer): read the names. A halted "
-    "template is started for this and shut "
-    "down again after; a running one keeps running, and the qubes built on it get the packages "
-    "once it has shut down and they start again. dom0 decides on the install's exit status "
-    "alone, and the report ends with the last lines the package manager wrote, escaped. It may "
-    "take many minutes: the window waits for it, and makes no other change until it ends. "
-    f"After {inqube.INSTALL_TIMEOUT_S // 60} minutes the command stops waiting and reports a "
-    "failed step: a template it started is shut down, which stops the install part-way; in one "
-    "that was already running, the install may still be running, or may have stopped "
-    "part-way.")
-
-
-def _install_why(row) -> str | None:
-    """Why the command refuses to install into the qube of `row`
-    (`inqube.install_refusal`, then its power), as far as its `list` row shows
-    it, in the command's order and words."""
-    if unread_row(row):
-        return "cannot be read now; refresh"
-    klass = row.get("klass")
-    if klass != "TemplateVM":
-        return (f"is a {klass}: packages go into a TemplateVM, whose qubes take its root at every "
-                f"start")
-    if row.get("state") is None:
-        return "is not in AI space: qmcp installs packages only in AI space's templates"
-    tags = set(row.get("badges") or ())
-    if tags & {projects.BLOCKED, projects.STOPPED}:
-        return ("was stopped by the anonymity gate, and an install would start it: clear it "
-                "first (qmcp project unblock)")
-    if core.QUARANTINE in tags:
-        return "is held for your review: accept or reject it first (qmcp restored)"
-    if projects.HUBBLIND in tags:
-        return "is a hidden project's qube"
-    if tags & {core.OPEN, core.OPEN_FW}:
-        return f"is open to the hub: seal it first (qmcp seal {row.get('name')})"
-    power = row.get("power")
-    if isinstance(power, str) and power not in ("Running", "Halted") + POWER_UNREAD:
-        return f"is {power}: install while it runs or is halted"
-    return None
-
-
-def install_refusal(row) -> str | None:
-    """Why the command refuses an install into the qube of `row`, or None."""
-    if not isinstance(row, dict):
-        return "choose a TemplateVM in AI space"
-    why = _install_why(row)
-    return None if why is None else f"'{row.get('name')}' {why}"
-
-
 # ======================================================================= the audit log's modes and gauge
 
-#: How the Settings tab says the install's audit mode (`install.sh --audit-log`).
+#: How the Settings tab says the install's audit mode (/etc/qmcp/audit-mode).
 AUDIT_MODE_TEXT = {
-    "disk": "disk: /var/log/qmcp-audit.log, rotated daily, rotated files removed by age "
-            "(install.sh --audit-log ram or none changes it)",
-    "ram": "ram: the lines go to a chain under /run/qmcp/audit, gone at shutdown (install.sh "
-           "--audit-log changes it)",
-    "none": "none: no qmcp audit line is written, of any call (install.sh --audit-log changes "
+    "disk": f"disk: {audit.LOG_PATH}, rotated daily, rotated files removed by age "
+            f"(/etc/qmcp/audit-mode changes it)",
+    "ram": "ram: the lines go to the RAM log under /run/qmcp/audit, gone at shutdown "
+           "(/etc/qmcp/audit-mode changes it)",
+    "none": "none: no qmcp audit line is written, of any call (/etc/qmcp/audit-mode changes "
             "it)",
 }
 AUDIT_MODE_UNREAD = ("not known: /etc/qmcp/audit-mode does not read, so every line goes to RAM "
                      "until it does (qmcp check fails)")
-#: A project's audit modes, as `qmcp project audit` takes them.
-AUDIT_MODES = projects.AUDIT_MODES
-#: How a project's record says where its lines go.
-PROJECT_AUDIT_TEXT = {
-    "disk": "disk (with the install's: the audit log)",
-    "ram": "ram: its own chain under /run/qmcp/audit, gone at shutdown",
-    "off": "off: none of its lines is written",
-}
-#: The plain warning a switch away from disk carries, in the command's words.
-AUDIT_LEAVES_DISK = fleet.AUDIT_LEAVES_DISK
-AUDIT_FORM_INTRO = (
-    "Where this project's audit lines go from now: its lead's calls, the hub's calls into its "
-    "qubes, and your commands on it. disk is the install's log; ram is a chain of its own "
-    "under /run, gone at shutdown; off writes none. The install's own mode is the floor: a "
-    "line goes to the more private of the two. The switch itself leaves one line on the "
-    "install's log naming the slot, not the label. dom0's journal keeps every qrexec call "
-    "whatever the mode: qmcp check says how to keep it in RAM.")
 
 
 def keep_days_field(value) -> str:
@@ -4382,18 +2891,13 @@ def keep_days_text(value) -> str:
             "(qmcp check fails)")
 
 
-def audit_form_warning(old, new) -> str | None:
-    """The red text of a switch away from disk, else None."""
-    return AUDIT_LEAVES_DISK if old == "disk" and new != "disk" else None
-
-
 #: Every field of `audit status --json`, as the gauge names it.
 AUDIT_STATUS_FIELDS = (
     ("mode", "Install mode"), ("keep_days", "Keep rotated logs"), ("log", "Log"),
-    ("log_bytes", "Log size"), ("rotated", "Rotated logs"), ("ram", "Chains in RAM"),
-    ("free_bytes", "Free under the log"), ("floor_bytes", "Floor"),
+    ("log_bytes", "Log size"), ("rotated", "Rotated logs"), ("ram", "RAM log"),
+    ("free_bytes", "Free under the log"),
     ("principals", "Principals"), ("needed_bytes", "A full budget for that long needs"),
-    ("budgets", "Budget used this day (24 h of uptime)"),
+    ("budgets", "Budget used this day (24 h of qmcp-mgmt's uptime)"),
 )
 
 
@@ -4402,32 +2906,19 @@ def _mib(n) -> str:
         f"{n / 1024 ** 2:.1f} MiB"
 
 
-def rotate_refusal(status) -> str | None:
-    """Why `qmcp audit rotate` refuses, from `audit status --json` as read, in
-    its words (`cli.cmd_audit`): mode none, or a mode that does not read. None
-    when the status was not read: the command judges it."""
-    if not isinstance(status, dict):
-        return None
-    if status.get("mode") is None:
-        return "the install's audit mode cannot be read; nothing was rotated"
-    if status.get("mode") == "none":
-        return "the install keeps no audit log (mode none); nothing was rotated"
-    return None
-
-
 def rotate_intro(status) -> str:
-    """What Rotate does, for the form that asks: the install's chain, as the
+    """What Rotate does, for the form that asks: the install's log, as the
     mode puts it."""
     mode = status.get("mode") if isinstance(status, dict) else None
-    where = ("the install's RAM chain under /run/qmcp/audit (install mode ram)" if mode == "ram"
+    where = ("the install's RAM log under /run/qmcp/audit (install mode ram)" if mode == "ram"
              else "the install's audit log")
-    return (f"Moves {where} aside and starts a new one anchored on the old head hash. "
-            f"A project's own RAM chain is rotated by the hourly timer, not here.")
+    return (f"Moves {where} aside and starts a new one, whose first line names the file it "
+            f"continues.")
 
 
 def audit_gauge(doc) -> list:
     """(heading, text, fraction or None) per row of the Audit tab's gauge:
-    the log and its files, the free space against the floor, and each
+    the log and its files, the free space under it, and each
     principal's budget today. `doc` None: never read, and it says so, never
     a size it did not read. A fraction is how full a bar is (0..1)."""
     if not isinstance(doc, dict):
@@ -4444,15 +2935,10 @@ def audit_gauge(doc) -> list:
     if ram:
         rows.append(("Chains in RAM", ", ".join(f"{r.get('name')} {_mib(r.get('bytes'))}"
                                                 for r in ram if isinstance(r, dict)), None))
-    free, floor = doc.get("free_bytes"), doc.get("floor_bytes")
-    if isinstance(free, int) and isinstance(floor, int) and free >= 0 and floor > 0:
-        # Full when the floor is reached: the services then refuse every change but a kill.
-        rows.append(("Free under the log",
-                     f"{_mib(free)} free; the services refuse changes below {_mib(floor)}",
-                     min(1.0, floor / free) if free else 1.0))
-    else:
-        rows.append(("Free under the log", "not known: the services refuse changes until it "
-                     "reads", None))
+    free = doc.get("free_bytes")
+    rows.append(("Free under the log",
+                 f"{_mib(free)} free" if isinstance(free, int) and free >= 0 else "not known",
+                 None))
     need = doc.get("needed_bytes")
     if isinstance(need, int):
         rows.append(("A full budget for that long needs",
@@ -4472,56 +2958,32 @@ def audit_gauge(doc) -> list:
     return rows
 
 
-# ======================================================================= settings, export, import
+# ======================================================================= settings
+
+SETUP_INTRO = (
+    f"Once, in a fresh {names.MGMT} (qmcp setup): it writes the hub file, naming this instance's "
+    "hub as the policy file does, the pool cap (the disk all of AI space may hold), the "
+    "private-volume cap (the largest private volume one qube may ask for) and an empty project "
+    "record. The services refuse the hub until it has run. Later changes to the caps go "
+    "through Edit settings.")
 
 SETTINGS_INTRO = (
     "Only what you change is sent (qmcp settings set). The pool cap bounds the disk all of AI "
     "space may hold, and the command refuses one below what AI space uses then. The "
     "private-volume cap bounds the private volume one qube may ask for. Birth egress is the "
-    "network the hub's qubes made from a template are born on when the hub's own network is not "
-    "an enrolled gateway; with none, such a create is refused unless it asks for no network. "
+    "network every qube the hub makes from a template is born on (the hub's own network is "
+    "never used); with none, such a create is refused unless it asks for no network. "
     "Keep-days is how long a rotated audit log is kept before the hourly timer removes it, by "
     "its age, never its size; off keeps every one. The "
-    "hub is fixed at install, the mode is turned on only by install.sh and off only by "
-    "uninstall.sh --purge, and the name prefix is "
-    "/etc/qmcp/name-prefix (default ai-), which this form does not write.")
+    "hub is fixed at install, and the name prefix is "
+    f"/etc/qmcp/name-prefix (default {names.DEFAULT_NAME_PREFIX}), which this form does not "
+    "write.")
 #: The note under the Settings tab's values.
 SETTINGS_NOTE = (
     "Edit settings... changes the pool cap, the private-volume cap, birth egress and how long "
-    "rotated audit logs are kept (qmcp settings set). The hub is fixed at install, and so is "
-    "where the audit log is kept (install.sh --audit-log); the mode is turned on only by install.sh "
-    "and off only by uninstall.sh --purge; the gateway "
-    "registry, /etc/qmcp/gateways.json, changes on the Gateways tab. Export... writes the "
-    "operator files into one file in your dom0 home, which a Qubes backup with dom0 ticked "
-    "carries; after a reinstall, Import... puts them back, and Accept all held... on the Check "
-    "tab lets the restored qubes back in.")
-EXPORT_INTRO = (
-    "Writes the operator files under /etc/qmcp (the hub, the mode, the caps, birth egress, the "
-    "name prefix, the audit log's keep-days and mode, the gateway registry and the project "
-    "records) into one JSON file that only "
-    "you can read. A Qubes backup takes dom0 in as your home directory only, so keep the file "
-    "there and back up with dom0 ticked. Left empty, the file is "
-    "qmcp-export-<UTC time>.json in your dom0 home. The command never writes over a file that "
-    "exists. Not in it: the proposals and the audit chain, which a new install starts afresh. "
-    "Accept or reject every qube held for review first: after a restore every AI qube is held "
-    "alike, and Accept all held... takes one held before the backup with the rest. The command "
-    "names any it finds, and writes the export all the same.")
-IMPORT_INTRO = (
-    "Puts an export's operator files back under /etc/qmcp: the caps, birth egress, the name "
-    "prefix, the audit log's keep-days, the gateway registry and the project records (the "
-    "audit log's mode is the install's: the command only names it when it differs). The "
-    "command refuses an export of "
-    "another hub, or an ordinary one onto an install in anonymous mode, and then changes "
-    "nothing. An export of an install in anonymous mode goes onto a normal install; once the "
-    "qubes are restored and accepted, install.sh --anonymous turns the mode on.")
-IMPORT_RED = (
-    "For a fresh install only: the command refuses if this install has a project, a sink for "
-    "p00 or an enrolled gateway. The order on a reinstalled Qubes: restore everything with "
-    "dom0 ticked, install qubes-mcp with the same hub, import, then accept the restored AI "
-    "qubes with Accept all held... on the Check tab. Until you do, each is held from the gate's "
-    "next pass: no qrexec call reaches it or leaves it (its network is unchanged). With anonymous projects, send your "
-    "templates' updates through the anonymiser again (Global Config) before the import: a "
-    "backup does not carry it, and the gate runs right after the import.")
+    "rotated audit logs are kept (qmcp settings set). The hub is fixed at install; where the "
+    "audit log is kept is /etc/qmcp/audit-mode, which this form does not write. A gateway is enrolled by its "
+    f"{core.USE_TAG} tag, which you set in dom0; the Gateways tab lists them.")
 
 
 def egress_choices(current, gw_rows, fleet_rows=()) -> list:
@@ -4534,7 +2996,7 @@ def egress_choices(current, gw_rows, fleet_rows=()) -> list:
     if current and current not in have:
         now += ", which is not enrolled, so the services do not use it"
     return ([("unchanged", f"unchanged: {now}"),
-             ("none", "none: not set; a create the hub's own network does not place is refused")]
+             ("none", "none: not set; the hub's creates from a template are refused unless offline")]
             + [(n, network_text(n, gw_rows)) for n in have if not held_row(n, fleet_rows)])
 
 
@@ -4543,31 +3005,3 @@ def in_use_text(used) -> str:
     if isinstance(used, int) and not isinstance(used, bool):
         return f"AI space uses {size(used)}, as last read"
     return "what AI space uses could not be read; the command reads it again when it runs"
-
-
-def pool_cap_refusal(text, used) -> str | None:
-    """Why the command refuses a new pool cap, as far as the AI space disk use
-    on show tells it, in its words: one below what AI space uses. The command
-    reads the use again when it runs."""
-    try:
-        cap = fleet.parse_size(text)
-    except Exception:
-        return None
-    if isinstance(used, int) and not isinstance(used, bool) and cap < used:
-        return f"a pool cap of {cap} bytes is below the {used} AI space already uses"
-    return None
-
-
-def import_refusal(records, gw_rows) -> str | None:
-    """Why the command refuses an import, as far as the records on show tell
-    it (`opfiles.plan_import`), in its words: a project, or a sink for p00.
-    An enrolled gateway is the command's to judge, not the form's: a registry
-    that is exactly the export's is accepted, since the records are written
-    last and an import that failed part-way is finished by running it again.
-    The export's hub, mode and registry are the command's to check."""
-    recs = records if isinstance(records, dict) else {}
-    hub_slot = recs.get(projects.HUB_SLOT) if isinstance(recs.get(projects.HUB_SLOT), dict) else {}
-    if set(recs) - {projects.HUB_SLOT} or hub_slot.get("dump"):
-        return ("this install already has projects or gateways: an import is for a fresh "
-                "install, and changes nothing here")
-    return None

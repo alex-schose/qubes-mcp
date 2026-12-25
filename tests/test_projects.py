@@ -1,6 +1,6 @@
-"""Offline suite for projects (M2a): leads, slots and the operator's project commands.
+"""Offline suite for projects: leads, slots and the operator's project commands.
 
-It runs the dom0 library against tests/fakequbes.py, as test_dom0.py does. A
+It runs the library (dom0/qmcp) against tests/fakequbes.py, as test_dom0.py does. A
 lead is a second principal, so every property the hub has is checked again
 from a lead's seat, scoped to its project, and every way a lead could reach
 past its project is tried. Where the library closes a gap the platform leaves
@@ -23,13 +23,27 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "dom0"))
 sys.path.insert(0, str(HERE))
 
-from qmcp import audit, budget, core, fleet, inqube, projects, services  # noqa: E402
+import policyview  # noqa: E402
+from qmcp import audit, budget, core, fleet, names, projects, services  # noqa: E402
 from fakequbes import GiB  # noqa: E402
-from test_dom0 import HUB, Base  # noqa: E402
+from test_dom0 import Base  # noqa: E402
 from qmcp import gateways  # noqa: E402
 
 LEAD = "ai-osint-lead"
 OTHER_LEAD = "ai-other-lead"
+
+def project_findings(vms, records, registry=None) -> list:
+    """`fleet.project_findings` with the check's one tag read per qube: a
+    qube whose tags do not read is left out, as the check leaves it."""
+    vms = list(vms)
+    tags_by = {}
+    for vm in vms:
+        try:
+            tags_by[vm.name] = fleet._tags(vm)
+        except core.Unreadable:
+            pass
+    return fleet.project_findings(vms, {v.name: v for v in vms}, records, registry, tags_by)
+
 
 RECORDS = {
     "version": 1,
@@ -57,13 +71,15 @@ class ProjectBase(Base):
         a.vm(OTHER_LEAD, template=tpl, netvm=None, tags={"ai-managed", "qmcp-lead", "qmcp-lead-p02"})
         a.vm("ai-other-w1", template=tpl, netvm=None, tags={"ai-managed", "qmcp-proj-p02"})
         a.vm("ai-hubq", template=tpl, netvm=router, tags={"ai-managed", "qmcp-proj-p00"})
-        a.vm("osint-dump", template=a.domains["debian-13"], tags={"ai-dump", "qmcp-dump-p01"})
+        # A 2.0 sink: qmcp-mgmt sees it by qmcp-birth (made so, or by migration step 3).
+        a.vm("osint-dump", template=a.domains["debian-13"],
+             tags={"ai-dump", "qmcp-dump-p01", "qmcp-birth", "mcp-ai"})
         self.write_records(RECORDS)
 
     def write_records(self, doc):
         path = pathlib.Path(projects.PROJECTS_PATH)
         path.write_text(json.dumps(doc))
-        os.chmod(path, 0o644)           # as `projects.save` leaves it, whatever the umask
+        os.chmod(path, 0o600)           # as `projects.save` leaves it
 
     def records(self):
         return projects.load()
@@ -110,27 +126,21 @@ class Principal(ProjectBase):
         # read the records: its names are ai-hub-..., and `hub` is never a
         # project's label, so no project's space can hold one of them.
         pathlib.Path(projects.PROJECTS_PATH).write_text("{not json")
-        self.assertEqual(self.lcall("qmcp.ListAIManagedQubes"), core.NOT_AUTHORIZED)
+        # Refused as a read that failed, not as a verdict on who the caller is.
+        self.assertEqual(self.lcall("qmcp.ListAIManagedQubes"), {"ok": False, "error": "read failed"})
         self.assertTrue(self.call("qmcp.ListAIManagedQubes")["ok"])        # the hub still reads
         self.egress("ai-net-router")
         r = self.call("qmcp.SpawnAIManagedQube", {"name": "ai-hub-new", "template": "ai-debian-13"})
         self.assertEqual(r, {"ok": True, "name": "ai-hub-new"})
 
-    def test_the_records_file_is_world_readable(self):
-        # Every lead's call and the gate's timer read it as the services' user.
-        import stat
-        self.addCleanup(os.umask, os.umask(0o077))
-        projects.save(projects.load())
-        self.assertEqual(stat.S_IMODE(os.stat(projects.PROJECTS_PATH).st_mode), 0o644)
-
     def test_records_that_are_not_utf8_refuse_leads_and_fail_check(self):
         # One byte that is not UTF-8 is records that do not read, never a crash:
         # the lead is refused as for any bad file, and check names it.
         pathlib.Path(projects.PROJECTS_PATH).write_bytes(b'{"version": 1, "slots": {}}\xff')
-        self.assertEqual(self.lcall("qmcp.ListAIManagedQubes"), core.NOT_AUTHORIZED)
+        self.assertEqual(self.lcall("qmcp.ListAIManagedQubes"), {"ok": False, "error": "read failed"})
         with self.assertRaisesRegex(projects.ProjectsUnreadable, "not UTF-8"):
             projects.load()
-        f = {x.check: x for x in fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})}
+        f = {x.check: x for x in fleet.check(self.app, policy_run=policyview.offline)}
         self.assertIn("fail", {x.status for x in f.values()})
 
     def test_record_validation(self):
@@ -176,7 +186,6 @@ class Principal(ProjectBase):
         self.lcall("qmcp.SetPropertyAIManaged", {"name": "ai-osint-w1", "property": "memory", "value": 600})
         line = self.audit_lines()[-1]
         self.assertEqual((line["caller"], line["ok"]), (LEAD, True))
-        self.assertTrue(audit.verify()[0])
 
 
 # ======================================================================= what a lead sees
@@ -213,17 +222,16 @@ class LeadReads(ProjectBase):
             self.app.domains.lookups = 0
             r = self.lcall("qmcp.SetPropertyAIManaged", {"name": name, "property": "memory", "value": 5})
             self.assertEqual(r, core.NOT_FOUND, name)
-            # The first call is the lead's own badges, the same for every request.
-            traces[name] = ([c[1:] for c in self.app.calls[1:]], self.app.domains.lookups)
+            # The first three are the lead's own identity, the same for every
+            # request: its UUID, its badges, its UUID again (the same qube).
+            self.assertEqual([c[1] for c in self.app.calls[:3]],
+                             ["admin.vm.property.Get", "admin.vm.tag.List",
+                              "admin.vm.property.Get"], name)
+            traces[name] = ([c[1:] for c in self.app.calls[3:]], self.app.domains.lookups)
         self.assertEqual(len(set(map(repr, traces.values()))), 1, traces)
-        # Before it, the audit's read of the named qube's badges, the same for
-        # every name. None after: a qube out of the caller's reach never
-        # places its refused line. Each read by name is followed by its
-        # balance (`core.tag_read_by_name`).
-        self.assertEqual(traces["no-such-qube"][0], [("admin.vm.tag.List", None),
-                                                     ("admin.vm.tag.List", None),
-                                                     ("admin.vm.tag.Get", "qmcp-proj-p01"),
-                                                     ("admin.vm.tag.Get", "qmcp-proj-p01")])
+        # Then one read by name (`core.tag_read_by_name`), the same for every
+        # name.
+        self.assertEqual(traces["no-such-qube"][0], [("admin.vm.tag.Get", "qmcp-proj-p01")])
 
     def test_references_are_scoped_to_the_project(self):
         r = self.lcall("qmcp.GetPropertyAIManaged", {"name": "ai-osint-w1", "property": "netvm"})
@@ -249,11 +257,8 @@ class LeadReads(ProjectBase):
         self.assertEqual(hub["name_prefix"], "ai-hub-")          # the names its creates must carry
         self.assertEqual(hub["reserved_prefix"], "ai-")          # what a project's names build on
         self.assertNotIn("reserved_prefix", r)                    # a lead proposes nothing
+        self.assertNotIn("birth_egress", r)                       # its networks are its list
         self.assertGreater(hub["ai_managed_bytes_used"], r["ai_managed_bytes_used"])
-
-    def test_no_event_stream_for_leads(self):
-        r = self.lcall("qmcp.AIManagedEvents", {"duration": 1})
-        self.assertEqual(r["error"], "events are not available to leads")
 
 
 # ======================================================================= what a lead does
@@ -278,7 +283,6 @@ class LeadWrites(ProjectBase):
         self.assertIn("operator-only", r["error"])
 
     def test_a_lead_removes_its_workers(self):
-        self.app.domains["ai-osint-w1"].tags.add(f"qmcp-owner_{LEAD}")     # it made it
         self.assertEqual(self.lcall("qmcp.LifecycleAIManaged", {"name": "ai-osint-w1", "action": "remove"}),
                          {"ok": True})
         self.assertNotIn("ai-osint-w1", self.app.domains)
@@ -302,12 +306,6 @@ class LeadWrites(ProjectBase):
         self.assertIn(LEAD, self.app.domains)
         self.assertIn("ai-managed", set(vm.tags.raw()))
 
-    def test_a_lead_does_not_remove_a_member_qmcp_did_not_create(self):
-        # Brought in by the operator (qmcp manage, then project move): no owner badge.
-        r = self.lcall("qmcp.LifecycleAIManaged", {"name": "ai-osint-w1", "action": "remove"})
-        self.assertEqual(r["error"], "removing a qube qmcp did not create takes the operator's approval")
-        self.assertIn("ai-osint-w1", self.app.domains)
-
     def test_a_guarded_member_is_still_guarded(self):
         self.app.domains["ai-osint-w1"].tags.add("qmcp-guarded")
         r = self.lcall("qmcp.LifecycleAIManaged", {"name": "ai-osint-w1", "action": "start"})
@@ -327,18 +325,18 @@ class LeadCreates(ProjectBase):
             r = self.spawn(name=name)
             self.assertFalse(r["ok"], name)
             self.assertEqual(self.app.domains.lookups, 0, name)
-            # The lead's own badges, and the audit's read of the template's
-            # badges before the call (the key a spawn acts on), balanced by a
-            # second read. After it, the line is placed by its caller alone:
-            # refused before the template was judged, its line follows no qube
-            # it names. The same for every name, and none is a lookup.
-            self.assertEqual([c[1] for c in self.app.calls], ["admin.vm.tag.List"] * 3, name)
+            # The lead's own identity (its UUID around its badges), and
+            # nothing more: the name is refused on its shape. The same for
+            # every name, and none is a lookup.
+            self.assertEqual([c[1] for c in self.app.calls],
+                             ["admin.vm.property.Get", "admin.vm.tag.List",
+                              "admin.vm.property.Get"], name)
 
     def test_spawn_joins_the_project_on_its_default_network(self):
         r = self.spawn()
         self.assertEqual(r, {"ok": True, "name": "ai-osint-w3"})
         self.assertEqual(self.tags("ai-osint-w3"),
-                         {"ai-managed", "qmcp-proj-p01", f"qmcp-owner_{LEAD}"})
+                         {"ai-managed", "mcp-ai", "qmcp-proj-p01"})
         vm = self.app.domains["ai-osint-w3"]
         self.assertEqual(vm.netvm.name, "ai-net-router")          # never the lead's own network
         self.assertIsNone(vm.default_dispvm)
@@ -387,7 +385,7 @@ class LeadCreates(ProjectBase):
         src.tags.add("qmcp-dump-p05")
         r = self.lcall("qmcp.CloneAIManagedQube", {"source": "ai-osint-w1", "name": "ai-osint-c1"})
         self.assertEqual(r, {"ok": True, "name": "ai-osint-c1"})
-        self.assertEqual(self.tags("ai-osint-c1"), {"ai-managed", "qmcp-proj-p01", f"qmcp-owner_{LEAD}"})
+        self.assertEqual(self.tags("ai-osint-c1"), {"ai-managed", "mcp-ai", "qmcp-proj-p01"})
         self.assertEqual(self.app.domains["ai-osint-c1"].netvm.name, "ai-net-router")
 
     def test_clone_refusals(self):
@@ -401,12 +399,12 @@ class LeadCreates(ProjectBase):
     def test_disposables(self):
         r = self.lcall("qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm"})
         self.assertTrue(r["ok"], r)
-        self.assertEqual(self.tags(r["name"]), {"ai-managed", "qmcp-proj-p01", f"qmcp-owner_{LEAD}"})
+        self.assertEqual(self.tags(r["name"]), {"ai-managed", "mcp-ai", "qmcp-proj-p01"})
         r = self.lcall("qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm-g"})
         self.assertEqual(r["error"], "template is not on this project's approved list")
-        r = self.spawn(name="ai-osint-d1", klass="DispVM", template="ai-dvm")
+        r = self.lcall("qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm", "keep": True})
         self.assertTrue(r["ok"], r)
-        self.assertIn("qmcp-proj-p01", self.tags("ai-osint-d1"))
+        self.assertIn("qmcp-proj-p01", self.tags(r["name"]))
 
     def test_a_disposable_template_on_another_network_is_refused(self):
         self.app.domains["ai-dvm"]._props["netvm"] = self.app.domains["ai-gw-unbadged"]
@@ -448,87 +446,88 @@ class HubWithProjects(ProjectBase):
         # Project content never joins p00's dialog-free copies by a clone.
         r = self.call("qmcp.CloneAIManagedQube", {"source": LEAD, "name": "ai-hub-lead-copy"})
         self.assertTrue(r["ok"], r)
-        self.assertEqual(self.tags("ai-hub-lead-copy"), {"ai-managed", f"qmcp-owner_{HUB}"})
+        self.assertEqual(self.tags("ai-hub-lead-copy"), {"ai-managed", "mcp-ai"})
 
     def test_the_hub_operates_projects_but_does_not_remove_a_lead(self):
         r = self.call("qmcp.LifecycleAIManaged", {"name": LEAD, "action": "remove"})
         self.assertEqual(r["error"], "removing a lead takes the operator's approval")
         self.assertIn(LEAD, self.app.domains)
         self.assertEqual(self.call("qmcp.LifecycleAIManaged", {"name": LEAD, "action": "kill"}), {"ok": True})
-        # The lead's refusal comes first, whatever its owner badge.
-        self.app.domains[LEAD].tags.add("qmcp-owner_dom0")
-        r = self.call("qmcp.LifecycleAIManaged", {"name": LEAD, "action": "remove"})
-        self.assertEqual(r["error"], "removing a lead takes the operator's approval")
-        self.app.domains["ai-osint-w1"].tags.add(f"qmcp-owner_{LEAD}")
         self.assertEqual(self.call("qmcp.LifecycleAIManaged", {"name": "ai-osint-w1", "action": "remove"}),
                          {"ok": True})
         r = self.call("qmcp.SetPropertyAIManaged", {"name": LEAD, "property": "netvm", "value": None})
         self.assertEqual(r, {"ok": True})                       # disconnecting stays allowed
 
+    def test_remove_refuses_a_lead_badge_alone_and_a_model_qube(self):
+        # A qube wearing only a slot's lead badge (no qmcp-lead), and an
+        # un-guarded model qube: both operable, neither removable by AI.
+        for name, extra, want in (("ai-osint-w1", {projects.lead_badge("p01")}, "removing a lead"),
+                                  ("ai-osint-w1", {projects.model_badge("p02")}, "removing a model qube")):
+            with self.subTest(extra=extra):
+                vm = self.app.domains[name]
+                for tag in extra:
+                    vm.tags.add(tag)
+                r = self.call("qmcp.LifecycleAIManaged", {"name": name, "action": "remove"})
+                self.assertFalse(r["ok"], r)
+                self.assertTrue(r["error"].startswith(want), r)
+                self.assertIn(name, self.app.domains)
+                for tag in extra:
+                    vm.tags.discard(tag)
+
 
 # ======================================================================= the operator's commands
 
-class HiddenProjectDisk(ProjectBase):
-    """The hub's disk figure and its creates count a hidden project at its quota,
-    so neither tells the hub what the hidden project holds."""
+class LegacyRecords(ProjectBase):
+    """A record a 1.x install wrote for an anonymous or hidden project, both
+    gone, or with a project's own audit mode, still loads: those keys are read
+    and dropped, and nothing else is let through with them."""
 
-    def setUp(self):
-        super().setUp()
+    def test_a_1x_record_loads_and_its_anonymity_keys_are_dropped(self):
         rec = json.loads(json.dumps(RECORDS))
-        rec["slots"]["p03"] = {"label": "x7k2m9qa", "lead": None, "templates": ["ai-debian-13"],
-                               "networks": [None], "quota": 10 * GiB, "dump": None,
-                               "anonymous": True, "hidden": True}
+        rec["slots"]["p01"].update({"anonymous": True, "hidden": True, "note": "x"})
         self.write_records(rec)
-        self.real = budget.persistent_sum(self.app)          # no hidden member yet
+        p = projects.find(self.records(), "osint")
+        self.assertEqual((p.slot, p.lead), ("p01", LEAD))
+        projects.save(self.records())
+        saved = json.loads(pathlib.Path(projects.PROJECTS_PATH).read_text())["slots"]["p01"]
+        self.assertFalse(set(saved) & projects.LEGACY_KEYS, saved)
 
-    def hidden_member(self, name, hubblind=True):
-        tags = {"ai-managed", "qmcp-proj-p03", "qmcp-anon"} | ({"qmcp-hubblind"} if hubblind else set())
-        self.app.vm(name, template=self.app.domains["ai-debian-13"], netvm=None, tags=tags)
+    def test_a_12_record_with_a_project_audit_mode_loads_and_drops_it(self):
+        """1.2 kept a project's own audit mode in its record; an install has
+        one mode now, so the key is read and dropped, whatever it held."""
+        rec = json.loads(json.dumps(RECORDS))
+        rec["slots"]["p01"]["audit"] = "ram"
+        self.write_records(rec)
+        p = projects.find(self.records(), "osint")
+        self.assertFalse(hasattr(p, "audit"))
+        projects.save(self.records())
+        saved = json.loads(pathlib.Path(projects.PROJECTS_PATH).read_text())["slots"]["p01"]
+        self.assertNotIn("audit", saved)
 
-    def hub_used(self):
-        r = self.call("qmcp.GetPoolStats")
-        self.assertTrue(r["ok"], r)
-        return r["ai_managed_bytes_used"]
+    def test_check_fails_while_a_record_asks_off_disk_and_the_install_writes_disk(self):
+        rec = json.loads(json.dumps(RECORDS))
+        rec["slots"]["p01"]["audit"] = "off"
+        self.write_records(rec)
 
-    def hub_spawn(self, name="ai-hub-new"):
-        self.egress("ai-net-router")
-        return self.call("qmcp.SpawnAIManagedQube", {"name": name, "template": "ai-debian-13"})
+        def item():
+            return [(f.status, f.detail) for f in fleet.check(self.app)
+                    if f.check == "project audit"]
+        [(status, detail)] = item()                     # no mode file: disk
+        self.assertEqual(status, "fail")
+        self.assertIn("p01 (osint)", detail)
+        self.assertIn("own instance with audit mode ram", detail)
+        pathlib.Path(audit.MODE_PATH).write_text("ram\n")
+        self.assertEqual(item()[0][0], "pass")
+        pathlib.Path(audit.MODE_PATH).write_text("disk\n")
+        projects.save(self.records())                   # accepting disk: a save drops the key
+        self.assertEqual(item(), [])
 
-    def test_the_hub_s_figure_does_not_move_with_the_hidden_project(self):
-        self.assertEqual(self.hub_used(), self.real + 10 * GiB)
-        self.hidden_member("ai-x7k2m9qa-w1")
-        self.hidden_member("ai-x7k2m9qa-w2", hubblind=False)     # lost its badge: still the slot's
-        self.assertEqual(budget.persistent_sum(self.app), self.real + 4 * GiB)
-        self.assertEqual(self.hub_used(), self.real + 10 * GiB)
-
-    def test_the_hub_s_creates_are_judged_on_the_same_figure(self):
-        (self.tmp / "pool-cap").write_text(str(self.real + 5 * GiB))
-        r = self.hub_spawn()                     # the real sum has room; the hub's figure has not
-        self.assertEqual(r["error"], budget.ERR_CAP_EXCEEDED)
-        self.assertNotIn("ai-hub-new", self.app.domains)
-        (self.tmp / "pool-cap").write_text(str(self.real + 12 * GiB))
-        self.assertEqual(self.hub_spawn(), {"ok": True, "name": "ai-hub-new"})
-
-    def test_a_lead_is_judged_on_the_real_sum(self):
-        (self.tmp / "pool-cap").write_text(str(self.real + 5 * GiB))
-        r = self.lcall("qmcp.SpawnAIManagedQube", {"name": "ai-osint-w3", "template": "ai-debian-13"})
-        self.assertEqual(r, {"ok": True, "name": "ai-osint-w3"})
-
-    def test_the_real_sum_still_gates_the_hub(self):
-        # Over its quota (only the operator can do that): the hub's figure
-        # under-counts, the real sum still refuses.
-        for i in range(6):
-            self.hidden_member(f"ai-x7k2m9qa-w{i}")
-        (self.tmp / "pool-cap").write_text(str(self.real + 13 * GiB))
-        self.assertEqual(self.hub_spawn()["error"], budget.ERR_CAP_EXCEEDED)
-
-    def test_without_the_records_the_hub_gets_no_figure(self):
-        pathlib.Path(projects.PROJECTS_PATH).write_text("{not json")
-        r = self.call("qmcp.GetPoolStats")
-        self.assertTrue(r["ok"], r)
-        for k in ("ai_managed_bytes_used", "ai_managed_bytes_cap", "ai_managed_bytes_headroom", "projects"):
-            self.assertIsNone(r[k], k)
-        self.assertEqual(self.hub_spawn(), {"ok": True, "name": "ai-hub-new"})
+    def test_an_unknown_key_beside_them_still_fails(self):
+        rec = json.loads(json.dumps(RECORDS))
+        rec["slots"]["p01"].update({"anonymous": True, "tier": "full"})
+        self.write_records(rec)
+        with self.assertRaises(projects.ProjectsUnreadable):
+            projects.load()
 
 
 class Operator(ProjectBase):
@@ -543,7 +542,7 @@ class Operator(ProjectBase):
                          ("p03", "ai-res-lead", ("ai-debian-13", "ai-dvm"), ("ai-net-router", None),
                           40 * GiB, "res-dump"))
         self.assertEqual(self.tags("ai-res-lead"),
-                         {"ai-managed", "qmcp-lead", "qmcp-lead-p03", "qmcp-owner_dom0"})
+                         {"ai-managed", "mcp-ai", "qmcp-lead", "qmcp-lead-p03"})
         lead = self.app.domains["ai-res-lead"]
         self.assertEqual(lead.netvm.name, "ai-net-router")
         self.assertIsNone(lead.default_dispvm)
@@ -553,17 +552,52 @@ class Operator(ProjectBase):
                  "action=accept specialtarget=dns", "action=drop"]
         self.assertEqual(lead.__dict__["_firewall"], rules)
         self.assertEqual((p.model, list(p.lead_firewall)), ("api.anthropic.com:443", rules))
-        self.assertEqual(self.tags("res-dump"), {"ai-dump", "qmcp-dump-p03"})
+        self.assertEqual(self.tags("res-dump"), {"ai-dump", "mcp-ai", "qmcp-dump-p03"})
         self.assertIsNone(self.app.domains["res-dump"].netvm)
         # The new lead is a principal at once.
         self.assertTrue(self.lcall("qmcp.ListAIManagedQubes", lead="ai-res-lead")["ok"])
 
-    def test_a_lead_on_a_template_outside_ai_space(self):
-        # The hub cannot edit the lead's root; the list holds only AI space.
-        fleet.create_project(self.app, "safe", "template", "debian-13", templates=["ai-debian-13"],
-                             networks=["none"], quota="5G", lead_netvm="none")
-        self.assertEqual(self.app.domains["ai-safe-lead"].template.name, "debian-13")
-        self.assertEqual(projects.find(self.records(), "safe").templates, ("ai-debian-13",))
+    def test_a_lead_is_built_only_on_a_template_in_ai_space(self):
+        # The control: one in AI space.
+        fleet.create_project(self.app, "safe", "template", "ai-debian-13", networks=["none"],
+                             quota="5G", lead_netvm="none")
+        self.assertEqual(self.app.domains["ai-safe-lead"].template.name, "ai-debian-13")
+        # The operator's template outside it, tagged qmcp-use or not: refused
+        # before anything is made, with the way to bring one in.
+        for tagged in (False, True):
+            if tagged:
+                self.app.domains["debian-13"].tags.add(core.USE_TAG)
+            with self.subTest(tagged=tagged), self.assertRaises(fleet.ProjectError) as cm:
+                fleet.create_project(self.app, "out", "template", "debian-13",
+                                     templates=["ai-debian-13"], networks=["none"], quota="5G",
+                                     lead_netvm="none")
+            self.assertIn("adopt the clone and qmcp guard it", str(cm.exception))
+            self.assertNotIn("ai-out-lead", self.app.domains._vms)
+            self.assertIsNone(projects.find(self.records(), "out"))
+
+    def test_a_template_given_for_use_is_never_approved(self):
+        # qmcp-use enrolls gateways only: a TemplateVM wearing it (1.2 lent
+        # one to AI space) is refused as an approved template...
+        self.app.domains["debian-13"].tags.add(core.USE_TAG)
+        for names_ in (["debian-13"], ["ai-debian-13", "debian-13"]):
+            with self.assertRaises(fleet.ProjectError) as cm:
+                fleet.edit_project(self.app, "osint", names_, None, None)
+            self.assertIn("not a template or disposable template in AI space", str(cm.exception))
+        self.assertNotIn("debian-13", projects.find(self.records(), "osint").templates)
+        self.assertNotIn("approved templates", CheckProjects.findings(self))
+        # ...and a record a 1.2 install carries over that still names one
+        # loads, is warned about, and spawns nothing from it.
+        recs = projects.load()
+        p = projects.by_label(recs, "osint")
+        p.templates = tuple(p.templates) + ("debian-13",)
+        projects.save(recs)
+        found = CheckProjects.findings(self)["approved templates"]
+        self.assertEqual(found.status, "warn")
+        self.assertIn("debian-13", found.detail)
+        r = self.lcall("qmcp.SpawnAIManagedQube", {"name": "ai-osint-u1", "template": "debian-13",
+                                                   "netvm": None})
+        self.assertFalse(r["ok"], r)
+        self.assertNotIn("ai-osint-u1", self.app.domains._vms)
 
     def test_create_by_promoting_or_cloning(self):
         # A promoted lead keeps its network, so it needs its model endpoint.
@@ -579,10 +613,12 @@ class Operator(ProjectBase):
         self.assertEqual(self.app.domains["ai-hubq"].__dict__["_firewall"][0],
                          "action=accept dsthost=api.example.org proto=tcp dstports=8443-8443")
         self.assertEqual(projects.find(self.records(), "prom").templates, ("ai-debian-13",))
-        fleet.create_project(self.app, "clo", "clone", "ai-work", networks=["none"], quota=10 * GiB,
-                             lead_netvm="none")
+        out = fleet.create_project(self.app, "clo", "clone", "ai-work", networks=["none"],
+                                   quota=10 * GiB, lead_netvm="none")
+        self.assertIn("ai-clo-lead is a copy of ai-work; not copied, left at its default: "
+                      "the operator's tags", str(out))
         self.assertEqual(self.tags("ai-clo-lead"),
-                         {"ai-managed", "qmcp-lead", "qmcp-lead-p04", "qmcp-owner_dom0", "operator-note"})
+                         {"ai-managed", "mcp-ai", "qmcp-lead", "qmcp-lead-p04"})  # none of the operator's
         self.assertIsNone(self.app.domains["ai-clo-lead"].netvm)
 
     def test_create_refusals(self):
@@ -593,9 +629,9 @@ class Operator(ProjectBase):
         for kwargs, why in [
             (dict(label="osint"), "taken"),
             (dict(label="Big"), "lowercase"),
-            (dict(label="ai", dump=True), "inside"),
+            (dict(label="ai-"[:-1], dump=True), "inside"),
             (dict(origin="ai-work"), "not a TemplateVM"),
-            (dict(origin="debian-13"), "at least one approved template in AI space"),
+            (dict(origin="debian-13"), "no TemplateVM named 'debian-13' in AI space"),
             (dict(networks=["ai-work"]), "not an enrolled gateway"),
             (dict(networks=["ai-gw-unbadged"]), "not an enrolled gateway"),
             (dict(lead_netvm="ai-net-router"), "needs its model endpoint"),
@@ -618,9 +654,17 @@ class Operator(ProjectBase):
         self.assertEqual(sorted(self.records()), ["p00", "p01", "p02"])
 
     def test_a_slot_with_leftover_badges_is_not_reused(self):
+        # The slot is skipped, never reused, and its badge stays where it is;
+        # with no clean slot left the create says how to finish it.
         self.app.domains["personal"].tags.add("qmcp-proj-p03")
-        with self.assertRaises(fleet.RoleError) as cm:
-            fleet.create_project(self.app, "new", "template", "ai-debian-13", networks=["none"], quota="1G")
+        fleet.create_project(self.app, "new", "template", "ai-debian-13", networks=["none"],
+                             quota="1G")
+        self.assertNotEqual(projects.find(self.records(), "new").slot, "p03")
+        self.assertIn("qmcp-proj-p03", self.tags("personal"))
+        with mock.patch.object(projects, "free_slots", return_value=["p03"]):
+            with self.assertRaises(fleet.RoleError) as cm:
+                fleet.create_project(self.app, "new2", "template", "ai-debian-13",
+                                     networks=["none"], quota="1G")
         self.assertIn("p03 still has badges", str(cm.exception))
 
     def test_a_failed_create_leaves_nothing(self):
@@ -639,7 +683,8 @@ class Operator(ProjectBase):
             self.assertNotIn(gone, self.app.domains, report)
         self.assertIn("personal", self.app.domains)                 # stripped, never removed
         self.assertNotIn("qmcp-proj-p01", self.tags("personal"))
-        self.assertEqual(self.tags("osint-dump"), {"ai-dump"})      # kept, badge stripped
+        # Kept, badge stripped, and out of qmcp-mgmt's sight (qmcp-birth off last).
+        self.assertEqual(self.tags("osint-dump"), {"ai-dump", "mcp-ai"})
         self.assertIsNone(projects.find(self.records(), "osint"))
         self.assertEqual(report[-1], "p01: free")
         self.assertEqual(self.lcall("qmcp.ListAIManagedQubes"), core.NOT_AUTHORIZED)
@@ -739,7 +784,7 @@ class Operator(ProjectBase):
     def test_p00_dump_sink(self):
         fleet.add_dump(self.app, "p00")
         self.assertEqual(self.records()["p00"].dump, "hub-dump")
-        self.assertEqual(self.tags("hub-dump"), {"ai-dump", "qmcp-dump-p00"})
+        self.assertEqual(self.tags("hub-dump"), {"ai-dump", "mcp-ai", "qmcp-dump-p00"})
         with self.assertRaises(fleet.RoleError):
             fleet.add_dump(self.app, "p00")
 
@@ -942,6 +987,30 @@ class RunningQubesStay(ProjectBase):
         self.assertNotIn("prom", {p.label for p in self.records().values()})
 
 
+class BlockedQubes(ProjectBase):
+    """A move across slots puts `qmcp-blocked` on first and takes it off last:
+    one left wearing it, with no create or revoke behind it, is named."""
+
+    def item(self):
+        found = [f for f in fleet.check(self.app, policy_run=policyview.offline)
+                 if f.check == "blocked qubes"]
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_a_qube_left_blocked_is_named(self):
+        self.assertEqual(self.item().status, "pass")
+        self.app.domains["ai-hubq"].tags.add(projects.BLOCKED)
+        f = self.item()
+        self.assertEqual(f.status, "warn")
+        self.assertIn("ai-hubq", f.detail)
+
+    def test_a_revoke_left_part_way_is_not_named_twice(self):
+        vm = self.app.domains["ai-hubq"]
+        vm.tags.add(projects.BLOCKED)
+        vm.features[core.LEAVING_FEATURE] = "revoke"
+        self.assertEqual(self.item().status, "pass")
+
+
 class StrayLeadBadges(ProjectBase):
     """A qube wearing lead badges that no project's record names is no lead:
     revoke takes the badges off, and the advice never points at the lead the
@@ -955,22 +1024,19 @@ class StrayLeadBadges(ProjectBase):
     def test_revoke_takes_a_stray_lead_badge_off_and_the_real_lead_stays(self):
         name = self.stray()
         self.assertIn("qmcp revoke ai-hubq", " ".join(
-            f.detail for f in fleet.project_findings(list(self.app.domains),
-                                                     {v.name: v for v in self.app.domains},
-                                                     self.records(), "ai-")
+            f.detail for f in project_findings(self.app.domains, self.records())
             if f.check == "leads"))
         fleet.revoke(self.app, name)
         self.assertFalse({"qmcp-lead", "qmcp-lead-p01"} & self.tags(name))
         self.assertEqual(self.records()["p01"].lead, LEAD)
         self.assertEqual(self.tags(LEAD), {"ai-managed", "qmcp-lead", "qmcp-lead-p01"})
 
-    def test_guard_and_open_refuse_a_stray_and_point_at_revoke(self):
+    def test_guard_refuses_a_stray_and_points_at_revoke(self):
         name = self.stray()
-        for action in (fleet.guard, lambda app, n: fleet.open_window(app, n, 600)):
-            with self.assertRaises(fleet.RoleError) as cm:
-                action(self.app, name)
-            self.assertIn(f"qmcp revoke {name}", str(cm.exception))
-            self.assertNotIn("--remove", str(cm.exception))
+        with self.assertRaises(fleet.RoleError) as cm:
+            fleet.guard(self.app, name)
+        self.assertIn(f"qmcp revoke {name}", str(cm.exception))
+        self.assertNotIn("--remove", str(cm.exception))
 
     def test_the_recorded_lead_is_refused_by_its_projects_name(self):
         with self.assertRaises(fleet.RoleError) as cm:
@@ -984,33 +1050,6 @@ class StrayLeadBadges(ProjectBase):
             fleet.guard(self.app, name)
         fleet.revoke(self.app, name)
         self.assertFalse({"qmcp-lead", "qmcp-lead-p01"} & self.tags(name))
-
-
-class StaleSlotBadges(ProjectBase):
-    """After `uninstall.sh --purge` the records are gone and the qubes keep
-    their badges: the installer lists them, and takes them off, routed first,
-    with --strip-stale-badges."""
-
-    def test_badges_of_a_slot_with_no_record_are_found_and_taken_off(self):
-        self.assertEqual(fleet.stale_slot_badges(self.app, self.records()), ([], []))
-        pathlib.Path(projects.PROJECTS_PATH).unlink()            # as a purge leaves it
-        stale, unread = fleet.stale_slot_badges(self.app, self.records())
-        self.assertEqual(unread, [])
-        found = dict(stale)
-        self.assertEqual(found[LEAD], ["qmcp-lead-p01", "qmcp-lead"])   # routed one first
-        self.assertEqual(found["ai-osint-w1"], ["qmcp-proj-p01"])
-        self.assertEqual(found["osint-dump"], ["qmcp-dump-p01"])
-        self.assertNotIn("ai-hubq", found)                        # p00 always has its record
-        lines = fleet.strip_stale_slot_badges(self.app, self.records())
-        self.assertEqual(len(lines), len(stale))
-        self.assertEqual(self.tags(LEAD), {"ai-managed"})
-        self.assertEqual(fleet.stale_slot_badges(self.app, self.records()), ([], []))
-
-    def test_a_tag_read_that_fails_refuses_the_strip(self):
-        pathlib.Path(projects.PROJECTS_PATH).unlink()
-        self.app.fail_reads(f"tag.List:{LEAD}", "fail fail fail")
-        with self.assertRaises(fleet.RoleError):
-            fleet.strip_stale_slot_badges(self.app, self.records())
 
 
 class LeadChangeKeepsTheListUntilTheDemotion(ProjectBase):
@@ -1071,28 +1110,33 @@ class RevokeKillsWhateverFailsAfter(ProjectBase):
             with self.assertRaises(fleet.RoleError) as cm:
                 fleet.revoke(a, "ai-osint-w2")
             a.fail.clear()
-            self.assertIn("is killed, but", str(cm.exception))
+            self.assertIn("blocked and guarded now", str(cm.exception))
+            self.assertIn("it is killed, but", str(cm.exception))
+            self.assertIn("stays in AI space", str(cm.exception))
+            self.assertIn(core.UMBRELLA, w.tags.raw())
             self.assertIn(why, str(cm.exception))
             self.assertEqual(w.get_power_state(), "Halted")
 
 
 class GuardNeedsNoReadItDoesNotUse(ProjectBase):
-    def test_a_guard_in_ai_space_needs_neither_the_mode_nor_the_registry(self):
-        pathlib.Path(core.MODE_PATH).write_text("banana\n")
+    def test_a_guard_in_ai_space_needs_no_enrolment_read(self):
+        self.app.fail.add("tag.List:ai-net-router")
         fleet.guard(self.app, "ai-work2")
         self.assertIn(core.GUARDED, self.tags("ai-work2"))
-        pathlib.Path(core.MODE_PATH).unlink()
-        pathlib.Path(gateways.GATEWAYS_PATH).write_text("{not json")
         fleet.guard(self.app, "ai-work")                         # on a router
         self.assertIn(core.GUARDED, self.tags("ai-work"))
 
-    def test_a_qube_joining_ai_space_on_a_router_is_refused_when_the_registry_does_not_read(self):
+    def test_a_qube_joining_ai_space_on_a_router_is_refused_when_its_enrolment_does_not_read(self):
         self.app.vm("op-x", template=self.app.domains["ai-debian-13"],
                     netvm=self.app.domains["ai-net-router"], tags=set())
-        pathlib.Path(gateways.GATEWAYS_PATH).write_text("{not json")
-        with self.assertRaisesRegex(fleet.RoleError, "registry does not read"):
+        self.app.fail.add("tag.List:ai-net-router")
+        with self.assertRaisesRegex(fleet.RoleError, "cannot read the tags of ai-net-router"):
             fleet.guard(self.app, "op-x")
+        self.app.fail.clear()
         self.assertNotIn(core.UMBRELLA, self.tags("op-x"))
+        # The control: with the read back, the same guard goes through.
+        fleet.guard(self.app, "op-x")
+        self.assertIn(core.UMBRELLA, self.tags("op-x"))
 
 
 class ModelQubeWaitingForReview(ProjectBase):
@@ -1113,7 +1157,7 @@ class DeepNesting(ProjectBase):
         pathlib.Path(projects.PROJECTS_PATH).write_text("[" * 200000)
         with self.assertRaises(projects.ProjectsUnreadable):
             projects.load()
-        items = [f for f in fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})
+        items = [f for f in fleet.check(self.app, policy_run=policyview.offline)
                  if f.check == "project records"]
         self.assertEqual([f.status for f in items], ["fail"])
 
@@ -1127,7 +1171,7 @@ class CheckProjects(ProjectBase):
     def findings(self):
         records = self.records()
         vms = list(self.app.domains)
-        return {f.check: f for f in fleet.project_findings(vms, {v.name: v for v in vms}, records, "ai-")}
+        return {f.check: f for f in project_findings(vms, records)}
 
     def test_a_sound_fleet_has_no_failure(self):
         f = self.findings()
@@ -1161,7 +1205,7 @@ class CheckProjects(ProjectBase):
     def test_a_held_lead_or_model_qube_is_the_restore_items_warning(self):
         def failing():
             return {(f.status, f.check) for f in
-                    fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})
+                    fleet.check(self.app, policy_run=policyview.offline)
                     if f.status in ("fail", "warn", "error")}
         fleet.set_lead_firewall(self.app, "osint", model_qube="ai-on-operator-tpl")
         base = failing()
@@ -1174,8 +1218,8 @@ class CheckProjects(ProjectBase):
 
     def test_a_sink_left_bare_by_a_dump_that_died_is_named(self):
         def unfinished():
-            return [f.detail for f in fleet.check(self.app, legacy_paths=(),
-                                                  system_info={"domains": {}})
+            return [f.detail for f in fleet.check(self.app,
+                                                  policy_run=policyview.offline)
                     if f.check == "unfinished dump sinks"]
         self.assertEqual(unfinished(), [])
         self.app.vm("other-dump", netvm=None, tags={"ai-dump"})       # died before its badge
@@ -1186,8 +1230,11 @@ class CheckProjects(ProjectBase):
 
     def test_a_dump_sink_is_no_stray_badge(self):
         # Found on hardware: the generic stray-badge check flagged every sink.
-        self.app.domains["personal"].tags.add("qmcp-something")
-        f = {x.check: x for x in fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})}
+        if names.INSTANCE is not None:
+            self.skipTest("instance N reads only its badge grammar as qmcp's, so it has no "
+                          "stray-badge shape to plant")
+        self.app.domains["personal"].tags.add(core.GUARDED.replace("guarded", "something"))
+        f = {x.check: x for x in fleet.check(self.app, policy_run=policyview.offline)}
         self.assertEqual(f["stray badges"].status, "warn")
         self.assertIn("personal", f["stray badges"].detail)
         self.assertNotIn("osint-dump", f["stray badges"].detail)
@@ -1202,7 +1249,7 @@ class CheckProjects(ProjectBase):
 
 
 
-# ======================================================================= audit findings (M2a)
+# ======================================================================= regressions
 
 class RevokingStdin(io.BytesIO):
     """A request that arrives slowly: `hook` runs when the service reads it."""
@@ -1219,8 +1266,8 @@ class RevokingStdin(io.BytesIO):
 
 
 class AuditFixes(ProjectBase):
-    """Regression tests from the pre-release audit of M2a (2026-10-01). Each fails
-    on the code as it stood before its fix."""
+    """Regression tests for projects. Each fails on the code as it stood
+    before its fix."""
 
     def assertUntouched(self, lead=LEAD, slot="p01"):
         self.assertIn(lead, self.app.domains)
@@ -1256,9 +1303,8 @@ class AuditFixes(ProjectBase):
 
     def test_check_fails_on_lead_badges_without_a_record(self):
         self.app.domains["ai-work"].tags.update({"qmcp-lead", "qmcp-lead-p01"})
-        fails = [f.check for f in fleet.project_findings(
-            list(self.app.domains), {v.name: v for v in self.app.domains}, self.records(), "ai-")
-            if f.status == "fail"]
+        fails = [f.check for f in project_findings(self.app.domains, self.records())
+                 if f.status == "fail"]
         self.assertIn("leads", fails)
 
     # Authority is current when the work is done
@@ -1392,7 +1438,7 @@ class AuditFixes(ProjectBase):
 
     def test_check_warns_when_quotas_outgrow_the_pool(self):
         (self.tmp / "pool-cap").write_text(str(25 * GiB))
-        f = {x.check: x for x in fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})}
+        f = {x.check: x for x in fleet.check(self.app, policy_run=policyview.offline)}
         self.assertEqual(f["project quotas"].status, "warn")
 
 
@@ -1476,7 +1522,7 @@ class EditAndCli(ProjectBase):
         cli._app = lambda: self.app
         self.addCleanup(setattr, cli, "_app", saved)
         with redirect_stdout(Dead()), redirect_stderr(Dead()), \
-                mock.patch("os.geteuid", return_value=0):
+                mock.patch("os.geteuid", return_value=1000):
             rc = cli.main(["project", "edit", "osint", "--quota", "31G"])
         self.assertEqual(rc, 0)
         self.assertEqual(projects.find(self.records(), "osint").quota, 31 * GiB)
@@ -1504,33 +1550,21 @@ class EditAndCli(ProjectBase):
         rc, _, err = self.cli("project", "show", "nope")
         self.assertEqual(rc, 1)
 
-    @unittest.skipIf(os.geteuid() == 0, "the root check only refuses non-root")
-    def test_cli_changes_need_root(self):
-        rc, _, _ = self.cli("project", "delete", "osint", "--yes")
-        self.assertIn("run as root", str(rc))
-        self.assertIsNotNone(projects.find(self.records(), "osint"))
-
     def findings(self):
-        vms = list(self.app.domains)
-        return {f.check: f for f in fleet.project_findings(vms, {v.name: v for v in vms},
-                                                            self.records(), "ai-", gateways.load())}
+        return {f.check: f for f in project_findings(self.app.domains, self.records(),
+                                                     gateways.load(self.app))}
 
-    def test_warnings_on_lists_sinks_and_names(self):
+    def test_warnings_on_lists_and_sinks(self):
         doc = json.loads(json.dumps(RECORDS))
         doc["slots"]["p01"]["templates"] = ["ai-debian-13", "ai-work"]       # not a template
         doc["slots"]["p01"]["networks"] = ["ai-net-router", "ai-work"]       # not a gateway
         self.write_records(doc)
         self.app.domains["osint-dump"]._props["netvm"] = self.app.domains["sys-firewall"]
-        self.app.vm("ai-osint-moved", tags={"ai-managed"})                 # left the project
         f = self.findings()
         self.assertEqual(f["approved templates"].status, "warn")
         self.assertIn("ai-work", f["approved templates"].detail)
         self.assertEqual(f["worker networks"].status, "warn")
         self.assertEqual(f["dump sink network"].status, "warn")
-        self.assertEqual(f["project name spaces"].status, "warn")
-        self.assertIn("ai-osint-moved", f["project name spaces"].detail)
-        self.assertNotIn(LEAD, f["project name spaces"].detail)
-        self.assertNotIn("ai-osint-w1", f["project name spaces"].detail)
 
     def test_a_move_out_says_the_name_stays_detectable(self):
         report = fleet.move(self.app, "ai-osint-w1", "none")
@@ -1539,7 +1573,7 @@ class EditAndCli(ProjectBase):
 
 
 class BadgeOrder(ProjectBase):
-    """Found by the M2b audit (2026-10-02). The rulebook's slot lines route on
+    """The rulebook's slot lines route on
     `qmcp-lead-pNN` alone (root exec, copy and firewall into the slot's
     members), so no failure part-way may leave that badge on a qube that has
     lost `qmcp-lead`: that is a principal the services refuse and the policy
@@ -1572,7 +1606,7 @@ class BadgeOrder(ProjectBase):
 
 
 class RevokeAndTagOrder(ProjectBase):
-    """From the M2b release gate (2026-10-02): `qmcp revoke` stripped badges in
+    """`qmcp revoke` once stripped badges in
     name order, so `ai-managed` went before `qmcp-proj-pNN`. A failure between
     the two left a qube outside AI space that its slot's lead still reaches
     through the rulebook. And `_set_tags` added before it removed."""
@@ -1585,7 +1619,8 @@ class RevokeAndTagOrder(ProjectBase):
         self.assertFalse("qmcp-proj-p01" in tags and "ai-managed" not in tags, tags)
         self.app.fail.clear()
         fleet.revoke(self.app, "ai-osint-w1", shutdown=False)
-        self.assertFalse({t for t in self.tags("ai-osint-w1") if t.startswith(("qmcp-", "ai-"))})
+        self.assertEqual({t for t in self.tags("ai-osint-w1") if t.startswith(("qmcp-", "ai-"))},
+                         {core.GUARDED})          # it stays: it only keeps AI space out
 
     def test_a_change_of_slot_never_holds_both(self):
         vm = self.app.domains["ai-osint-w1"]
@@ -1612,108 +1647,192 @@ class PromoteKeepsItsName(ProjectBase):
             fleet.set_lead(self.app, "osint", "template", "ai-debian-13", keep_old=True)
 
 
+class Reenter(ProjectBase):
+    """`project create --lead-existing`, the 2.0 migration's step 4: a 1.x
+    project's qubes keep their badges and the record is entered again. Here
+    p01's record is gone, as after a migration, and its lead, members and sink
+    still wear p01's badges."""
+
+    def setUp(self):
+        super().setUp()
+        doc = json.loads(json.dumps(RECORDS))
+        del doc["slots"]["p01"]
+        self.write_records(doc)
+        self.app.domains[LEAD].__dict__["_power"] = "Halted"
+        self.before = {n: self.tags(n) for n in (LEAD, "ai-osint-w1", "ai-osint-w2", "osint-dump")}
+
+    def create(self, **kw):
+        kw.setdefault("networks", ["ai-net-router", "none"])
+        kw.setdefault("quota", "20G")
+        kw.setdefault("model", "api.example.org:443")
+        return fleet.create_project(self.app, "osint", "existing", LEAD,
+                                    templates=["ai-dvm"], **kw)
+
+    def test_the_project_is_back_in_its_slot_with_its_qubes_as_they_are(self):
+        report = self.create(dump=True)
+        self.assertTrue(report[1].startswith("p01: lead ai-osint-lead (re-entered)"), report)
+        self.assertIn("p01: dump sink osint-dump kept as it is", report)
+        self.assertIn("kept as they are: ai-osint-w1, ai-osint-w2, osint-dump", report[-1])
+        p = projects.find(self.records(), "osint")
+        self.assertEqual((p.slot, p.lead, p.dump, p.networks), ("p01", LEAD, "osint-dump",
+                                                                  ("ai-net-router", None)))
+        for name, tags in self.before.items():
+            self.assertEqual(self.tags(name), tags, name)            # no badge touched
+        self.assertEqual(self.app.domains[LEAD].__dict__["_firewall"][0],
+                         "action=accept dsthost=api.example.org proto=tcp dstports=443-443")
+        self.assertTrue(self.lcall("qmcp.ListAIManagedQubes")["ok"])   # a principal again
+
+    def test_a_re_entered_project_keeps_its_model_qube(self):
+        mq = self.app.vm("ai-hub-mq", tags={"ai-managed", "qmcp-guarded", "qmcp-model-p01"})
+        report = self.create(dump=True, model=None, model_qube="ai-hub-mq")
+        p = projects.find(self.records(), "osint")
+        self.assertEqual((p.model, p.model_qube), (None, "ai-hub-mq"))
+        self.assertIsNone(self.app.domains[LEAD].netvm)           # a model-qube lead has none
+        self.assertIn("qmcp-model-p01", self.tags("ai-hub-mq"))
+        self.assertIn("ai-hub-mq", report[-1])
+        self.assertTrue(self.lcall("qmcp.ListAIManagedQubes")["ok"])
+
+    def test_a_failed_read_says_try_again_never_delete(self):
+        # From an audit, 2026-12-23: one unreadable qube made the refusal advise
+        # `project delete p01 --yes`, which on a slot with no record removes
+        # the very members a re-entry keeps.
+        self.app.fail.add("tag.List:personal")
+        with self.assertRaises(fleet.ProjectError) as cm:
+            self.create(dump=True)
+        self.assertIn("try again", str(cm.exception))
+        self.assertNotIn("delete", str(cm.exception))
+        self.assertIsNone(projects.find(self.records(), "osint"))
+        for name, tags in self.before.items():
+            self.assertEqual(self.tags(name), tags, name)
+
+    def test_only_members_a_create_could_have_made_are_kept(self):
+        # From an audit, 2026-12-23: a template, a guarded, held or blocked qube,
+        # or one waiting for review, wearing the slot's member badge is no
+        # member to take as it is.
+        badge = {"ai-managed", "qmcp-proj-p01"}
+        bad = [self.app.vm("zz-tpl", klass="TemplateVM", tags=set(badge)),
+               self.app.vm("zz-g", tags=badge | {"qmcp-guarded"}),
+               self.app.vm("zz-q", tags=badge | {"qmcp-quarantine"}),
+               self.app.vm("zz-b", tags=badge | {"qmcp-blocked"}),
+               self.app.vm("zz-c", tags=set(badge), labelled=False)]
+        for vm in bad:
+            with self.assertRaises(fleet.ProjectError, msg=vm.name) as cm:
+                self.create(dump=True)
+            self.assertIn(vm.name, str(cm.exception))
+            self.assertIn("would not take as they are", str(cm.exception))
+            vm.tags.discard("qmcp-proj-p01")
+        self.assertIsNone(projects.find(self.records(), "osint"))
+        # A sink inside AI space is no sink to keep (qmcp check fails on one).
+        self.app.domains["osint-dump"].tags.add("ai-managed")
+        with self.assertRaises(fleet.ProjectError) as cm:
+            self.create(dump=True)
+        self.assertIn("osint-dump", str(cm.exception))
+        self.app.domains["osint-dump"].tags.discard("ai-managed")
+        self.create(dump=True)                                    # the clean slot goes through
+
+    def test_a_blocked_lead_or_one_another_record_names_is_refused(self):
+        self.app.domains[LEAD].tags.add("qmcp-blocked")
+        with self.assertRaises(fleet.ProjectError) as cm:
+            self.create()
+        self.assertIn("qmcp-blocked", str(cm.exception))
+        self.app.domains[LEAD].tags.discard("qmcp-blocked")
+        doc = json.loads(json.dumps(RECORDS))
+        del doc["slots"]["p01"]
+        doc["slots"]["p02"]["dump"] = LEAD
+        self.write_records(doc)
+        with self.assertRaises(fleet.ProjectError) as cm:
+            self.create()
+        self.assertIn("named by the record of p02", str(cm.exception))
+        self.assertIsNone(projects.find(self.records(), "osint"))
+        # A lead badge of a slot that has a record, held, or waiting for review.
+        self.app.vm("zz-lead", tags={"ai-managed", "qmcp-lead", "qmcp-lead-p02"})
+        with self.assertRaises(fleet.ProjectError) as cm:
+            fleet.create_project(self.app, "x", "existing", "zz-lead", networks=["none"], quota="1G")
+        self.assertIn("has a record", str(cm.exception))
+        self.write_records({**json.loads(json.dumps(RECORDS)),
+                            "slots": {k: v for k, v in RECORDS["slots"].items() if k != "p01"}})
+        self.app.domains[LEAD].tags.add("qmcp-quarantine")
+        with self.assertRaises(fleet.ProjectError) as cm:
+            self.create()
+        self.assertIn(fleet.HELD_WHY, str(cm.exception))
+        self.app.domains[LEAD].tags.discard("qmcp-quarantine")
+        dict.pop(self.app.domains[LEAD].features, "qmcp-id", None)
+        with self.assertRaises(fleet.ProjectError) as cm:
+            self.create()
+        self.assertIn(fleet.WAITS_WHY, str(cm.exception))
+        self.assertIsNone(projects.find(self.records(), "osint"))
+
+    def test_refusals_change_nothing(self):
+        self.app.vm("ai-stray", tags={"ai-managed", "qmcp-proj-p01", "qmcp-proj-p02"})
+        cases = [
+            (lambda: fleet.create_project(self.app, "x", "existing", OTHER_LEAD, networks=["none"],
+                                          quota="1G"), "named by the record of p02"),
+            (lambda: fleet.create_project(self.app, "x", "existing", "ai-hubq", networks=["none"],
+                                          quota="1G", model="a.example:1"), "does not wear"),
+            (lambda: self.create(), "ai-stray"),
+        ]
+        for run, why in cases:
+            with self.assertRaises(fleet.ProjectError) as cm:
+                run()
+            self.assertIn(why, str(cm.exception))
+        self.app.domains["ai-stray"].tags.discard("qmcp-proj-p02")    # now p01's member
+        self.app.domains[LEAD].__dict__["_power"] = "Running"
+        with self.assertRaises(fleet.ProjectError) as cm:
+            self.create(dump=True)
+        self.assertIn("shut down", str(cm.exception))
+        self.assertNotIn("p01", self.records())
+        for name, tags in self.before.items():
+            self.assertEqual(self.tags(name), tags, name)
+
+    def test_a_sink_of_another_shape_and_a_lead_change_are_refused(self):
+        self.app.domains["osint-dump"].tags.discard("ai-dump")        # not a drop box: not taken
+        with self.assertRaises(fleet.ProjectError) as cm:
+            self.create(dump=True)
+        self.assertIn("osint-dump", str(cm.exception))
+        with self.assertRaises(fleet.ProjectError) as cm:
+            fleet.set_lead(self.app, "other", "existing", LEAD)
+        self.assertIn("project create", str(cm.exception))
+
+    def test_a_failed_record_write_gives_the_lead_back_its_firewall_and_badges(self):
+        old = list(self.app.domains[LEAD].__dict__.get("_firewall") or [])
+        with mock.patch.object(projects, "save", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.create(dump=True)
+        self.assertEqual(list(self.app.domains[LEAD].__dict__.get("_firewall") or []), old)
+        for name, tags in self.before.items():
+            self.assertEqual(self.tags(name), tags, name)
+        self.assertIn("osint-dump", self.app.domains)                 # a kept sink is never undone
+
+    def test_the_command_line_takes_it(self):
+        from qmcp import cli
+        with mock.patch.object(cli, "_app", return_value=self.app):
+            rc = cli.main(["project", "create", "osint", "--lead-existing", LEAD, "--network", "none",
+                           "--quota", "5G", "--lead-netvm", "none", "--dump"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(projects.find(self.records(), "osint").lead, LEAD)
+        self.assertIsNone(self.app.domains[LEAD].netvm)
+
+
 class HardwareFindings(ProjectBase):
     """Found on the development box (Qubes 4.3.1), 2026-10-01."""
 
-    def test_the_create_lock_stays_group_writable_whoever_creates_it(self):
-        # Created first by root (`qmcp project` under sudo) it came out 0600 on
-        # the box, and every create by the (non-root) services then refused.
-        pathlib.Path(budget.LOCK_PATH).unlink(missing_ok=True)
-        old = os.umask(0o022)
-        try:
-            os.close(budget.acquire_create_lock())
-        finally:
-            os.umask(old)
-        self.assertEqual(os.stat(budget.LOCK_PATH).st_mode & 0o777, 0o660)
-
-    def test_check_fails_on_a_create_lock_the_services_cannot_write(self):
-        lock = pathlib.Path(budget.LOCK_PATH)
-        lock.touch()
-        os.chmod(lock, 0o640)
-        f = {x.check: x for x in fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})}
-        self.assertEqual(f["runtime dir"].status, "fail")
-        self.assertIn("create.lock", f["runtime dir"].detail)
-
-    def test_check_fails_on_a_create_turnstile_the_services_cannot_write(self):
-        turn = pathlib.Path(core.queue_path(str(budget.LOCK_PATH)))
-        turn.touch()
-        os.chmod(turn, 0o640)
-        f = {x.check: x for x in fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})}
-        self.assertEqual(f["runtime dir"].status, "fail")
-        self.assertIn("create.queue", f["runtime dir"].detail)
-
-    def runtime(self):
-        f = {x.check: x for x in fleet.check(self.app, legacy_paths=(), system_info={"domains": {}})}
-        return f["runtime dir"]
-
-    def test_the_runtime_dir_is_root_alones_to_write(self):
-        # Renaming or replacing an entry takes write permission on its parent:
-        # a group-writable /run/qmcp lets the services swap a subdirectory for
-        # a link that sends root's opens elsewhere.
-        self.assertEqual(self.runtime().status, "pass")
-        os.chmod(core.RUN_DIR, 0o2770)
-        r = self.runtime()
-        self.assertEqual(r.status, "fail")
-        self.assertIn("writable by root alone (2750", r.detail)
-
-    def test_a_subdirectory_swapped_for_a_link_fails(self):
-        other = self.tmp / "elsewhere"
-        other.mkdir()
-        os.chmod(core.RUN_DIR, 0o2770)                    # as an older release left it
-        aside = pathlib.Path(core.RUN_DIR) / "audit.x"
-        os.makedirs(pathlib.Path(core.RUN_DIR) / "audit", exist_ok=True)
-        os.rename(pathlib.Path(core.RUN_DIR) / "audit", aside)
-        os.symlink(other, pathlib.Path(core.RUN_DIR) / "audit")
-        os.chmod(core.RUN_DIR, 0o2750)
-        r = self.runtime()
-        self.assertEqual(r.status, "fail")
-        self.assertIn("not a directory:", r.detail)
-        self.assertIn("audit", r.detail)
-
-    def test_a_runtime_dir_not_roots_fails(self):
-        with mock.patch.object(fleet, "RUN_DIR_OWNER", os.getuid() + 1):
-            r = self.runtime()
-        self.assertEqual(r.status, "fail")
-        self.assertIn("2750", r.detail)
-
-    def test_what_both_sides_open_lives_where_both_may_make_it_again(self):
-        # In a 2750 /run/qmcp only root makes a file again: a lock the gate's
-        # user takes there would, once removed, stop the expiry seal and the
-        # gate's stop for good. Every file both sides open is in state/.
+    def test_every_lock_lives_in_the_runtime_dirs_tmpfiles_makes(self):
+        # Each lock and counter is in a directory qmcp-mgmt's tmpfiles makes
+        # at boot, so a reboot never leaves one with nowhere to go.
         src = {m: (HERE.parent / "dom0" / "qmcp" / f"{m}.py").read_text()
-               for m in ("budget", "anon", "proposals", "audit", "projects")}
+               for m in ("budget", "core", "proposals", "audit", "projects")}
         for m, const in (("budget", 'LOCK_PATH = "/run/qmcp/state/create.lock"'),
-                         ("anon", 'LOCK_PATH = "/run/qmcp/state/gate.lock"'),
-                         ("anon", 'HEARTBEAT_PATH = "/run/qmcp/state/gate.last"'),
-                         ("proposals", 'LOCK_PATH = "/run/qmcp/state/proposals.lock"'),
-                         ("audit", 'DROPPED_PATH = "/run/qmcp/state/audit-dropped"')):
+                         ("proposals", 'LOCK_PATH = "/run/qmcp/state/proposals.lock"')):
             self.assertIn(const, src[m], m)
-        # The one file left at the top is root's alone.
+        # The dropped-line count is evidence, not a lock: kept on /rw (bind-dirs)
+        # so a restart does not erase it; its fallback is the state directory.
+        self.assertIn('DROPPED_PATH = "/var/lib/qmcp/audit-dropped"', src["audit"])
+        binds = (HERE.parent / "deploy" / "mgmt" / "50_qmcp.conf").read_text()
+        self.assertIn("binds+=( '/var/lib/qmcp' )", binds)
         self.assertIn('LOCK_PATH = "/run/qmcp/projects.lock"', src["projects"])
-
-    def test_a_missing_state_dir_fails(self):
-        os.rename(core.state_dir(), core.state_dir() + ".gone")
-        r = self.runtime()
-        self.assertEqual(r.status, "fail")
-        self.assertIn(core.state_dir(), r.detail)
-
-    def test_tmpfiles_makes_the_runtime_dir_root_alones_and_state_the_groups(self):
-        conf = (HERE.parent / "deploy" / "qmcp-tmpfiles.conf").read_text().splitlines()
-        rules = {tuple(line.split()[:5]) for line in conf if line and not line.startswith("#")}
-        self.assertIn(("d", "/run/qmcp", "2750", "root", "qubes"), rules)
-        self.assertIn(("d", "/run/qmcp/state", "2770", "root", "qubes"), rules)
-        self.assertTrue(audit.DROPPED_PATH.startswith("/run/qmcp/state/") or
-                        audit.DROPPED_PATH.startswith(str(core.state_dir())))
-
-    def test_tmpfiles_declares_the_create_lock(self):
-        conf = (HERE.parent / "deploy" / "qmcp-tmpfiles.conf").read_text().splitlines()
-        rules = {tuple(line.split()[:5]) for line in conf if line and not line.startswith("#")}
-        for kind in ("f", "z"):
-            self.assertIn((kind, "/run/qmcp/state/create.lock", "0660", "root", "qubes"), rules)
-            # and its turnstile, which every create passes through first
-            self.assertIn((kind, "/run/qmcp/state/create.queue", "0660", "root", "qubes"), rules)
-        self.assertIn('LOCK_PATH = "/run/qmcp/state/create.lock"', (HERE.parent / "dom0" / "qmcp" / "budget.py").read_text())
-
+        conf = (HERE.parent / "deploy" / "mgmt" / "qmcp-tmpfiles.conf").read_text().splitlines()
+        dirs = {line.split()[1] for line in conf if line.startswith("d ")}
+        self.assertLessEqual({"/run/qmcp", "/run/qmcp/state"}, dirs)
 
 
 # ======================================================================= standalones (0.9.27)
@@ -1740,8 +1859,7 @@ class Standalones(ProjectBase):
         self.assertEqual(r, {"ok": True, "name": "ai-osint-sa"})
         vm = self.app.domains["ai-osint-sa"]
         self.assertEqual(vm.klass, "StandaloneVM")
-        self.assertEqual(self.tags("ai-osint-sa"), {"ai-managed", "qmcp-proj-p01",
-                                                    f"qmcp-owner_{LEAD}"})
+        self.assertEqual(self.tags("ai-osint-sa"), {"ai-managed", "mcp-ai", "qmcp-proj-p01"})
         self.assertEqual(vm.volumes["root"].size, 10 * GiB)
 
     def test_its_root_counts_against_the_quota(self):
@@ -1783,8 +1901,8 @@ class Standalones(ProjectBase):
         vm = self.app.domains[p.lead]
         self.assertEqual(vm.klass, "StandaloneVM")
         self.assertEqual(vm.volumes["root"].size, 10 * GiB)
-        self.assertEqual(self.tags(p.lead), {"ai-managed", "qmcp-lead", f"qmcp-lead-{p.slot}",
-                                             "qmcp-owner_dom0"})
+        self.assertEqual(self.tags(p.lead), {"ai-managed", "mcp-ai", "qmcp-lead",
+                                             f"qmcp-lead-{p.slot}"})
         self.assertEqual(p.templates, ("ai-debian-13",))
         self.assertTrue(self.lcall("qmcp.ListAIManagedQubes", lead=p.lead)["ok"])
 
@@ -1829,9 +1947,7 @@ class Standalones(ProjectBase):
         self.assertEqual(projects.member_slots(self.tags("ai-hub-sb")), set())
 
     def test_the_check_warns_on_a_standalone_in_no_slot(self):
-        vms = list(self.app.domains)
-        f = {x.check: x for x in fleet.project_findings(vms, {v.name: v for v in vms},
-                                                         self.records(), "ai-")}
+        f = {x.check: x for x in project_findings(self.app.domains, self.records())}
         self.assertIn("ai-hub-sb", f["managed qubes in no slot"].detail)
         self.assertNotIn("ai-hub-sa", f["managed qubes in no slot"].detail)
 
@@ -1860,21 +1976,11 @@ class Standalones(ProjectBase):
         self.assertEqual(r["error"], "the source moved while this call waited; try again")
         self.assertNotIn("ai-osint-cm", self.app.domains)
 
-    def test_a_standalone_lead_from_a_running_template_reads_behind(self):
-        tpl = self.app.domains["ai-debian-13"]
-        dict.__setitem__(tpl.features, "qmcp-services", "sha256:v1")
-        tpl.start()
-        fleet.create_project(self.app, "tools", "template", "ai-debian-13", networks=["none"],
-                             quota="40G", lead_class="standalone")
-        lead = projects.find(self.records(), "tools").lead
-        self.assertEqual(dict.__getitem__(self.app.domains[lead].features, "qmcp-services"),
-                         inqube.UNKNOWN)
-
     def test_the_command_takes_lead_class(self):
         import contextlib
         from qmcp import cli
         saved = cli._app, os.geteuid
-        cli._app, os.geteuid = (lambda: self.app), (lambda: 0)
+        cli._app, os.geteuid = (lambda: self.app), (lambda: 1000)
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -1986,23 +2092,12 @@ class CopyRechecks(ProjectBase):
         r = self.clone("ai-osint-w1", "ai-osint-c1")
         self.assertEqual(r["error"], budget.ERR_QUOTA_EXCEEDED)
 
-    def test_a_hidden_project_s_member_answers_as_missing(self):
-        rec = json.loads(json.dumps(RECORDS))
-        rec["slots"]["p03"] = {"label": "x7k2m9qa", "lead": None, "templates": ["ai-debian-13"],
-                               "networks": [None], "quota": 10 * GiB, "dump": None,
-                               "anonymous": True, "hidden": True}
-        self.write_records(rec)
-        # It lost its hidden badge (the check fails on that), not its slot's.
-        self.app.vm("ai-x7k2m9qa-w1", template=self.app.domains["ai-debian-13"], netvm=None,
-                    tags={"ai-managed", "qmcp-proj-p03", "qmcp-anon"})
-        for name in ("ai-hub-zz", "ai-x7k2m9qa-c"):
-            r = self.clone("ai-x7k2m9qa-w1", name)
-            self.assertEqual(r, core.NOT_FOUND, name)
-            self.assertNotIn("x7k2m9qa", json.dumps(r))
-
     def test_the_hub_s_clone_stays_on_the_project_s_networks(self):
         self.app.domains["ai-osint-w2"]._props["netvm"] = self.app.domains["ai-gw-unbadged"]
         self.enroll("ai-gw-unbadged")
+        # Usable (guarded, with the firewall marker), only not on the list.
+        self.app.domains["ai-gw-unbadged"].tags.add(core.GUARDED)
+        self.app.domains["ai-gw-unbadged"].features["qubes-firewall"] = "1"
         r = self.clone("ai-osint-w2", "ai-osint-c1")
         self.assertEqual(r["error"], "the source's network is not one of this project's "
                                      "worker networks")

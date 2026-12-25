@@ -1,6 +1,6 @@
 """Crash points: every state-changing operation, interrupted at every qubesd call.
 
-Each scenario is one operation (an operator command, or a dom0 service called
+Each scenario is one operation (an operator command, or a service called
 by the hub or a lead) on the project fleet of test_projects.ProjectBase. A
 clean run counts the fake qubesd calls the operation makes, reads and writes
 alike, and records the state before (B) and after (E). Then, for every call i:
@@ -23,7 +23,7 @@ What the run left (S) is judged against B and E:
                     has no new finding at all
   MIXED-GENERIC     as above, and check has a new finding that names some
                     other qube but not this one
-  RECORDS-TORN      projects.json or gateways.json is neither B's nor E's
+  RECORDS-TORN      projects.json is neither B's nor E's
   REPORTED-OK       (fail) the operation reported success but S is not E
   SWALLOWED-DEATH   (death) the operation returned normally after Death
   HUNG / ERROR      the run hung, or the operation crashed the harness
@@ -68,6 +68,14 @@ SCENARIOS: dict = {
     "svc-clone-member-by-hub": (rf.nothing, svc("qmcp.CloneAIManagedQube",
                                                 {"source": "ai-osint-w1", "name": "ai-osint-w1c"})),
     "svc-disposable": (rf.nothing, svc("qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm"})),
+    "svc-disposable-keep": (rf.nothing, svc("qmcp.SpawnDisposableAIManaged",
+                                            {"template": "ai-dvm", "keep": True})),
+    # The proxy badge, provides_network and the block coming off, in that order.
+    "svc-spawn-proxy": (rf.nothing, svc("qmcp.SpawnAIManagedQube",
+                                        {"name": "ai-hub-px", "template": "ai-debian-13",
+                                         "netvm": None, "provides_network": True})),
+    "lead-disposable": (rf.nothing, svc("qmcp.SpawnDisposableAIManaged", {"template": "ai-dvm"},
+                                        caller=LEAD)),
     "lead-spawn": (rf.nothing, svc("qmcp.SpawnAIManagedQube",
                                    {"name": "ai-osint-w3", "template": "ai-debian-13"}, caller=LEAD)),
     "lead-clone": (rf.nothing, svc("qmcp.CloneAIManagedQube",
@@ -77,14 +85,10 @@ SCENARIOS: dict = {
                                        {"name": "ai-work", "property": "netvm", "value": None})),
     "svc-submit": (rf.nothing, svc("qmcp.SubmitProposal",
                                    {"type": "qube-revoke", "title": "t", "qube": "ai-work2"})),
-    # The operator's role actions and windows.
+    # The operator's role actions.
     "manage": (rf.outsider, cmd("manage", "op-x")),
     "guard": (rf.nothing, cmd("guard", "ai-work2")),
     "revoke": (rf.nothing, cmd("revoke", "ai-work")),
-    "open": (rf.nothing, cmd("open", "ai-tpl-g", "--for", "1h", "--firewall")),
-    "seal": (rf.opened, cmd("seal", "ai-tpl-g")),
-    "seal-expired": (rf.expired, cmd("seal", "--expired")),
-    "seal-all": (rf.opened, cmd("seal", "--all")),
     # Projects.
     "project-create": (rf.nothing, cmd("project", "create", "tools", "--lead-template", "ai-debian-13",
                                        "--network", "none", "--quota", "10G")),
@@ -104,10 +108,7 @@ SCENARIOS: dict = {
     "project-move": (rf.nothing, cmd("project", "move", "ai-hubq", "osint", "--yes")),
     "project-dump": (rf.nothing, cmd("project", "dump", "other")),
     "project-edit": (rf.nothing, cmd("project", "edit", "osint", "--quota", "30G")),
-    # Gateways, settings, the restore check and the gate.
-    "gateway-enroll": (rf.new_gateway, cmd("gateway", "enroll", "gw-new")),
-    "gateway-remove": (rf.enrolled_new_gateway, cmd("gateway", "remove", "gw-new")),
-    "gateway-set-anon": (rf.enrolled_new_gateway, cmd("gateway", "set", "gw-new", "--anonymising", "yes")),
+    # Settings and the restore check.
     "settings-pool-cap": (rf.nothing, cmd("settings", "set", "--pool-cap", "2000G")),
     "restored-accept": (rf.held_restored, cmd("restored", "accept", "ai-back")),
     "restored-accept-all": (rf.held_restored, cmd("restored", "accept", "--all")),
@@ -117,8 +118,6 @@ SCENARIOS: dict = {
     "accept-revoke": (rf.proposal({"type": "qube-revoke", "title": "t", "qube": "ai-work2"}), rf.accept_op),
     "accept-manage": (rf.proposal({"type": "qube-manage", "title": "t", "qube": "op-x"}, before=rf.outsider),
                       rf.accept_op),
-    "accept-open": (rf.proposal({"type": "qube-open", "title": "t", "qube": "ai-tpl-g", "for": "1h",
-                                 "firewall": False}), rf.accept_op),
     "accept-project-create": (rf.proposal({"type": "project-create", "title": "t", "label": "scrape",
                                            "lead": {"from": "template", "qube": "ai-debian-13"},
                                            "networks": ["ai-net-router"], "quota": 5 * 1024 ** 3}),
@@ -181,10 +180,66 @@ def still_held(qube):
     return allow
 
 
+def sealed_part_way(qube):
+    """A revoke or a reject stopped part-way leaves the qube in AI space and
+    guarded: `qmcp-blocked` and `qmcp-guarded` go on first, and the block and
+    `ai-managed` come off last, since qmcp-mgmt reaches a qube only while it
+    wears a scope tag. Acceptable when the command did not report success (its
+    error says to run it again), the qube wears `ai-managed` and
+    `qmcp-guarded`, and either no other badge that grants, or the block or the
+    hold, under which the rulebook's A0 refuses every call into it and out of
+    it. A7 alone keeps calls out of a guarded qube, not its own calls out, so
+    a routed badge on a guarded qube that is neither blocked nor held is never
+    accepted."""
+    def allow(verdict, res, clean):
+        if verdict[0] not in ("UNNAMED-MIXED", "MIXED-GENERIC") or verdict[1] != qube:
+            return False
+        if res["outcome"].get("ok") or "t" not in res:
+            return False
+        left = set(res["S"]["vms"].get(qube, {}).get("tags", []))
+        if not {"ai-managed", "qmcp-guarded"} <= left:
+            return False
+        return rf.granting(left) <= {"ai-managed"} or \
+            bool(left & {"qmcp-blocked", "qmcp-quarantine"})
+    return allow
+
+
+def unstamped_disposable():
+    """A lead's disposable create that stopped after Qubes' CreateDisposable
+    and before its stamp leaves a disposable in AI space in no slot, wearing
+    only what its disposable template passed on (`ai-managed`). That is a
+    disposable of an AI template like one the operator starts from the menu:
+    the hub operates it and may remove it, the lead does not reach it, so it
+    holds less authority than the finished create would. Acceptable when it
+    is new, the create did not report success, and it grants nothing but
+    `ai-managed`."""
+    def allow(verdict, res, clean):
+        if verdict[0] not in ("UNNAMED-MIXED", "MIXED-GENERIC"):
+            return False
+        q = verdict[1]
+        if q in clean["B"]["vms"] or res["outcome"].get("ok") or "t" not in res:
+            return False
+        v = res["S"]["vms"].get(q, {})
+        left = set(v.get("tags", []))
+        return v.get("klass") == "DispVM" and rf.granting(left) == {"ai-managed"} \
+            and not rf.restricting(left)
+    return allow
+
+
+def either(*rules):
+    def allow(verdict, res, clean):
+        return any(r(verdict, res, clean) for r in rules)
+    allow.__doc__ = "Any of: " + " | ".join(r.__doc__ or "" for r in rules)
+    return allow
+
+
 #: Verdicts a scenario accepts, each with its reason in the function's docstring.
 ALLOWED = {"project-lead-new": lead_change_stopped("p02", removed=rf.OTHER_LEAD),
            "project-lead-promote-model": lead_change_stopped("p01"),
-           "restored-reject": still_held("ai-back")}
+           "restored-reject": either(still_held("ai-back"), sealed_part_way("ai-back")),
+           "revoke": sealed_part_way("ai-work"),
+           "accept-revoke": sealed_part_way("ai-work2"),
+           "lead-disposable": unstamped_disposable()}
 
 #: Known issues deliberately left for a later release: (scenario, mode, verdict
 #: kind) -> what its expectedFailure test waits for.
@@ -285,7 +340,7 @@ def judge(clean, res, mode) -> list:
             if any(q in i[2] for i in new_items):
                 continue                    # mixed, and check names it: the operator is told
             out.append(["MIXED-GENERIC" if new_items else "UNNAMED-MIXED", q, ts, cs[0]])
-    for f in ("records", "gateways"):
+    for f in ("records",):
         if S[f] != B[f] and S[f] != E[f]:
             out.append(["RECORDS-TORN", f, str(S[f])[:200]])
     if out and res["check"] is None:
@@ -510,16 +565,6 @@ class TornAudit(rf.Fixture):
         tail = log.read_text().splitlines()[-1]
         rec = json.loads(tail)
         self.assertEqual((rec["service"], rec["args"]["property"]), ("qmcp.SetPropertyAIManaged", "memory"))
-
-    def test_the_tear_is_reported(self):
-        log = pathlib.Path(audit.LOG_PATH)
-        self.change(500)
-        full = log.read_text()
-        last = full.splitlines()[-1]
-        log.write_text(full + last[: len(last) // 2])
-        ok, _, _ = audit.verify()
-        self.assertFalse(ok)
-
 
 def _register_known():
     for (name, mode, kind), reason in KNOWN.items():

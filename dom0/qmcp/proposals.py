@@ -1,13 +1,12 @@
 """qmcp.proposals — the hub asks, the operator accepts.
 
 A proposal is the options of one `qmcp` command, never a plan or a list of
-commands: create a project, edit one, add a dump sink, change or remove a
-lead, change a lead's firewall, delete a project, open a guarded qube for a
-while, manage a qube (adopt it into AI space, or un-guard it), revoke one, and
-install exact packages into a template in AI space (0.9.28). Only the hub submits them (`qmcp.SubmitProposal`) and
+commands: create a project (with its dump sink or not), edit one, change or remove a
+lead, change a lead's firewall, delete a project, manage a qube (adopt it into AI space, or
+un-guard it), or revoke one. Only the hub submits them (`qmcp.SubmitProposal`) and
 polls them (`qmcp.ProposalStatus`); the operator accepts or rejects them in the
 window, which runs `qmcp proposal accept N --sha256 H` or `qmcp proposal reject
-N`, or with those commands in a dom0 terminal. Nothing changes until the
+N`, or with those commands in a terminal in qmcp-mgmt. Nothing changes until the
 operator accepts: the hub cannot create a project, remove a lead or give a
 lead a network by itself.
 
@@ -16,7 +15,7 @@ lead a network by itself.
   see. The fleet is checked when the operator accepts, by the command's own
   checks, against the fleet as it is then; `accepted` or `failed` then tells
   the hub whether the names it used exist.
-- **dom0 stores its own copy**: the normal form `normalise()` returns, written
+- **qmcp-mgmt stores its own copy**: the normal form `normalise()` returns, written
   once as canonical JSON. Its sha256 is the proposal's fingerprint. The window
   shows it and passes it to `accept`, which refuses a stored file that no
   longer hashes to it: what the operator read is what runs.
@@ -43,33 +42,23 @@ lead a network by itself.
   window shows as the old and new rules, and anything that makes a qube a
   model qube or takes one away (it touches a guarded qube; a model qube that
   would serve a second project is named, with what sharing one means), and
-  every `qube-open`, `qube-manage`, `qube-revoke` and `template-install`,
+  every `qube-manage` and `qube-revoke`,
   always, with what each would do to that qube as the fleet is now if the
   command takes it (`show`'s plan names the refusals it can see). The window shows
   the reasons, and `accept` refuses without `--yes TICK`, the digest of the
   reasons shown, while there are any.
 - **The hub learns a state word only**: pending, accepted, rejected, expired or
   failed, plus its own stored proposal. Never the command's report, which
-  holds dom0's exception classes and the operator's view of the fleet.
-- **An anonymous project** (0.9.23) may be proposed: `anonymous: true`, and
-  `hub_sees: true` for one the hub may see. It carries no label and no lead
-  name, since dom0 picks the label at random and the hub is never told what
-  was created; its lead comes from a template; it always takes the second
-  tick. After that only the operator changes a hidden one: accepting a
-  proposal that names it fails as for a project that does not exist.
-- **A qube of a hidden project** named by `qube-manage`, `qube-revoke` or
-  `template-install` fails at accept exactly as a name that does not exist
-  does, and the second tick says nothing about it.
+  holds qmcp-mgmt's exception classes and the operator's view of the fleet.
 - **At most 10 pending, each for 7 days.** Expiry is read, not run: a pending
   proposal older than that is expired whenever it is looked at. No timer.
 - **Announced** by a desktop notification whose text is fixed (the number,
   never the hub's words, because notification servers render markup in the
   body), one per submit, best-effort.
 
-The store is `/var/lib/qmcp/proposals/`, root:qubes 2770, declared in tmpfiles
-(which the installer installs and applies): the services, a non-root dom0 user
-in `qubes`, write proposals there (0640), and the operator's accept and reject,
-as root, write the decisions beside them. `/run/qmcp/state/proposals.lock` serialises
+The store is `/var/lib/qmcp/proposals/`, declared in tmpfiles: the services
+write proposals there, and the operator's accept and reject write the
+decisions beside them. `/run/qmcp/state/proposals.lock` serialises
 submits, rejects and an accept's check and mark. An accept takes the project
 commands' locks first, then the store's, and lets the store's go once the
 proposal is marked: the mark keeps every other accept and reject of that
@@ -86,7 +75,7 @@ import re
 import shlex
 import time
 
-from qmcp import audit, budget, core, firewall, inqube, projects
+from qmcp import audit, budget, core, firewall, names, projects
 
 PROPOSALS_DIR = "/var/lib/qmcp/proposals"
 LOCK_PATH = "/run/qmcp/state/proposals.lock"
@@ -113,11 +102,10 @@ REPORT_LINES = 200
 REPORT_WIDTH = 300
 NOTIFY_TIMEOUT_S = 5.0
 
-TYPES = ("project-create", "project-edit", "project-dump", "project-lead", "project-firewall",
-         "project-delete", "qube-open", "qube-manage", "qube-revoke", "template-install")
+TYPES = ("project-create", "project-edit", "project-lead", "project-firewall",
+         "project-delete", "qube-manage", "qube-revoke")
 #: The types that name one qube rather than a project: the field it is in.
-QUBE_FIELD = {"qube-open": "qube", "qube-manage": "qube", "qube-revoke": "qube",
-              "template-install": "template"}
+QUBE_FIELD = {"qube-manage": "qube", "qube-revoke": "qube"}
 #: The states the hub may learn.
 STATES = ("pending", "accepted", "rejected", "expired", "failed")
 DECIDED = ("accepted", "rejected", "failed")
@@ -153,7 +141,7 @@ def tick_digest(reasons) -> str | None:
 
 class Invalid(ValueError):
     """The request does not have the shape of a proposal. The message names the
-    caller's own fields, and nothing of dom0's but the reserved name prefix."""
+    caller's own fields, and nothing of qmcp-mgmt's but the reserved name prefix."""
 
 
 class Refused(Exception):
@@ -230,16 +218,12 @@ def _quota(value) -> int:
     return value
 
 
-def _key(value, hub: bool = False) -> str:
-    """A project by its label, or `p00` where the hub's slot can have the thing
-    (a dump sink). Never by another slot: by the time the operator accepts, a
-    slot can hold a project the proposal was not about."""
-    if isinstance(value, str):
-        if hub and value == projects.HUB_SLOT:
-            return value
-        if projects.label_refusal(value) is None:
-            return value
-    raise Invalid("project: a project's label" + (", or p00" if hub else ""))
+def _key(value) -> str:
+    """A project by its label, never by its slot: by the time the operator
+    accepts, a slot can hold a project the proposal was not about."""
+    if isinstance(value, str) and projects.label_refusal(value) is None:
+        return value
+    raise Invalid("project: a project's label")
 
 
 def _lead(value) -> dict:
@@ -252,8 +236,7 @@ def _lead(value) -> dict:
 
 def _lead_class(out: dict, req: dict, lead: dict) -> dict:
     """A fresh lead made from a template may be a StandaloneVM. Joins the
-    normal form only as "standalone" (0.9.27), so a proposal stored before
-    reads back as itself; "appvm" is the default and is left out."""
+    normal form only as "standalone"; "appvm" is the default and is left out."""
     value = req.get("lead_class")
     if value is None or value == "appvm":
         return out
@@ -307,17 +290,14 @@ def _model_qube(value, allow_none: bool) -> str:
 
 
 #: Per type, the fields that join the normal form only when given (see below).
-OPTIONAL = {"project-create": frozenset({"model", "model_qube", "anonymous", "hub_sees",
-                                         "lead_class"}),
+OPTIONAL = {"project-create": frozenset({"model", "model_qube", "lead_class"}),
             "project-lead": frozenset({"model", "add_old_network", "model_qube", "lead_class"}),
-            "project-firewall": frozenset({"model", "rules", "model_qube"}),
-            "qube-revoke": frozenset({"remove"})}
+            "project-firewall": frozenset({"model", "rules", "model_qube"})}
 
 
 def _optional(out: dict, req: dict, model_qube_none: bool = False) -> dict:
-    """Fields added in 0.9.21 and 0.9.22 join the normal form only when given,
-    so a proposal stored by an earlier version still reads back as itself: its
-    fingerprint, which the operator may already have seen, does not change."""
+    """These fields join the normal form only when given (`OPTIONAL`), which
+    keeps a stored proposal to what the hub asked for."""
     if req.get("model") is not None:
         out["model"] = _model(req["model"])
     if req.get("add_old_network") is not None and _bool(req["add_old_network"], "add_old_network"):
@@ -334,8 +314,8 @@ def _optional(out: dict, req: dict, model_qube_none: bool = False) -> dict:
 
 
 def _default_sink(key: str) -> str:
-    """The sink's name when none is given, as the command names it."""
-    return "hub-dump" if key == projects.HUB_SLOT else f"{key}-dump"
+    """A new project's sink name, as `project create --dump` names it."""
+    return names.sink_name(None if key == projects.HUB_SLOT else key)
 
 
 def _sink_refusal(key: str, prefix) -> str | None:
@@ -355,37 +335,20 @@ def _sink_refusal(key: str, prefix) -> str | None:
 def _create(req: dict, prefix) -> dict:
     _fields(req, {"lead", "networks", "quota"},
             {"label", "lead_netvm", "lead_name", "templates", "dump", "model", "model_qube",
-             "anonymous", "hub_sees", "lead_class"})
-    anonymous = _bool(req.get("anonymous", False), "anonymous")
-    hub_sees = _bool(req.get("hub_sees", False), "hub_sees")
+             "lead_class"})
     lead = _lead(req["lead"])
     dump = _bool(req.get("dump", False), "dump")
-    if anonymous:
-        # dom0 picks the label, and the hub is never told what was created.
-        if req.get("label") is not None:
-            raise Invalid("label: an anonymous project's label is picked by dom0; leave it out")
-        if req.get("lead_name") is not None:
-            raise Invalid("lead_name: an anonymous project's lead is named by dom0; leave it out")
-        if lead["from"] != "template":
-            raise Invalid('lead.from: an anonymous project\'s lead is made fresh: "template"')
-        label = None
-    else:
-        if hub_sees:
-            raise Invalid("hub_sees: goes with anonymous: true")
-        if "label" not in req:
-            raise Invalid("label: missing")
-        label = req["label"]
-        why = projects.label_refusal(label)
-        if why:
-            raise Invalid(f"label: {why}")
-        if dump and _sink_refusal(label, prefix):
-            raise Invalid(f"dump: {_sink_refusal(label, prefix)}: choose another label, or "
-                          f"propose the sink with a name once the project exists")
-    space = None if prefix is None or label is None else f"{prefix}{label}-"
-    extra = {"anonymous": True} if anonymous else {}
-    if hub_sees:
-        extra["hub_sees"] = True
-    return extra | {"label": label, "lead": lead,
+    if "label" not in req:
+        raise Invalid("label: missing")
+    label = req["label"]
+    why = projects.label_refusal(label)
+    if why:
+        raise Invalid(f"label: {why}")
+    if dump and _sink_refusal(label, prefix):
+        raise Invalid(f"dump: {_sink_refusal(label, prefix)}: choose another label, or "
+                      f"ask the operator for a sink once the project exists")
+    space = None if prefix is None else f"{prefix}{label}-"
+    return {"label": label, "lead": lead,
             "lead_netvm": _lead_netvm(req.get("lead_netvm"), lead),
             "lead_name": _lead_name(req.get("lead_name"), lead, prefix, space),
             # The lead's own template joins the list at accept when it is in AI
@@ -396,13 +359,6 @@ def _create(req: dict, prefix) -> dict:
                               _list_network),
             "quota": _quota(req["quota"]),
             "dump": dump} | _optional({}, req) | _lead_class({}, req, lead)
-
-
-def _hidden(records: dict, key) -> bool:
-    """Is the project `key` names hidden from the hub? Then no proposal may
-    name it."""
-    target = projects.find(records, key) if isinstance(key, str) else None
-    return target is not None and target.hidden
 
 
 def _edit(req: dict, prefix) -> dict:
@@ -437,48 +393,6 @@ def _edit(req: dict, prefix) -> dict:
     return out
 
 
-def _dump(req: dict, prefix) -> dict:
-    _fields(req, {"project"}, {"name"})
-    key = _key(req["project"], hub=True)
-    name = req.get("name")
-    if name is not None:
-        _qube(name, "name")
-        if prefix is not None and name.startswith(prefix):
-            raise Invalid(f"name: a dump sink is named outside {prefix}")
-    elif _sink_refusal(key, prefix):
-        raise Invalid(f"name: {_sink_refusal(key, prefix)}: give the sink a name")
-    return {"project": key, "name": name}
-
-
-def _open_window(req: dict, prefix) -> dict:
-    """A window on a guarded qube. The shape only: submit looks no name
-    up, so this is no oracle over a qube the hub cannot see, and it says
-    nothing about whether the qube may be opened — `qmcp open`'s own refusals
-    decide that at accept, on the fleet as it is then.
-
-    `for` is parsed here, so a duration the command would refuse is refused at
-    submit rather than at accept, and is STORED AS SENT: the parser takes only
-    the bare form (no whitespace, no line break), so the hub's own words are
-    already the normal form, and the operator reads them in the command built
-    from them. The other fields are stored in the normal form `normalise`
-    returns. The accept parses `for` again, with the same parser.
-    """
-    from qmcp import fleet
-    _fields(req, {"qube", "for"}, {"firewall"})
-    name = _qube(req["qube"], "qube")
-    if not isinstance(req["for"], str):
-        raise Invalid("for: a duration as text, e.g. 90s, 30m, 2h")
-    try:
-        seconds = fleet.duration_seconds(req["for"])
-    except fleet.RoleError as e:
-        raise Invalid(f"for: {e}") from None
-    if seconds <= 0 or seconds > fleet.WINDOW_MAX_S:
-        raise Invalid(f"for: above zero and at most {fleet.WINDOW_MAX_S // 3600}h")
-    firewall = req.get("firewall")
-    return {"qube": name, "for": req["for"],
-            "firewall": False if firewall is None else _bool(firewall, "firewall")}
-
-
 def _manage(req: dict, prefix) -> dict:
     """`qmcp manage QUBE`: adopt a qube into AI space, or take a guarded one
     out of the guarded state. The shape only, as for every type."""
@@ -487,33 +401,12 @@ def _manage(req: dict, prefix) -> dict:
 
 
 def _revoke(req: dict, prefix) -> dict:
-    """`qmcp revoke QUBE [--no-shutdown] [--remove]`. The normal form carries
-    `shutdown` whether or not it was sent, so it reads back as itself, and
-    `remove` only when it is true, so a proposal stored before it existed
-    reads back as itself too. A remove kills first, so it never keeps the
-    qube running."""
-    _fields(req, {"qube"}, {"shutdown", "remove"})
+    """`qmcp revoke QUBE [--no-shutdown]`. The normal form carries `shutdown`
+    whether or not it was sent."""
+    _fields(req, {"qube"}, {"shutdown"})
     shutdown = req.get("shutdown")
-    out = {"qube": _qube(req["qube"], "qube"),
-           "shutdown": True if shutdown is None else _bool(shutdown, "shutdown")}
-    remove = req.get("remove")
-    if remove is not None and _bool(remove, "remove"):
-        if not out["shutdown"]:
-            raise Invalid("remove: a removed qube is killed first, so shutdown cannot be false")
-        out["remove"] = True
-    return out
-
-
-def _install(req: dict, prefix) -> dict:
-    """`qmcp template install TEMPLATE PKG...`: exact package names, in the
-    order sent. The shape here is the command's own (`inqube.packages_refusal`);
-    whether each is a package's exact name is checked inside the template."""
-    _fields(req, {"template", "packages"}, set())
-    name = _qube(req["template"], "template")
-    why = inqube.packages_refusal(req["packages"])
-    if why:
-        raise Invalid(f"packages: {why}")
-    return {"template": name, "packages": list(req["packages"])}
+    return {"qube": _qube(req["qube"], "qube"),
+            "shutdown": True if shutdown is None else _bool(shutdown, "shutdown")}
 
 
 def _lead_change(req: dict, prefix) -> dict:
@@ -578,10 +471,10 @@ def _delete(req: dict, prefix) -> dict:
     return {"project": _key(req["project"])}
 
 
-_NORMALISE = {"project-create": _create, "project-edit": _edit, "project-dump": _dump,
+_NORMALISE = {"project-create": _create, "project-edit": _edit,
               "project-lead": _lead_change, "project-firewall": _lead_firewall,
-              "project-delete": _delete, "qube-open": _open_window, "qube-manage": _manage,
-              "qube-revoke": _revoke, "template-install": _install}
+              "project-delete": _delete, "qube-manage": _manage,
+              "qube-revoke": _revoke}
 
 
 def normalise(req, prefix: str | None = None) -> dict:
@@ -632,7 +525,7 @@ def _dir(directory) -> str:
 class Entry:
     """One proposal on disk: its stored record and bytes, and its decision."""
 
-    __slots__ = ("id", "record", "data", "decision", "decided", "claim", "problem")
+    __slots__ = ("id", "record", "data", "decision", "decided", "claim", "problem", "owner")
 
     def __init__(self, pid: int) -> None:
         self.id = pid
@@ -642,6 +535,7 @@ class Entry:
         self.decided = False    # a decision file exists, whether or not it parses
         self.claim = None       # an accept's claim: None, "running" or "stale"
         self.problem = None     # why the record or the decision does not read
+        self.owner = None       # the caller the file names, even when it does not read
 
     @property
     def sha256(self):
@@ -692,7 +586,7 @@ class Entry:
 
 
 def _read_bytes(path: str) -> bytes:
-    # The store is the services' group's to write: no link, no FIFO.
+    # No link, no FIFO: a plain file of the store's.
     with os.fdopen(core.open_run_file(path), "rb") as fh:
         data = fh.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
@@ -701,6 +595,7 @@ def _read_bytes(path: str) -> bytes:
 
 
 def _load_record(entry: Entry, path: str) -> None:
+    rec = None
     try:
         data = _read_bytes(path)
         rec = json.loads(data)
@@ -711,13 +606,18 @@ def _load_record(entry: Entry, path: str) -> None:
         if normalise(rec["proposal"]) != rec["proposal"]:
             raise ValueError("not in normal form")
         if canonical(rec) != data:
-            raise ValueError("not as dom0 wrote it")
+            raise ValueError("not as qmcp-mgmt wrote it")
     except Exception as e:
         # Whatever a file makes the parser do, it is unreadable, never pending.
         entry.problem = f"proposal file: {e}" if isinstance(e, ValueError) else \
             f"proposal file: cannot read ({type(e).__name__})"
+        # Whose it was, when the file says so: the hub that submitted a kind
+        # this release dropped still sees its id, as failed, never as unknown.
+        if (isinstance(rec, dict) and rec.get("id") == entry.id
+                and isinstance(rec.get("caller"), str) and projects.valid_qube_name(rec["caller"])):
+            entry.owner = rec["caller"]
         return
-    entry.record, entry.data = rec, data
+    entry.record, entry.data, entry.owner = rec, data, rec["caller"]
 
 
 def _load_decision(entry: Entry, path: str) -> None:
@@ -803,21 +703,16 @@ def _entry(pid: int, directory: str | None = None) -> Entry:
 
 
 class _Locked:
-    """The store's lock: an flock on a file the services and the operator share.
-    Opened with umask 007 whoever opens it first, and declared root:qubes 0660 in
-    tmpfiles, so a root operator creating it never locks the services out."""
+    """The store's lock: an flock on a file the services and the operator share."""
 
     def __init__(self, timeout: float, path: str | None = None) -> None:
         self.timeout, self.path, self.fd = timeout, LOCK_PATH if path is None else path, None
 
     def __enter__(self):
-        old = os.umask(0o007)
         try:
             self.fd = core.open_run_file(self.path, os.O_RDWR | os.O_CREAT)
         except OSError:
             raise Refused("the proposal store is unavailable") from None
-        finally:
-            os.umask(old)
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -835,27 +730,32 @@ class _Locked:
 
 
 def _write_new(path: str, data: bytes, mode: int) -> None:
-    """Write a file that must not exist yet, durably. Never replaces one."""
-    old = os.umask(0o027)
+    """Write a file that must not exist yet, durably. Never replaces one.
+
+    The bytes go to a temporary name first and are linked into place whole:
+    readers list the store without its lock (an accept writes its decision
+    after letting the lock go), and a file seen at its name before its bytes
+    reads as unreadable, which a reject then closes as failed. `os.link`
+    refuses an existing name as O_EXCL did."""
+    d = os.path.dirname(path) or "."
+    tmp = os.path.join(d, f".new-{os.urandom(8).hex()}-{os.path.basename(path)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    finally:
-        os.umask(old)
-    try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
         try:
-            os.unlink(path)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.link(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
         except OSError:
             pass
-        raise
-    os.close(fd)
     try:
-        dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+        dfd = os.open(d, os.O_RDONLY)
         try:
             os.fsync(dfd)
         finally:
@@ -879,12 +779,17 @@ def submit(proposal: dict, caller: str, now: float | None = None,
         record = {"v": SCHEMA, "id": pid, "submitted": _iso(now), "caller": caller,
                   "proposal": proposal}
         data = canonical(record)
-        _write_new(os.path.join(d, f"{pid:06d}.json"), data, 0o640)
+        _write_new(os.path.join(d, f"{pid:06d}.json"), data, 0o600)
     return pid, hashlib.sha256(data).hexdigest(), _iso(now + EXPIRY_S)
 
 
 def _hub_row(e: Entry, now: float) -> dict:
     p = e.proposal
+    if p is None:
+        # A file this release cannot read (a kind it dropped): its state
+        # word, failed unless the operator closed it, and nothing else.
+        return {"id": e.id, "state": e.hub_state(now), "type": None, "title": None,
+                "submitted": None, "expires": None, "sha256": None}
     return {"id": e.id, "state": e.hub_state(now), "type": p["type"],
             "title": p["title"], "submitted": e.record["submitted"], "expires": e.expires(),
             "sha256": e.sha256}
@@ -893,9 +798,10 @@ def _hub_row(e: Entry, now: float) -> dict:
 def hub_view(caller: str, pid: int | None = None, now: float | None = None,
              directory: str | None = None) -> dict:
     """What the hub may know about its proposals: state words, its own stored
-    proposal, never a report or a reason."""
+    proposal, never a report or a reason. One whose file no longer reads is
+    shown as failed (or as the operator closed it) with no type or title."""
     now = time.time() if now is None else now
-    mine = [e for e in entries(directory) if e.record is not None and e.record["caller"] == caller]
+    mine = [e for e in entries(directory) if e.owner == caller]
     if pid is None:
         return {"proposals": [_hub_row(e, now) for e in reversed(mine)]}
     e = next((x for x in mine if x.id == pid), None)
@@ -932,11 +838,7 @@ def command(p: dict) -> str | None:
     t = p["type"]
     argv = None
     if t == "project-create":
-        argv = ["qmcp", "project", "create"] + ([p["label"]] if p["label"] else [])
-        if p.get("anonymous"):
-            argv.append("--anonymous")
-        if p.get("hub_sees"):
-            argv.append("--hub-sees")
+        argv = ["qmcp", "project", "create", p["label"]]
         argv += [f"--lead-{p['lead']['from']}", p["lead"]["qube"]]
         if p.get("lead_class") is not None:
             argv += ["--lead-class", p["lead_class"]]
@@ -984,23 +886,12 @@ def command(p: dict) -> str | None:
             argv += ["--model-qube", p["model_qube"]]
         for rule in p.get("rules", ()):
             argv += ["--rule", rule]
-    elif t == "project-dump":
-        argv = ["qmcp", "project", "dump", p["project"]]
-        if p["name"] is not None:
-            argv += ["--name", p["name"]]
     elif t == "project-delete":
         argv = ["qmcp", "project", "delete", p["project"], "--yes"]
-    elif t == "qube-open":
-        argv = ["qmcp", "open", p["qube"], "--for", p["for"]]
-        if p["firewall"]:
-            argv.append("--firewall")
     elif t == "qube-manage":
         argv = ["qmcp", "manage", p["qube"]]
     elif t == "qube-revoke":
-        argv = ["qmcp", "revoke", p["qube"]] + ([] if p["shutdown"] else ["--no-shutdown"]) \
-            + (["--remove"] if p.get("remove") else [])
-    elif t == "template-install":
-        argv = ["qmcp", "template", "install", p["template"]] + list(p["packages"])
+        argv = ["qmcp", "revoke", p["qube"]] + ([] if p["shutdown"] else ["--no-shutdown"])
     return None if argv is None else shlex.join(argv)
 
 
@@ -1080,8 +971,8 @@ def _model_qube_reasons(app, p: dict, target) -> list:
             out.append(f"the model qube {current} stops serving {target.label}: a remote model "
                        f"replaces it")
         return out
-    who = p.get("label") or p.get("project") or "the new anonymous project"
-    out.append(f"makes {q} the model qube of {who}: dom0 takes it out of p00, removes its "
+    who = p.get("label") or p.get("project")
+    out.append(f"makes {q} the model qube of {who}: qmcp-mgmt takes it out of p00, removes its "
                f"network, guards it and kills it if it runs (unless it is already a guarded "
                f"model qube), and the lead has no network")
     slots = _model_slots_of(app, q)
@@ -1121,15 +1012,17 @@ def _built_on(app, name: str):
     from qmcp import fleet, gateways
     hub = core.read_hub()
     try:
-        enrolled = set(gateways.load())
+        enrolled = gateways.load(app)
     except gateways.GatewaysUnreadable:
         return None
     count, named = 0, []
     try:
-        for vm in list(app.domains):
+        vms = list(app.domains)
+        seen = {core.name_of(v): v for v in vms}
+        for vm in vms:
             if core.name_of(vm) == name or core.klass_of(vm) == "AdminVM":
                 continue
-            if name in {t.name for t in fleet._template_chain(vm)}:
+            if fleet.built_on(vm, seen, name):
                 count += 1
                 if vm.name == hub or vm.name in enrolled:
                     named.append(vm.name)
@@ -1141,18 +1034,14 @@ def _built_on(app, name: str):
 
 
 def _approving(records: dict, name: str) -> list:
-    """The projects that approve `name` as a template, a hidden one marked."""
-    return sorted(f"{r.label or r.slot}" + (" (hidden)" if r.hidden else "")
-                  for r in records.values() if name in r.templates)
+    """The projects that approve `name` as a template."""
+    return sorted(f"{r.label or r.slot}" for r in records.values() if name in r.templates)
 
 
 def _qube_reasons(app, p: dict, records: dict) -> list:
-    """Why `qube-manage`, `qube-revoke` and `template-install` take the second
+    """Why `qube-manage` and `qube-revoke` take the second
     tick: always, with what each would do to that qube as the fleet is now, if
-    the command takes it (`show`'s plan names the refusals it can see). A qube
-    of a hidden project gets only the lines that come from the proposal itself,
-    none read from the fleet: accepting fails as for a name that does not
-    exist, which the plan says."""
+    the command takes it (`show`'s plan names the refusals it can see)."""
     t = p["type"]
     q = p.get(QUBE_FIELD[t])
     try:
@@ -1160,43 +1049,21 @@ def _qube_reasons(app, p: dict, records: dict) -> list:
         unknown = False
     except core.Unreadable:
         vm, tags, unknown = None, None, True
-    hidden = tags is not None and projects.HUBBLIND in tags
     out = []
     if t == "qube-manage":
         out.append(f"MANAGES {q}: the hub may then run commands in it as root, copy files out of "
-                   f"it, write its firewall rules and clone it, with no time limit (it removes it "
-                   f"only if qmcp made it; otherwise only by a proposal you accept) "
-                   f"(an open window is the bounded way into a guarded qube)")
+                   f"it, write its firewall rules, clone it and remove it, with no time limit")
     elif t == "qube-revoke":
-        out.append(f"REVOKES {q}: every qmcp badge comes off, so it leaves AI space and any slot "
-                   f"it is in; after that the hub reaches it only through your dialogs"
-                   + ("" if p.get("remove") else ", and what it left on its disk stays")
+        out.append(f"REVOKES {q}: it is guarded first and keeps {core.GUARDED}, every other qmcp "
+                   f"badge comes off, so it leaves AI space and any slot it is in; after that "
+                   f"the hub reaches it only through your dialogs, and what it left on its "
+                   f"disk stays"
                    + ("; it is killed if it runs, and what the hub had running in it is stopped"
                       if p["shutdown"] else "; it keeps running"))
-        if p.get("remove"):
-            out.append(f"REMOVES {q} after that, with its storage: this cannot be undone, and "
-                       f"what is on its disk is gone (refused, with nothing changed, if it is "
-                       f"guarded, a model qube, listed by a project, or used by other qubes or a "
-                       f"global setting)")
-    else:
-        out.append(f"INSTALLS {len(p['packages'])} package(s) into the template {q} as root, "
-                   f"with its own package manager, from the repositories it already trusts, "
-                   f"and what they depend on: {' '.join(p['packages'])}")
-        out.append("every qube built on it runs them from its first start after the template "
-                   "has shut down; on Arch the install also upgrades the whole template "
-                   "(pacman -Su), as Qubes' own updater does")
-        out.append("the install scripts of each package and each dependency run as root, and a "
-                   "package can itself add a repository or download more software when it is "
-                   "installed (an -installer package, or one that configures repositories): "
-                   "read the names")
-        out.append("an install that would remove an installed package is refused (apt-get "
-                   "--no-remove; dnf never removes one without --allowerasing), and dnf ignores "
-                   "obsoletes; an installed package may still be upgraded when a new one needs "
-                   "it, and on Arch -Su upgrades and replaces what the repositories say")
     if unknown:
         out.append(f"{q} could not be looked up, so what this changes is not known")
         return out
-    if vm is None or hidden:
+    if vm is None:
         return out
     if tags is None:
         out.append(f"{q}'s badges could not be read, so what else this changes is not known")
@@ -1211,8 +1078,7 @@ def _qube_reasons(app, p: dict, records: dict) -> list:
                    f"on it would run what changes in it is not known")
     users = _approving(records, q) if is_template is not False else []
     serves = sorted(projects.model_slots(tags))
-    is_open = bool(tags & {core.OPEN, core.OPEN_FW})
-    if is_template is not False and t in ("qube-manage", "template-install"):
+    if is_template is not False and t == "qube-manage":
         built = _built_on(app, q)
         if built is None:
             out.append(f"which qubes are built on {q} could not be read")
@@ -1220,7 +1086,15 @@ def _qube_reasons(app, p: dict, records: dict) -> list:
             out.append(f"{built[0]} qube(s) are built on {q}"
                        + (f", among them {', '.join(built[1])} (the hub or an enrolled gateway, "
                           f"which applies AI space's egress rules)" if built[1] else ""))
+        # qmcp-mgmt lists only its scope and the qubes tagged qmcp-use: your
+        # own qubes built on it are not counted, so that is said, every time.
+        out.append(f"qmcp cannot see qubes outside AI space that are not tagged {core.USE_TAG}: any "
+                   f"of yours built on {q} would run what the hub puts in it")
     if t == "qube-manage":
+        # qmcp-mgmt has no device method (the operator attaches by hand), so
+        # it cannot tell whether the qube holds one: said, every time.
+        out.append(f"qmcp cannot see {q}'s devices: if it holds a PCI device (a USB or network "
+                   f"controller), the hub gets root over that device")
         if core.UMBRELLA not in tags:
             out.append(f"brings {q} into AI space: today the hub cannot see it")
         elif core.GUARDED in tags:
@@ -1242,41 +1116,17 @@ def _qube_reasons(app, p: dict, records: dict) -> list:
             out.append(f"{q} is a disposable template: a disposable dom0 or the hub starts from "
                        f"it takes its tags, so joins AI space managed, not guarded, and the hub "
                        f"may run commands in it")
-        if is_open:
-            out.append(f"{q} is open to the hub now: managing it ends the window, with no kill")
         if serves:
             out.append(f"{q} is the model qube of {', '.join(serves)}: while it is managed the hub "
                        f"may operate it, and qmcp check warns until it is guarded again")
-        from qmcp import fleet
-        # Judged as the gate would judge the fleet after it, never from the
-        # list alone: a template in the chain of a lead or a member, off the
-        # approved list, stops a project too. A judgement that cannot be made
-        # is said, never dropped.
-        try:
-            labels = fleet._would_stop(app, overlay={q: fleet.tags_after_manage(tags)},
-                                       detail=False)
-        except fleet.RoleError:
-            labels = ["(cannot tell)"]
-        hidden_labels = {r.label for r in records.values() if r.hidden}
-        unsure = sorted(x for x in labels if "(cannot tell" in x)
-        stopped = sorted(f"{x} (hidden)" if x in hidden_labels else x
-                         for x in labels if x not in unsure)
-        if stopped:
-            out.append(f"the anonymity gate stops {', '.join(stopped)} right after: an anonymous "
-                       f"project's templates and model qube must be guarded")
-        if unsure:
-            out.append(f"whether the anonymity gate stops a project right after could not be "
-                       f"told: {'; '.join(unsure)}")
     elif t == "qube-revoke":
         slots = sorted(projects.member_slots(tags))
         if slots:
             out.append(f"it leaves {', '.join(slots)}, with what it holds")
-        if is_open:
-            out.append(f"{q} is open to the hub now: revoking it ends the window")
         try:
             gateway = core.is_gateway(vm)
             disposable = core.klass_of(vm) == "DispVM"
-            # A named disposable is kept when it stops; one Qubes made for a
+            # A kept disposable (auto_cleanup off) stays when it stops; one Qubes made for a
             # single use is removed (its auto_cleanup).
             cleaned = bool(vm.auto_cleanup) if disposable else False
         except Exception:
@@ -1294,11 +1144,6 @@ def _qube_reasons(app, p: dict, records: dict) -> list:
         if users:
             out.append(f"{q} is a template the projects {', '.join(users)} approve: their leads can "
                        f"no longer spawn from it")
-    else:
-        if users:
-            out.append(f"the projects {', '.join(users)} approve {q}")
-        if core.UMBRELLA in tags and core.GUARDED not in tags:
-            out.append(f"{q} is managed: the hub could install them itself")
     return out
 
 
@@ -1308,37 +1153,8 @@ def second_tick(app, p: dict, records: dict) -> list:
     from qmcp import fleet
     t, reasons = p["type"], []
     target = projects.find(records, p["project"]) if "project" in p else None
-    if target is not None and target.hidden:
-        # The hub may not name a hidden project: accepting fails, as for a
-        # project that does not exist, so nothing here is said about it.
-        target = None
-    if t == "project-create" and p.get("anonymous"):
-        reasons.append("creates an anonymous project: dom0 picks its label and the hub is "
-                       "never told what was created; after this only you change it"
-                       if not p.get("hub_sees") else
-                       "creates an anonymous project the hub may see and operate: hidden from "
-                       "the network, not from the hub or its model provider")
-        if not p.get("hub_sees"):
-            reasons.append(f"WARNING: {fleet.HIDDEN_WARNING}")
-    if t == "qube-open":
-        # Always: anything touching a guarded or sealed qube needs the
-        # second tick, and this is the only proposal that opens one. The
-        # window shows these words in red: they are the disclaimer.
-        reasons.append(f"OPENS the guarded qube {p['qube']} to the hub for "
-                       f"{p['for']}: while it is open the hub may run "
-                       f"commands in it as root and copy files in, which is what guarded "
-                       f"normally refuses")
-        if p["firewall"]:
-            reasons.append(f"and lets the hub write {p['qube']}'s firewall rules, which are "
-                           f"otherwise yours alone")
-        reasons.append("the window closes by itself, at every boot, and on Seal, which kills "
-                       "the qube if it is running")
-        warning = fleet.hidden_open_warning(app, p["qube"])
-        if warning:
-            reasons.append(f"WARNING: {warning}")
-    if t in ("qube-manage", "qube-revoke", "template-install"):
-        # Always: adopting or revoking a qube needs the second tick, and so
-        # does a template's root, which every qube built on it runs.
+    if t in ("qube-manage", "qube-revoke"):
+        # Always: adopting or revoking a qube needs the second tick.
         reasons += _qube_reasons(app, p, records)
     if t == "project-delete" and target is None:
         reasons.append(f"deletes the project {p['project']}")
@@ -1410,46 +1226,19 @@ def second_tick(app, p: dict, records: dict) -> list:
     return reasons
 
 
-class _Unsure(Exception):
-    """A read the hidden checks need did not happen: whether the proposal
-    names a hidden project's qube is not known. Accept refuses before the
-    mark, so nothing runs and the proposal stays pending."""
-
-
-def _refuse_hidden(app, p: dict, records: dict) -> None:
-    """The hidden checks, for accept to make under the locks before the mark.
-    A proposal naming a hidden anonymous project, or one of its qubes, raises
-    the command's own error for a name that does not exist (accept then fails
-    it after the mark, as the command would fail for that name); a read the
-    check needs that fails raises `_Unsure`."""
-    from qmcp import fleet
-    t = p["type"]
-    if "project" in p and _hidden(records, p["project"]):
-        raise fleet.ProjectError(f"no project '{p['project']}'")
-    if t.startswith("project-"):
-        _refuse_hidden_names(app, p, records)
-    if t in ("qube-manage", "qube-revoke", "template-install"):
-        _refuse_hidden_qube(app, p)
-
-
-def _execute(app, p: dict, gate_held: bool = False) -> list:
-    """Run the command a proposal is the options of; returns its report. The
-    hidden checks are accept's, made before it (`_refuse_hidden`)."""
+def _execute(app, p: dict) -> list:
+    """Run the command a proposal is the options of; returns its report."""
     from qmcp import fleet
     t = p["type"]
     if t == "project-create":
         return fleet.create_project(app, p["label"], p["lead"]["from"], p["lead"]["qube"],
                                     p["templates"], p["networks"], p["quota"], p["lead_netvm"],
                                     p["dump"], p["lead_name"], p.get("model"),
-                                    p.get("model_qube"), bool(p.get("anonymous")),
-                                    bool(p.get("hub_sees")),
-                                    lead_class=p.get("lead_class", "appvm"))
+                                    p.get("model_qube"), lead_class=p.get("lead_class", "appvm"))
     if t == "project-edit":
         return fleet.edit_project_changes(app, p["project"], p["add_templates"],
                                           p["remove_templates"], p["add_networks"],
                                           p["remove_networks"], p["default_network"], p["quota"])
-    if t == "project-dump":
-        return fleet.add_dump(app, p["project"], p["name"])
     if t == "project-lead":
         if p["remove"]:
             return fleet.remove_lead(app, p["project"])
@@ -1462,22 +1251,14 @@ def _execute(app, p: dict, gate_held: bool = False) -> list:
                                        model_qube=p.get("model_qube"))
     if t == "project-delete":
         return fleet.delete_project(app, p["project"])
-    if t == "qube-open":
-        # Parsed again here, by the same parser that refused a bad duration at
-        # submit: the stored proposal holds the hub's own words.
-        return fleet.open_window_report(app, p["qube"], fleet.duration_seconds(p["for"]),
-                                        firewall=p["firewall"], gate_held=gate_held)
     if t == "qube-manage":
         report = fleet.Report()
         report.append(fleet.manage(app, p["qube"], from_hub=True))
         return report
     if t == "qube-revoke":
         report = fleet.Report()
-        report.append(fleet.revoke(app, p["qube"], shutdown=p["shutdown"], from_hub=True,
-                                   remove=bool(p.get("remove"))))
+        report.append(fleet.revoke(app, p["qube"], shutdown=p["shutdown"], from_hub=True))
         return report
-    if t == "template-install":
-        return install_report(app, p["template"], p["packages"])
     raise Refused(f"unknown type {t}")
 
 
@@ -1499,8 +1280,6 @@ def _refusal_seen(app, p: dict, vm, tags):
     from qmcp import fleet
     name = p[QUBE_FIELD[p["type"]]]
     try:
-        if p["type"] == "template-install":
-            return inqube.install_refusal(vm, name)
         if core.klass_of(vm) == "AdminVM":
             return f"{name} is dom0"
         hub = core.read_hub()
@@ -1510,7 +1289,7 @@ def _refusal_seen(app, p: dict, vm, tags):
             return f"{name} is the hub"
         if tags is None:
             return None
-        if "ai-dump" in tags:
+        if projects.DROP_BOX in tags:
             return f"{name} is a drop box"
         if core.QUARANTINE in tags:
             return f"{name} is held for your review"
@@ -1519,14 +1298,10 @@ def _refusal_seen(app, p: dict, vm, tags):
             led = _recorded_lead_of(name)
             if led is not None:
                 return f"{name} is the lead of {led}"
-        # In the command's own order (`fleet._manage`): the slot badges, the
-        # devices, then the qubes built on it.
+        # In the command's own order (`fleet._manage`): the slot badges, then
+        # the qubes built on it.
         if p["type"] == "qube-manage" and (why := fleet.slot_badge_refusal(tags, name)):
             return why.replace(f"'{name}'", name, 1)
-        if p["type"] == "qube-manage":
-            held = fleet.pci_devices(vm)
-            if held:
-                return f"{name} holds {held} PCI device(s), which a hub's proposal cannot manage"
         if p["type"] == "qube-manage":
             outside = fleet.outside_dependants(app, name)
             if outside:
@@ -1536,128 +1311,13 @@ def _refusal_seen(app, p: dict, vm, tags):
         if p["type"] == "qube-manage" and core.is_gateway(vm):
             return f"{name} provides network, and gateways are always guarded"
         if p["type"] == "qube-revoke" and not p["shutdown"] and (
-                core.GUARDED not in tags or tags & {core.OPEN, core.OPEN_FW}):
+                core.GUARDED not in tags):
             return (f"the hub could run commands in {name}, so a hub's proposal to revoke it "
                     f"kills it")
-        if p["type"] == "qube-revoke" and p.get("remove"):
-            why = fleet._remove_refusal(app, vm, name, tags, plan=True)
-            if why:
-                return why.replace(f"'{name}'", name)
     except (core.Unreadable, fleet.RoleError):
         return None
     return None
 
-
-def _hidden_names(p: dict) -> list:
-    """(qube name, the command's own words for it when it does not exist) for
-    every qube a project proposal names that the command would look up: a
-    lead's clone source or promoted qube, an approved template, a model qube."""
-    out = []
-    lead = p.get("lead") or {}
-    if lead.get("from") in ("clone", "promote"):
-        q = lead["qube"]
-        out.append((q, f"no qube '{q}' in AI space"))
-    for t in list(p.get("templates") or ()) + list(p.get("add_templates") or ()):
-        out.append((t, f"'{t}' is not a template or disposable template in AI space"))
-    mq = p.get("model_qube")
-    if mq is not None and mq != NONE:
-        out.append((mq, f"'{mq}' cannot be a model qube: no such qube"))
-    return out
-
-
-def _refuse_hidden_names(app, p: dict, records: dict) -> None:
-    """A project proposal that names a hidden project's qube (a disposable
-    template, a model qube, a lead's source) fails as one naming a qube that
-    does not exist, in the command's own words for that, before the command
-    reads anything else about it. A qube that cannot be looked up, or whose
-    tags cannot be read, is `_Unsure`, since it may be one. A disposable
-    template a hidden project's record names counts as hidden even without
-    its badge, so this layer and the command's share refusal decide on the
-    same facts and the hub learns nothing from which of them refused."""
-    from qmcp import fleet
-    by_hidden = {t for r in records.values() if r.hidden for t in r.templates}
-    for name, missing in _hidden_names(p):
-        if not core.valid_qube_name(name):
-            continue                        # the command refuses it in its own words
-        try:
-            present = name in app.domains
-        except Exception:
-            raise _Unsure(f"'{name}' cannot be looked up") from None
-        if not present:
-            continue
-        try:
-            tags = core.tags_of(app.domains[name])
-        except core.Gone:
-            continue
-        except core.Unreadable:
-            raise _Unsure(f"'{name}''s badges cannot be read") from None
-        if projects.HUBBLIND in tags:
-            raise fleet.ProjectError(missing)
-        if name in by_hidden:
-            try:
-                dvmt = core.is_dvmt(app.domains[name])
-            except core.Unreadable:
-                raise _Unsure(f"whether '{name}' is a disposable template cannot be read") from None
-            if dvmt:
-                raise fleet.ProjectError(missing)
-
-
-def _refuse_hidden_qube(app, p: dict) -> None:
-    """A qube of a hidden project, named by the hub, fails as a name that does
-    not exist: the same message as the command gives for one. A qube that
-    cannot be looked up, or whose tags cannot be read, is `_Unsure`, since it
-    may be one. The command makes the hub's other refusals itself, on the
-    tags it reads (`from_hub`)."""
-    from qmcp import fleet
-    name = p[QUBE_FIELD[p["type"]]]
-    try:
-        vm, tags = _named_qube(app, p)
-    except core.Unreadable:
-        raise _Unsure(f"'{name}' cannot be looked up") from None
-    if vm is not None and tags is None:
-        raise _Unsure(f"'{name}''s badges cannot be read")
-    if p["type"] == "template-install" and tags is not None and projects.HUBBLIND in tags:
-        # The install's own words for a name that does not exist (its own
-        # refusal of a hidden project's template names it as one). For a
-        # manage or a revoke the command refuses it itself, on its own read.
-        raise fleet.RoleError(f"no qube '{name}'")
-
-
-def install_report(app, name: str, packages) -> "list":
-    """`qmcp template install`, as a report: a refusal before the install's
-    script ran is a RoleError, a script that failed or did not finish a failed
-    step, and the template's own last lines follow, escaped and said to be its
-    words."""
-    from qmcp import fleet
-    try:
-        r = inqube.install(app, name, packages)
-    except (inqube.InQubeError, core.Unreadable) as e:
-        raise fleet.RoleError(str(e)) from None
-    report = fleet.Report()
-    line = f"{r['qube']}: {r['status']}: {' '.join(r['packages'])}"
-    if r["ok"]:
-        report.append(line)
-    else:
-        report.fail(line)
-    if r["started"] and r.get("stopped"):
-        report.append(f"{r['qube']} was started for this and shut down again"
-                      + (": the qubes built on it get the packages at their next start"
-                         if r["ok"] else ""))
-    elif r["started"]:
-        report.fail(f"{r['qube']} was started for this, and its shutdown did not complete: "
-                    f"qvm-shutdown {r['qube']}, or qvm-kill {r['qube']}")
-    elif r["ok"]:
-        report.append(f"{r['qube']} keeps running: the qubes built on it get the packages once "
-                      f"it has shut down and they start again")
-    if r["lines"]:
-        report.append(f"the last lines {r['manager']} wrote in {r['qube']}, escaped:")
-        report += [f"  {line}" for line in r["lines"]]
-    return report
-
-
-#: The types whose command may run for minutes: their accept lets the project
-#: commands' locks go once the proposal is marked.
-LONG_TYPES = frozenset({"template-install"})
 
 #: Every field of `qmcp proposal show --json`. The window shows each one.
 SHOW_FIELDS = ("id", "state", "type", "title", "subject", "caller", "submitted", "expires",
@@ -1692,12 +1352,6 @@ def show(app, pid: int, now: float | None = None, directory: str | None = None) 
     doc["second_tick"] = second_tick(app, p, records)
     doc["tick"] = tick_digest(doc["second_tick"])
     target = projects.find(records, p["project"]) if "project" in p else None
-    hidden = target is not None and target.hidden
-    if hidden:
-        # Accepting fails, as for a project that does not exist (`_execute`),
-        # so nothing is computed from its record: no before, no after, and no
-        # plan naming its qubes.
-        target = None
     if p["type"] == "project-edit" and target is not None and target.label:
         doc["before"] = {"templates": list(target.templates),
                          "networks": [NONE if n is None else n for n in target.networks],
@@ -1734,7 +1388,7 @@ def show(app, pid: int, now: float | None = None, directory: str | None = None) 
                             "model_qube": None if p.get("model") else view["model_qube"],
                             "rules": firewall.endpoint_rules(p["model"]) if p.get("model")
                             else list(p["rules"])}
-    if p["type"] in ("qube-manage", "qube-revoke", "template-install"):
+    if p["type"] in ("qube-manage", "qube-revoke"):
         name = p[QUBE_FIELD[p["type"]]]
         try:
             vm, tags = _named_qube(app, p)
@@ -1744,9 +1398,6 @@ def show(app, pid: int, now: float | None = None, directory: str | None = None) 
             doc["plan"] = f"{name} could not be looked up now: read it again before you decide"
         elif vm is None:
             doc["plan"] = f"there is no qube {name} now: accepting it will fail"
-        elif tags is not None and projects.HUBBLIND in tags:
-            doc["plan"] = (f"{name} is a qube of a hidden project: accepting it fails, as for a "
-                           f"name that does not exist, and the hub is told only that")
         elif p["type"] == "qube-revoke" and tags is not None and core.UMBRELLA not in tags:
             doc["plan"] = (f"{name} is not in AI space: the hub revokes only a qube it can see, "
                            f"so accepting it will fail and change nothing")
@@ -1754,7 +1405,7 @@ def show(app, pid: int, now: float | None = None, directory: str | None = None) 
             why = _refusal_seen(app, p, vm, tags)
             if why:
                 doc["plan"] = f"{why}, so accepting it will fail and change nothing"
-    if p["type"] == "project-delete" and not hidden:
+    if p["type"] == "project-delete":
         # The command's own plan, which also covers finishing a half-done delete.
         doc["plan"] = fleet.delete_plan(app, records, p["project"])[1]
     elif "project" in p and target is None:
@@ -1776,11 +1427,7 @@ def _claim(e: Entry, now: float, directory: str | None) -> tuple:
     d = _dir(directory)
     final = os.path.join(d, f"{e.id:06d}.accepting")
     tmp = os.path.join(d, f".claim-{e.id:06d}-{os.getpid()}")
-    old = os.umask(0o027)
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
-    finally:
-        os.umask(old)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         os.write(fd, canonical({"v": SCHEMA, "id": e.id, "at": _iso(now), "sha256": e.sha256}))
@@ -1804,7 +1451,7 @@ def _decision_bytes(e: Entry, state: str, report, now: float) -> bytes:
 
 def _decide(e: Entry, state: str, report, now: float, directory: str | None) -> None:
     _write_new(os.path.join(_dir(directory), f"{e.id:06d}.decision"),
-               _decision_bytes(e, state, report, now), 0o640)
+               _decision_bytes(e, state, report, now), 0o600)
 
 
 def _redecide(e: Entry, state: str, report, now: float, directory: str | None) -> str:
@@ -1821,15 +1468,13 @@ def _redecide(e: Entry, state: str, report, now: float, directory: str | None) -
         aside = f"{path}.unreadable.{n}"
     os.link(path, aside)
     tmp = os.path.join(d, f".decision-{e.id:06d}-{os.getpid()}")
-    _write_new(tmp, _decision_bytes(e, state, report, now), 0o640)
+    _write_new(tmp, _decision_bytes(e, state, report, now), 0o600)
     os.replace(tmp, path)
     return os.path.basename(aside)
 
 
-def _audit(service: str, summary: dict, ok: bool, error=None, app=None) -> None:
-    # The proposal's subject is a project's label or a qube: its line follows
-    # that project's mode (`audit.place`).
-    audit.audit(service, "operator", summary, ok, error, app=app)
+def _audit(service: str, summary: dict, ok: bool, error=None) -> None:
+    audit.audit(service, "operator", summary, ok, error)
 
 
 def _open(e: Entry, now: float) -> None:
@@ -1857,10 +1502,10 @@ def accept(app, pid: int, sha256: str, tick: str | None = None, now: float | Non
     second tick not given, the records unreadable) change nothing and leave the
     proposal as it was. Once the command runs, its outcome closes the proposal:
     `accepted`, or `failed` with the report of what it did before it stopped.
-    Every attempt leaves one line on the audit chain, as the operator.
+    Every attempt leaves one line on the audit log, as the operator.
 
     The time is read when it is used, not once at the start: the locks may
-    take minutes to come and an install half an hour to run, so expiry is
+    take minutes to come and a command minutes to run, so expiry is
     judged under the store's lock, and the decision is stamped when it is
     written. `now` fixes the time for every read; `clock` is read each time
     (tests)."""
@@ -1868,7 +1513,7 @@ def accept(app, pid: int, sha256: str, tick: str | None = None, now: float | Non
     if clock is None:
         clock = time.time if now is None else (lambda fixed=now: fixed)
     summary = {"id": pid, "sha256": str(sha256)[:64], "yes": tick is not None}
-    held, interrupted, gate = None, None, None
+    held, interrupted = None, None
     try:
         if not valid_fingerprint(sha256):
             raise Refused("--sha256 wants the proposal's 64-character fingerprint, as shown")
@@ -1894,30 +1539,6 @@ def accept(app, pid: int, sha256: str, tick: str | None = None, now: float | Non
             raise Refused(f"proposal {pid} cannot be accepted now (the project locks cannot be "
                           f"taken: {type(err).__name__}); nothing was run, and it is still "
                           f"pending") from None
-        # A window takes the gate's lock too (`fleet.open_window_report`): taken
-        # here, before the mark, so a gate run holding it refuses the accept
-        # and leaves the proposal pending, rather than consuming it as failed.
-        # A peek at the type without the store's lock: the file is judged again
-        # under it below, and a type that changed would not hash to `sha256`.
-        try:
-            peek = _entry(pid, directory).proposal
-        except Exception:
-            peek = None
-        if isinstance(peek, dict) and peek.get("type") == "qube-open":
-            from qmcp import anon
-            gate = anon.gate_lock()
-            try:
-                got = gate.__enter__()
-            except OSError as err:
-                gate = None
-                raise Refused(f"proposal {pid} cannot be accepted now (the gate's lock cannot "
-                              f"be taken: {type(err).__name__}); nothing was run, and it is "
-                              f"still pending") from None
-            if not got:
-                gate.__exit__(None, None, None)
-                gate = None
-                raise Refused(f"proposal {pid} cannot be accepted now (another run held the "
-                              f"gate past its wait); nothing was run, and it is still pending")
         with _Locked(DECIDE_WAIT_S, lock_path):
             e = _entry(pid, directory)
             if e.proposal is not None:
@@ -1940,18 +1561,6 @@ def accept(app, pid: int, sha256: str, tick: str | None = None, now: float | Non
                                 f"it was given for; read it again: " + "; ".join(reasons))
                 moved.logged = "the second tick answers other reasons"
                 raise moved
-            # The hidden checks, before the mark: a read they need that fails
-            # changes nothing and leaves the proposal pending, to be accepted
-            # again. A hidden match is the command's failure, after the mark,
-            # so it closes the proposal as a name that does not exist would.
-            try:
-                _refuse_hidden(app, p, records)
-                hidden = None
-            except _Unsure as err:
-                raise Refused(f"proposal {pid} cannot be accepted now ({err}); nothing was "
-                              f"run, and it is still pending") from None
-            except fleet.RoleError as err:
-                hidden = err
             try:
                 claim_path, claim_fd = _claim(e, now, directory)
             except OSError as err:
@@ -1960,20 +1569,8 @@ def accept(app, pid: int, sha256: str, tick: str | None = None, now: float | Non
         # The store's lock is free while the command runs: the mark keeps every
         # other accept and reject of this proposal out, and a submit never waits
         # on a running command (so it cannot tell that one is running).
-        if p["type"] in LONG_TYPES and held is not None:
-            # An install may take half an hour, and the project commands' locks
-            # include the create lock every create of the hub and the leads
-            # waits on. Nothing the install does rests on a project record, and
-            # its reasons were judged under the locks; the mark keeps it from
-            # running twice.
-            h, held = held, None
-            h.__exit__(None, None, None)
         try:
-            if hidden is not None:
-                raise hidden
-            # The additive keyword only when it has a value (a stand-in for
-            # `_execute` takes the two arguments it always had).
-            report = _execute(app, p, **({"gate_held": True} if gate is not None else {}))
+            report = _execute(app, p)
             failure = "a step did not complete" if getattr(report, "failed", None) else None
             ok, report = failure is None, list(report)
         except BaseException as err:
@@ -1981,12 +1578,10 @@ def accept(app, pid: int, sha256: str, tick: str | None = None, now: float | Non
             # The command's own message, as `qmcp project` prints it; any other
             # exception by its class only. An interrupt (Ctrl-C, a signal turned
             # into SystemExit) is recorded as one, then raised again: the
-            # command stopped part-way, and a long install may have left the
-            # template needing repair.
+            # command stopped part-way.
             if not isinstance(err, Exception):
                 interrupted = err
-                failure = ("interrupted while its command ran: check what it was doing (an "
-                           "install may have left the template needing repair)")
+                failure = "interrupted while its command ran: check what it was doing"
             else:
                 failure = str(err) if isinstance(err, (fleet.RoleError, RuntimeError)) \
                     else type(err).__name__
@@ -2016,26 +1611,24 @@ def accept(app, pid: int, sha256: str, tick: str | None = None, now: float | Non
         finally:
             os.close(claim_fd)
     except Refused as r:
-        _audit("qmcp proposal accept", summary, False, getattr(r, "logged", str(r)), app)
+        _audit("qmcp proposal accept", summary, False, getattr(r, "logged", str(r)))
         raise
     except Exception as e:
         # Before its command ran (reading the fleet for the second tick, say):
         # nothing changed and the proposal is as it was.
-        _audit("qmcp proposal accept", summary, False, type(e).__name__, app)
+        _audit("qmcp proposal accept", summary, False, type(e).__name__)
         raise
     finally:
         if held is not None:
             held.__exit__(None, None, None)
-        if gate is not None:
-            gate.__exit__(None, None, None)
-    _audit("qmcp proposal accept", summary, ok, failure, app)
+    _audit("qmcp proposal accept", summary, ok, failure)
     if interrupted is not None:
         raise interrupted
     return ok, _report(report)
 
 
 def reject(pid: int, now: float | None = None, directory: str | None = None,
-           lock_path: str | None = None, app=None) -> str:
+           lock_path: str | None = None) -> str:
     """Reject proposal `pid`: it closes, and nothing changes in the fleet.
     Returns the state it closed in. It also closes a proposal that needs
     closing, so `qmcp check` stops warning about it: an unreadable proposal
@@ -2070,10 +1663,10 @@ def reject(pid: int, now: float | None = None, directory: str | None = None,
                 closed = "rejected"
                 _decide(e, closed, [], now, directory)
     except Refused as r:
-        _audit("qmcp proposal reject", summary, False, str(r), app)
+        _audit("qmcp proposal reject", summary, False, str(r))
         raise
     summary["closed"] = closed
-    _audit("qmcp proposal reject", summary, True, app=app)
+    _audit("qmcp proposal reject", summary, True)
     return closed
 
 
@@ -2097,27 +1690,24 @@ def _notifier_argv(program: str, text: str) -> list:
     return [program, "--app-name=qubes-mcp", "qubes-mcp", text]
 
 
-def announce(pid: int, uid: int | None = None) -> bool:
+def announce(pid: int) -> bool:
     """Put a desktop notification in front of the operator. Its text is fixed,
     with the proposal's number only, never the hub's words: notification servers
     render markup in the body. Best-effort: False when it could not be shown,
     and it never raises."""
     try:
-        return notify_text(NOTICE.format(int(pid)), uid)
+        return notify_text(NOTICE.format(int(pid)))
     except Exception:
         return False
 
 
-def notify_text(text: str, uid: int | None = None) -> bool:
-    """A desktop notification with text dom0 wrote (never AI's words), as
-    `announce`. The services and the anonymity gate's timer run as the
-    operator's dom0 user, so the desktop session's bus is that user's: a root
-    process cannot reach it (measured on Qubes 4.3.1: the bus closes the
-    connection). Without a session there is none. Never raises."""
+def notify_text(text: str) -> bool:
+    """A desktop notification with text qmcp-mgmt wrote (never AI's words), as
+    `announce`, on the desktop session's bus of the user that runs everything.
+    Without a session there is none. Never raises."""
     import subprocess
     try:
-        uid = os.getuid() if uid is None else uid
-        runtime = os.path.join(BUS_DIR, str(uid))
+        runtime = os.path.join(BUS_DIR, str(os.getuid()))
         bus = os.path.join(runtime, "bus")
         if not os.path.exists(bus):
             return False

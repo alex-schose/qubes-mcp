@@ -1,0 +1,13 @@
+# /usr/lib/systemd/system/qmcp-audit.timer -- qubes-mcp, in qmcp-mgmt
+
+
+[Unit]
+Description=qubes-mcp: audit log rotation and retention, hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

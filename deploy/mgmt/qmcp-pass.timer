@@ -1,0 +1,12 @@
+# /usr/lib/systemd/system/qmcp-pass.timer -- qubes-mcp, in qmcp-mgmt
+
+[Unit]
+Description=qubes-mcp: the restore check, every 15 seconds
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

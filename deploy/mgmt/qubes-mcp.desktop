@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=qubes-mcp
+GenericName=AI space and projects
+Comment=Proposals, projects, the qmcp check and the audit log of qubes-mcp
+Exec=/usr/bin/qmcp-gui
+Icon=preferences-system
+Terminal=false
+Categories=System;

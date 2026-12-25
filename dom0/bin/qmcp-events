@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+"""qmcp-mgmt's event daemon (qmcp-events.service): runs the restore check as
+soon as qubesd announces a qube, a change to its tags or to its qmcp-id label.
+See qmcp.events."""
+import sys
+
+sys.path.insert(0, "/usr/lib/qmcp")
+from qmcp.events import main  # noqa: E402
+
+sys.exit(main())

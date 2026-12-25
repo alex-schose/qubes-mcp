@@ -1,4 +1,4 @@
-"""A fake qubesadmin for the dom0 library's offline suite.
+"""A fake qubesadmin for the library's (dom0/qmcp) offline suite.
 
 It models the platform behaviour the library's security depends on, not just
 return values: in 0.9.x a mock whose clone returned a clean qube kept a
@@ -34,8 +34,8 @@ self-escalation bug green through a whole stage. So:
   `admin.vm.tag.Get`, each a read that can fail, as in qubesadmin;
 - the network and disposable properties follow Qubes 4.3's classes: dom0 and
   a RemoteVM have no network properties, a RemoteVM no `default_dispvm`, and
-  only an AppVM or a StandaloneVM has `template_for_dispvms` (measured on the
-  dev box for dom0, a TemplateVM and an AppVM; the rest read from Qubes'
+  only an AppVM or a StandaloneVM has `template_for_dispvms` (measured on
+  Qubes 4.3 for dom0, a TemplateVM and an AppVM; the rest read from Qubes'
   source). A missing one raises AttributeError, as qubesadmin's
   QubesNoSuchPropertyError does. `template` is there only for an AppVM and a
   DispVM; the other properties modelled here are not trimmed per class;
@@ -116,6 +116,7 @@ class FakeVolume:
         self.save_on_stop, self.pool = save_on_stop, pool
 
     def resize(self, size):
+        self._vm.app._admin("admin.vm.volume.Resize", self._name, self._vm.__dict__["name"])
         self._vm.app._maybe_fail("resize")
         if size > self.size:
             self.size = size
@@ -124,10 +125,12 @@ class FakeVolume:
         """admin.vm.volume.CloneFrom/CloneTo: this volume becomes a copy of
         `source`, at its size. A root holds what its qube had when it last
         stopped."""
+        self._vm.app._admin("admin.vm.volume.CloneFrom", source._name, source._vm.__dict__["name"])
+        self._vm.app._admin("admin.vm.volume.CloneTo", self._name, self._vm.__dict__["name"])
         self._vm.app._maybe_fail("volume.clone")
         self.size = source.size
         if self._name == "root":
-            self._vm.__dict__["_rpc"] = source._vm.committed_files()
+            self._vm.__dict__["_root"] = source._vm.committed_files()
 
 
 class FakeTags:
@@ -139,8 +142,9 @@ class FakeTags:
     def __init__(self, vm, tags=()):
         self._vm, self._tags = vm, set(tags)
 
-    def _read(self, method):
+    def _read(self, method, arg=None):
         app, name = self._vm.app, self._vm.__dict__["name"]
+        app._admin(f"admin.vm.{method}", arg, name)
         if app.domains._any(name) is not self._vm:
             raise InjectedNotFound(f"QubesVMNotFoundError {name}")
         app._maybe_fail(method)
@@ -156,13 +160,14 @@ class FakeTags:
         return iter(sorted(self._tags))
 
     def __contains__(self, tag):
-        self._read("tag.Get")
+        self._read("tag.Get", tag)
         return tag in self._tags
 
     def add(self, tag):
         # A removed qube's add raises, its discard answers nothing (measured
         # on Qubes 4.3.2: qubesadmin's discard swallows the KeyError).
         app, name = self._vm.app, self._vm.__dict__["name"]
+        app._admin("admin.vm.tag.Set", tag, name)
         if app.domains._any(name) is not self._vm:
             raise InjectedNotFound(f"QubesVMNotFoundError {name}")
         self._vm.app._maybe_fail(f"tag.add:{tag}")
@@ -176,6 +181,7 @@ class FakeTags:
         self._vm.app._maybe_fail(f"tag.add.landed:{tag}")
 
     def discard(self, tag):
+        self._vm.app._admin("admin.vm.tag.Remove", tag, self._vm.__dict__["name"])
         self._vm.app._maybe_fail(f"tag.discard:{tag}")
         self._tags.discard(tag)
 
@@ -200,14 +206,15 @@ class FakeFeatures(dict):
         if app.domains._any(name) is not self._vm:
             raise InjectedNotFound(f"QubesVMNotFoundError {name}")
 
-    def _read(self):
+    def _read(self, method="admin.vm.feature.Get", key=None):
+        self._vm.app._admin(method, key, self._vm.__dict__["name"])
         self._gone()
         app = self._vm.app
         app._maybe_fail("feature.get")
         app._maybe_fail(f"feature.get:{self._vm.__dict__['name']}")
 
     def __getitem__(self, key):
-        self._read()
+        self._read(key=key)
         return dict.__getitem__(self, key)
 
     def get(self, key, default=None):
@@ -217,29 +224,45 @@ class FakeFeatures(dict):
             return default
 
     def __contains__(self, key):
-        self._read()
+        self._read(key=key)
         return dict.__contains__(self, key)
 
     def items(self):
         """admin.vm.feature.List, then a Get for each: a read that can fail."""
-        self._read()
+        self._read("admin.vm.feature.List")
+        for key in dict.keys(self):
+            self._vm.app._admin("admin.vm.feature.Get", key, self._vm.__dict__["name"])
         return list(dict.items(self))
 
     def __setitem__(self, key, value):
+        self._vm.app._admin("admin.vm.feature.Set", key, self._vm.__dict__["name"])
         self._gone()
         self._vm.app._maybe_fail("feature.set")
+        self._vm.app._maybe_fail(f"feature.set:{key}")
         super().__setitem__(key, value)
         # qubesd applied it, and the reply was lost.
         self._vm.app._maybe_fail("feature.set.landed")
 
     def __delitem__(self, key):
+        self._vm.app._admin("admin.vm.feature.Remove", key, self._vm.__dict__["name"])
         self._gone()
         self._vm.app._maybe_fail("feature.remove")
+        self._vm.app._maybe_fail(f"feature.remove:{key}")
         super().__delitem__(key)
 
     def check_with_template(self, key, default=None):
+        self._vm.app._admin("admin.vm.feature.CheckWithTemplate", key, self._vm.__dict__["name"])
         self._vm.app._maybe_fail("feature.check")
         vm = self._vm
+        gate, self._vm.app.__dict__["policy_gate"] = self._vm.app.__dict__.get("policy_gate"), None
+        try:
+            return self._chain(vm, key, default)
+        finally:
+            self._vm.app.__dict__["policy_gate"] = gate
+
+    @staticmethod
+    def _chain(vm, key, default):
+        """qubesd walks the chain itself: no call of the caller's per step."""
         for _ in range(8):
             if key in vm.features:
                 return dict.__getitem__(vm.features, key)
@@ -285,6 +308,10 @@ class FakeVM:
         d = self.__dict__
         d["app"], d["name"], d["klass"] = app, name, klass
         d["tags"] = FakeTags(self, tags)
+        # A template or standalone with Qubes' agent reports it (`qrexec`):
+        # every fake one has one unless a test gives its features.
+        if features is None and klass in ("TemplateVM", "StandaloneVM"):
+            features = {"qrexec": "1"}
         d["features"] = FakeFeatures(self, features)
         # As Qubes 4.3's classes have them: a template-based root is
         # copy-on-write and not kept; a disposable keeps nothing.
@@ -297,6 +324,9 @@ class FakeVM:
         d["auto_cleanup"] = auto_cleanup
         d["_firewall"] = ["action=accept"]
         d["_devices"] = list(devices)
+        # devices_denied, as admin.vm.device.denied.List gives it: one
+        # encoded interface (7 characters) per entry.
+        d["_denied"] = []
         props = {"label": FakeLabel(label), "netvm": netvm,
                  "provides_network": provides_network,
                  "default_dispvm": default_dispvm, "memory": memory,
@@ -317,7 +347,8 @@ class FakeVM:
         # Properties still following a default, as qubesd tracks them: a
         # qube created without an explicit netvm or default_dispvm follows the
         # global default and would move with it.
-        d["_defaults"] = {"netvm", "default_dispvm"}
+        d["_defaults"] = {"netvm", "default_dispvm", "kernel", "virt_mode", "guivm",
+                          "audiovm", "management_dispvm"}
 
     # -- properties, the way qubesadmin exposes them
     def property_is_default(self, item):
@@ -325,6 +356,7 @@ class FakeVM:
     def property_list(self):
         if self.app.domains._any(self.__dict__["name"]) is not self:
             raise InjectedNotFound(f"QubesVMNotFoundError {self.__dict__['name']}")
+        self.app._admin("admin.vm.property.List", None, self.__dict__["name"])
         self.app._maybe_fail("property_list")
         return sorted((set(_BASE_PROPS) | set(self._props)) - _CLASS_LACKS.get(self.klass, set()))
 
@@ -332,6 +364,7 @@ class FakeVM:
         props = self.__dict__.get("_props", {})
         if item in props:
             app = self.__dict__["app"]
+            app._admin("admin.vm.property.Get", item, self.__dict__["name"])
             if app.domains._any(self.__dict__["name"]) is not self:
                 # Removed: qubesadmin turns qubesd's not-found into its
                 # property-access error, as for any failed read.
@@ -344,11 +377,20 @@ class FakeVM:
     def __setattr__(self, key, value):
         if key not in self._props or key == "uuid":
             raise AttributeError(f"no such property {key}")
+        self.app._admin("admin.vm.property.Set", key, self.__dict__["name"])
         self.app._maybe_fail(f"set.{key}")
         if key == "label":
             value = FakeLabel(value) if isinstance(value, str) else value
         if key in ("netvm", "default_dispvm", "template") and isinstance(value, str):
-            value = self.app.domains[value] if value else None
+            # qubesd resolves a name server-side, over every qube: the policy
+            # bounds which qube is written, never the value.
+            if value:
+                found = self.app.domains._any(value)
+                if found is None:
+                    raise InjectedNotFound("QubesVMNotFoundError")
+                value = found
+            else:
+                value = None
         if key == "netvm" and value is not None:
             # qubesd 4.3.2, measured on the development box 2026-10-25:
             # a netvm must provide network, and no chain may loop.
@@ -374,6 +416,15 @@ class FakeVM:
     def get_power_state(self):
         # qubesadmin answers "NA", never an exception, for a qube it cannot read;
         # a read failed under "power" or "power:<qube>" answers it too.
+        try:
+            self.app._admin("admin.vm.CurrentState", None, self.__dict__["name"])
+        except Exception as e:
+            # qubesadmin answers NA for a refused read too: its
+            # QubesDaemonAccessError (the policy gate's PolicyRefused).
+            if isinstance(e, PermissionError) or type(e).__name__ in (
+                    "PolicyRefused", "PropertyRefused"):
+                return "NA"
+            raise
         if self.app.domains._any(self.__dict__["name"]) is not self:
             return "NA"
         try:
@@ -387,6 +438,7 @@ class FakeVM:
         return self._power in ("Running", "Paused", "Transient")
 
     def start(self):
+        self.app._admin("admin.vm.Start", None, self.__dict__["name"])
         self.app._maybe_fail("start")
         self._went_up()
 
@@ -394,6 +446,7 @@ class FakeVM:
         """A request, as upstream's is: a paused qube refuses it, and a guest
         whose `ignores_shutdown` is set (root in it can make the kernel ignore
         a poweroff) keeps running."""
+        self.app._admin("admin.vm.Shutdown", None, self.__dict__["name"])
         self.app._maybe_fail("shutdown")
         if self._power == "Paused" and not force:
             raise Injected("QubesVMNotRunningError: paused")
@@ -404,42 +457,40 @@ class FakeVM:
     def _went_up(self):
         """A start: what its disk holds now is what a clone gets until it stops."""
         if not self.is_running():
-            self.__dict__["_rpc_saved"] = dict(self.__dict__.setdefault("_rpc", {}))
+            self.__dict__["_root_saved"] = dict(self.__dict__.setdefault("_root", {}))
             self._props["start_time"] = _start_stamp()
         self.__dict__["_power"] = "Running"
 
     def _went_down(self):
         """A stop, a kill included: Qubes commits a persistent root then."""
-        self.__dict__.pop("_rpc_saved", None)
+        self.__dict__.pop("_root_saved", None)
         self.__dict__["_power"] = "Halted"
         self._props["start_time"] = ""
 
     def committed_files(self) -> dict:
-        """The in-qube files in the root a clone would copy now."""
-        saved = self.__dict__.get("_rpc_saved")
-        return dict(saved if saved is not None else self.__dict__.get("_rpc", {}))
+        """The files in the root a clone would copy now."""
+        saved = self.__dict__.get("_root_saved")
+        return dict(saved if saved is not None else self.__dict__.get("_root", {}))
 
     def run_service(self, service, user=None, autostart=True, **kw):
-        """qubesadmin's run_service, for `qubes.VMShell` as root: the process it
-        returns runs the script it is given, which may write files under
-        /etc/qubes-rpc (read back with `rpc_files`). `app.vmshell[name]` makes
-        one hang ("timeout") or fail ("exit1"). Without autostart a halted qube
-        refuses, as qubesadmin's QubesVMNotRunningError does."""
+        """qubesadmin's run_service, as qubesadmin runs it in a qube: a `user`
+        is refused (the policy's user=root decides). qmcp runs nothing in a
+        qube; this is here so a test can show the policy refuses it."""
         name = self.__dict__["name"]
-        self.app._maybe_fail("run_service")
-        self.app._maybe_fail(f"run_service:{name}")
-        if not self.is_running():
-            if not autostart:
-                raise Injected("QubesVMNotRunningError")
-            self._went_up()
+        if user:
+            # qubesadmin in a qube (QubesRemote): the user is the policy's.
+            raise ValueError("non-default user not possible for calls from VM")
+        svc, _, sarg = service.partition("+")
+        self.app._admin(svc, sarg, name)    # a qrexec call to the qube itself
         self.app.calls.append((name, "run_service", service, user))
-        return FakeProc(self, self.app.vmshell.get(name, "ok"))
 
     def get_notes(self) -> str:
+        self.app._admin("admin.vm.notes.Get", None, self.__dict__["name"])
         self.app._maybe_fail("notes.get")
         return self.__dict__["_notes"]
 
     def set_notes(self, notes: str) -> None:
+        self.app._admin("admin.vm.notes.Set", None, self.__dict__["name"])
         self.app._maybe_fail("notes.set")
         self.__dict__["_notes"] = notes
 
@@ -456,19 +507,20 @@ class FakeVM:
                 self.cls = cls
 
             def get_assigned_devices(self):
+                app._admin(f"admin.vm.device.{self.cls}.Assigned", None, name)
                 app._maybe_fail("devices")
                 app._maybe_fail(f"devices:{name}")
                 return [e for e in entries if str(e).startswith(self.cls + ":")]
 
         return {cls: _Class(cls) for cls in ("pci", "usb", "block", "mic")}
 
-    def rpc_files(self) -> dict:
-        return dict(self.__dict__.setdefault("_rpc", {}))
-
-    def installed_packages(self) -> list:
-        return list(self.__dict__.get("_packages", []))
+    def root_files(self) -> dict:
+        """What the fake keeps on the qube's root: a copy of a template or a
+        standalone takes it (`committed_files`)."""
+        return dict(self.__dict__.setdefault("_root", {}))
 
     def kill(self):
+        self.app._admin("admin.vm.Kill", None, self.__dict__["name"])
         self.app._maybe_fail("kill")
         if not self.is_running():
             raise Injected("QubesVMNotStartedError")
@@ -477,141 +529,12 @@ class FakeVM:
             self.app.domains._drop(self.name)
 
     def pause(self):
+        self.app._admin("admin.vm.Pause", None, self.__dict__["name"])
         self.__dict__["_power"] = "Paused"
 
     def unpause(self):
+        self.app._admin("admin.vm.Unpause", None, self.__dict__["name"])
         self.__dict__["_power"] = "Running"
-
-
-class _FakeStdin:
-    """The process's stdin: what is written is the script, run when it closes."""
-
-    def __init__(self, proc):
-        self.proc, self.buf = proc, bytearray()
-
-    def write(self, data):
-        self.buf.extend(data)
-        return len(data)
-
-    def close(self):
-        self.proc._run(bytes(self.buf))
-
-
-class FakeProc:
-    """The process `run_service` returns. It reads the qmcp prepare script's
-    `# qmcp file NAME` blocks and writes each file into the qube
-    (`communicate`). Fed through `stdin` and read from `stdout` (0.9.28's
-    package install), it runs the package-manager probe and the install script
-    as a template would: the probe exits with the status of `app.pkgmgr`'s
-    entry for the qube (apt-get, the default, dnf, pacman, or None for none);
-    the install refuses a name not in `app.repo` with the script's own status
-    20, else records the names in the qube (`installed_packages`). Modes, from
-    `app.vmshell`: "ok", "timeout" (it never ends until killed), "hanginstall"
-    (the probe answers, the install never ends), "exit1", "norefresh" (status
-    21) and "flood" (a megabyte of output first)."""
-
-    MANAGERS = {"apt-get": 10, "dnf": 11, "pacman": 12, None: 13}
-
-    def __init__(self, vm, mode):
-        import os
-        self.vm, self.mode, self.returncode, self.killed = vm, mode, None, False
-        self.hung = mode == "timeout"
-        self.stdin = _FakeStdin(self)
-        r, self._w = os.pipe()
-        self.stdout = os.fdopen(r, "rb")
-        self.scripts = vm.app.vmshell_scripts
-
-    def _emit(self, data: bytes) -> None:
-        import os
-        view = memoryview(data)
-        while view:
-            view = view[os.write(self._w, view):]
-
-    def _end(self) -> None:
-        import os
-        if self._w is not None:
-            os.close(self._w)
-            self._w = None
-
-    def _run(self, script: bytes) -> None:
-        self.scripts.append(script)
-        text = script.decode("ascii", errors="replace")
-        if self.mode == "hanginstall" and not text.startswith("if command -v apt-get"):
-            self.hung = True
-            self._emit(b"Reading package lists...\n")
-        if self.hung:
-            return                      # ends only when killed
-        app, name = self.vm.app, self.vm.__dict__["name"]
-        if self.mode == "flood":
-            self._emit((b"noise " * 170 + b"\n") * 1024)
-        if text.startswith("if command -v apt-get"):
-            self.returncode = self.MANAGERS[app.pkgmgr.get(name, "apt-get")]
-        elif self.mode == "exit1":
-            self._emit(b"E: the package manager failed\n")
-            self.returncode = 1
-        elif self.mode == "norefresh":
-            self._emit(b"E: could not reach the update proxy\n")
-            self.returncode = 21
-        else:
-            last = next((line for line in text.split("\n")
-                         if line.startswith(("apt-get install", "dnf -y -q ",
-                                             "pacman --noconfirm --disable-download-timeout --needed -Su"))), text)
-            last = last.split(" || ")[0]
-            names = [w.strip("'") for w in last.split()
-                     if not w.startswith("-") and ":" not in w and "=" not in w
-                     and w not in ("apt-get", "install", "dnf", "pacman")]
-            missing = [n for n in names if n not in app.repo]
-            if missing:
-                self._emit(f"not a package name here: {missing[0]}\n".encode())
-                self.returncode = 20
-            else:
-                done = self.vm.__dict__.setdefault("_packages", [])
-                for n in names:
-                    self._emit(f"Setting up {n} ...\n".encode())
-                    if n not in done:
-                        done.append(n)
-                self._emit(b"\x1b[31mred\xe2\x80\xaeevil\n")
-                for n in names:
-                    self._emit(f"installed: {n} 1.0\n".encode())
-                self.returncode = 0
-        self._end()
-
-    def wait(self, timeout=None):
-        import subprocess
-        if self.hung and not self.killed:
-            raise subprocess.TimeoutExpired("qrexec-client", timeout)
-        if self.hung:
-            self.returncode = -9
-        return self.returncode
-
-    def communicate(self, input=None, timeout=None):
-        import base64
-        import subprocess
-        self._end()                     # the prepare reads no output
-        self.stdout.close()
-        if self.mode == "timeout" and not self.killed:
-            raise subprocess.TimeoutExpired("qrexec-client", timeout)
-        if self.mode == "timeout":
-            self.returncode = -9
-            return None, None
-        if input and self.mode == "ok":
-            lines = input.decode("ascii").split("\n")
-            files = self.vm.__dict__.setdefault("_rpc", {})
-            i = 0
-            while i < len(lines):
-                if lines[i].startswith("# qmcp file "):
-                    name = lines[i][len("# qmcp file "):]
-                    start = next(j for j in range(i, len(lines)) if lines[j].endswith("<<'QMCP_B64_END'"))
-                    end = lines.index("QMCP_B64_END", start + 1)
-                    files[name] = base64.b64decode("".join(lines[start + 1:end]))
-                    i = end
-                i += 1
-        self.returncode = 0 if self.mode == "ok" else 1
-        return None, None
-
-    def kill(self):
-        self.killed = True
-        self._end()
 
 
 class FakeDomains:
@@ -632,23 +555,37 @@ class FakeDomains:
     def _any(self, name):
         return self._vms.get(name) or self._hidden.get(name)
 
+    def _visible(self, hidden=False) -> dict:
+        """The domain list as the caller gets it. qubesd filters admin.vm.List
+        by the caller's policy, qube by qube (measured on Qubes 4.3.2: with 24
+        qubes in dom0, a caller scoped to one tag listed dom0 and its one qube): with a gate installed, a qube the policy does not let the caller
+        list is no qube for it, and looking it up is a KeyError."""
+        vms = {**self._vms, **self._hidden} if hidden else dict(self._vms)
+        gate = self.app.__dict__.get("policy_gate")
+        if gate is None:
+            return vms
+        gate.check("admin.vm.List", None, "dom0")
+        return {n: v for n, v in vms.items()
+                if gate.decide("admin.vm.List", None, n) == "allow"}
+
     def __iter__(self):
-        return iter(list(self._vms.values()))
+        return iter(list(self._visible().values()))
 
     def values(self):
-        return list(self._vms.values())
+        return list(self._visible().values())
 
     def __contains__(self, name):
         self.lookups += 1
         key = getattr(name, "name", name)
         self.app._maybe_fail(f"lookup:{key}")      # the domain list could not be read
-        return key in self._vms
+        return key in self._visible()
 
     def __getitem__(self, name):
         self.lookups += 1
-        return self._vms[getattr(name, "name", name)]
+        return self._visible()[getattr(name, "name", name)]
 
     def __delitem__(self, name):
+        self.app._admin("admin.vm.Remove", None, name)
         self.app._maybe_fail("remove")
         vm = self._vms[name]
         if vm.is_running():
@@ -656,6 +593,15 @@ class FakeDomains:
         if any(v._props.get("netvm") is vm for v in self._vms.values()):
             # qubesd 4.3.2, measured on the development box 2026-10-25: a
             # network still in use, halted or not, is not removed.
+            raise Injected(f"QubesVMInUseError: Domain is in use: '{name}'")
+        # qubesd's own check (qubes/app.py, on domain-pre-delete): a qube a
+        # global setting, or another qube's template or default disposable
+        # template, names is in use too.
+        a = self.app.__dict__
+        if any(a.get(p) is vm for p in FakeApp._GLOBALS) or any(
+                v is not vm and (v._props.get("template") is vm
+                                 or v._props.get("default_dispvm") is vm)
+                for v in self._vms.values()):
             raise Injected(f"QubesVMInUseError: Domain is in use: '{name}'")
         self._drop(name)
 
@@ -676,7 +622,7 @@ class CachedDomains:
 
     def refresh_cache(self, force=False):
         if force or self._list is None:
-            self._list = {**self.base._vms, **self.base._hidden}
+            self._list = self.base._visible(hidden=True)
 
     def clear_cache(self, invalidate_name=None):
         self._list = None
@@ -713,7 +659,7 @@ class CachedDomains:
 
 
 class ProcApp:
-    """The app one dom0 service process holds: its own cached domain list
+    """The app one service process in qmcp-mgmt holds: its own cached domain list
     (`CachedDomains`) over the shared fleet."""
 
     def __init__(self, base):
@@ -725,6 +671,9 @@ class ProcApp:
 
     def __setattr__(self, k, v):
         setattr(object.__getattribute__(self, "_b"), k, v)
+
+
+_GlobalRead = collections.namedtuple("_GlobalRead", "method arg")
 
 
 class FakeApp:
@@ -749,18 +698,59 @@ class FakeApp:
         self.default_audiovm = None
         self._disp_counter = 1000
         self.calls: list = []
-        #: `run_service` per qube: "ok" (the default), "timeout" or "exit1"
-        #: (and for an install "norefresh" and "flood"; see FakeProc).
-        self.vmshell: dict = {}
-        #: Every script a `run_service` process was fed through its stdin.
-        self.vmshell_scripts: list = []
-        #: Each qube's package manager, as the probe finds it (default apt-get).
-        self.pkgmgr: dict = {}
-        #: The package names the templates' repositories hold.
-        self.repo: set = {"sl", "curl", "jq", "g++", "gir1.2-gtk-3.0"}
         #: Every tag add, in order: (qube, its tags right after). What a qube
         #: wore at each moment of its creation is read from here.
         self.tag_log: list = []
+        #: tests/policy_gate.py's gate, when a test installs one: every qubesd
+        #: call is asked of the 2.0 policy first.
+        self.policy_gate = None
+
+    #: The global settings qubesadmin reads with admin.property.Get on dom0.
+    _GLOBALS = frozenset({"default_netvm", "default_dispvm", "default_template",
+                          "management_dispvm", "updatevm", "clockvm", "default_guivm",
+                          "default_audiovm"})
+
+    def __getattribute__(self, item):
+        if item in FakeApp._GLOBALS:
+            d = object.__getattribute__(self, "__dict__")
+            if d.get("_server_side", 0) == 0:
+                # A read of the caller's: logged, and asked of the 2.0 policy.
+                d.setdefault("global_reads", []).append(
+                    _GlobalRead("admin.property.Get", item))
+                gate = d.get("policy_gate")
+                if gate is not None:
+                    gate.check("admin.property.Get", item, "dom0")
+        return object.__getattribute__(self, item)
+
+    @property
+    def global_reads(self) -> list:
+        return self.__dict__.setdefault("global_reads", [])
+
+    def _server(self, item):
+        """A global setting qubesd itself reads (a create's defaults): no call
+        of the caller's."""
+        self.__dict__["_server_side"] = self.__dict__.get("_server_side", 0) + 1
+        try:
+            return getattr(self, item)
+        finally:
+            self.__dict__["_server_side"] -= 1
+
+    #: qmcp-mgmt's feature tag-created-vm-with, set at install: qubesd puts
+    #: these on every qube the caller creates, before any reply. The marker
+    #: by default, which every create's stamp requires; a test of the policy
+    #: sets both with the gate.
+    created_with: tuple = ("mcp-ai",)
+
+    def _birth_tags(self, vm):
+        for tag in self.created_with:
+            vm.__dict__["tags"]._tags.add(tag)
+            self.tag_log.append((vm.__dict__["name"], frozenset(vm.__dict__["tags"]._tags)))
+
+    def _admin(self, method, arg, target):
+        """Ask the 2.0 policy about a qubesd call, when a gate is installed."""
+        gate = self.__dict__.get("policy_gate")
+        if gate is not None:
+            gate.check(method, arg, target)
 
     def fail_reads(self, key, pattern: str):
         """Fail some of the reads under `key`, in order: "ok fail" lets the
@@ -790,13 +780,19 @@ class FakeApp:
 
     # -- creates
     def add_new_vm(self, klass, name, label, template=None, pool=None, pools=None):
+        tname = getattr(template, "name", template)
+        verb = "CreateInPool" if (pool or pools) else "Create"
+        self._admin(f"admin.vm.{verb}.{klass}", tname or "", "dom0")
         self._maybe_fail("add_new_vm")
         self.created_pools = dict(pools or {})
         if not _NAME_RE.match(name):
             raise Injected("QubesValueError: invalid name")
         if name in self.domains._vms:
             raise Injected("QubesValueError: exists")
-        tpl = self.domains[template] if isinstance(template, str) else template
+        # qubesd resolves the template's name server-side.
+        tpl = self.domains._any(template) if isinstance(template, str) else template
+        if isinstance(template, str) and tpl is None:
+            raise InjectedNotFound("QubesVMNotFoundError")
         if klass == "DispVM":
             # Upstream DispVM.__init__ copies the template's tags, features and
             # cloneable properties (provides_network included), and takes its
@@ -807,9 +803,17 @@ class FakeApp:
                 provides_network=tpl._props["provides_network"],
                 default_dispvm=tpl._props["default_dispvm"],
                 private=tpl.volumes["private"].size))
+        # qubesd's own defaults: no call of the caller's. An AppVM created
+        # with no template is built on Qubes' default template, as qubesd's
+        # AppVM.template property defaults to it.
+        netvm, dd = self._server("default_netvm"), self._server("default_dispvm")
+        if klass == "AppVM" and tpl is None:
+            tpl = self._server("default_template")
+            if tpl is None:
+                raise Injected("QubesValueError: no default template")
         vm = self.domains._add(FakeVM(self, name, klass=klass, template=tpl, label=label,
-                                      netvm=self.default_netvm,
-                                      default_dispvm=self.default_dispvm))
+                                      netvm=netvm, default_dispvm=dd))
+        self._birth_tags(vm)
         for volume, pool_name in (pools or {}).items():
             vm.volumes[volume].pool = pool_name
         return vm
@@ -823,6 +827,11 @@ class FakeApp:
         self._maybe_fail("clone_vm")
         if isinstance(src, str):
             src = self.domains[src]
+        klass0 = new_cls or src.klass
+        tpl0 = src._props.get("template") if klass0 in ("AppVM", "DispVM") else None
+        self._admin(f"admin.vm.{'CreateInPool' if (pool or pools) else 'Create'}.{klass0}",
+                    getattr(tpl0, "name", "") or "", "dom0")
+
         p = src._props
         klass = new_cls or src.klass
         ignore = set(ignore_volumes or ())
@@ -840,8 +849,18 @@ class FakeApp:
         # qubesadmin's clone_vm copies the firewall too.
         vm.__dict__["_firewall"] = list(src.__dict__["_firewall"])
         if "root" not in ignore and klass in ("TemplateVM", "StandaloneVM"):
-            vm.__dict__["_rpc"] = src.committed_files()
+            vm.__dict__["_root"] = src.committed_files()
         self.domains._add(vm)
+        self._birth_tags(vm)
+        # What qubesadmin's clone_vm asks qubesd for, in its order: the
+        # properties, then the features and the firewall, then the tags.
+        for prop in sorted(p for p in src._props if p not in ("uuid", "start_time", "template")):
+            self._admin("admin.vm.property.Get", prop, src.name)
+            self._admin("admin.vm.property.Set", prop, new_name)
+        for key in dict.keys(src.features):
+            self._admin("admin.vm.feature.Set", key, new_name)
+        self._admin("admin.vm.firewall.Get", None, src.name)
+        self._admin("admin.vm.firewall.Set", None, new_name)
         # One by one, in the order admin.vm.tag.List gives them (sorted), as
         # qubesadmin does, right after the create: `ai-managed` lands first.
         for tag in tags:
@@ -851,26 +870,54 @@ class FakeApp:
     # -- the raw admin calls the disposable path uses
     def qubesd_call(self, dest, method, arg=None, payload=None):
         self.calls.append((dest, method, arg))
+        self._admin(method, arg, dest)
         self._maybe_fail(method)
         if method == "admin.vm.CreateDisposable":
             dvmt = self.domains._vms[dest]
             self._disp_counter += 1
             name = f"disp{self._disp_counter}"
+            # qubesd's DispVM.__init__ copies only the properties the
+            # template set explicitly (`clone_properties` copies `_attr_name`,
+            # core-admin qubes/__init__.py): a template whose netvm follows
+            # the global default gives a disposable that follows it too, and
+            # moves with it (measured on Qubes 4.3, 2026-12-23).
+            follows = "netvm" in dvmt.__dict__["_defaults"]
             vm = FakeVM(self, name, klass="DispVM", tags=dvmt.tags.raw(), template=dvmt,
-                        netvm=dvmt._props["netvm"],
+                        netvm=self._server("default_netvm") if follows else dvmt._props["netvm"],
                         provides_network=dvmt._props["provides_network"],
                         features=dict(dvmt.features),
                         default_dispvm=dvmt._props["default_dispvm"],
                         private=dvmt.volumes["private"].size, auto_cleanup=True)
+            if not follows:
+                vm.__dict__["_defaults"].discard("netvm")
             self.domains._add(vm, hidden=True)
+            # qubesd adds created-by-<caller>, and its admin extension then
+            # the caller's tag-created-vm-with tags (measured on Qubes 4.3,
+            # core-admin 4.3.53, 2026-12-22).
+            self._birth_tags(vm)
             return name.encode()
         if method == "admin.vm.List":
-            names = list(self.domains._vms) + list(self.domains._hidden)
+            # Filtered by the caller's policy, as qubesd filters it (and as
+            # the client's list is, `_visible`).
+            names = list(self.domains._visible(hidden=True))
             return "\n".join(f"{n} class=AppVM state=Halted" for n in names).encode()
         vm = self.domains._any(dest)
         if vm is None:
             # qubesadmin raises its QubesVMNotFoundError, a KeyError.
             raise InjectedNotFound("QubesVMNotFoundError")
+        if method == "admin.vm.device.denied.List":
+            return "\n".join(vm.__dict__["_denied"]).encode()
+        if method == "admin.vm.device.denied.Add":
+            # qubesd's add: the payload's interfaces, 7 characters each with
+            # no separator; duplicates within it refused; already-denied ones kept.
+            text = (payload or b"").decode("ascii")
+            add = [text[i:i + 7] for i in range(0, len(text), 7)]
+            if len(set(add)) != len(add) or any(len(a) != 7 for a in add):
+                raise Injected("ProtocolError")
+            for a in add:
+                if a not in vm.__dict__["_denied"]:
+                    vm.__dict__["_denied"].append(a)
+            return b""
         if method == "admin.vm.tag.Get":
             return b"1" if arg in vm.tags else b"0"
         if method == "admin.vm.tag.List":
@@ -880,6 +927,16 @@ class FakeApp:
             return b""
         if method == "admin.vm.tag.Remove":
             vm.tags.discard(arg)
+            return b""
+        if method == "admin.vm.property.Get" and arg == "devices_denied":
+            # qubesd's property: the interfaces joined, 7 characters each.
+            text = "".join(vm.__dict__["_denied"])
+            return f"default={not text} type=str {text}".encode()
+        if method == "admin.vm.property.Get" and arg == "auto_cleanup":
+            return f"default=False type=bool {vm.__dict__['auto_cleanup']}".encode()
+        if method == "admin.vm.property.Set" and arg == "auto_cleanup":
+            self._maybe_fail("set.auto_cleanup")
+            vm.__dict__["auto_cleanup"] = (payload or b"").decode() == "True"
             return b""
         if method == "admin.vm.property.Get":
             value = vm._props.get(arg)
@@ -933,7 +990,7 @@ def standard_fleet() -> FakeApp:
                     tags={"ai-managed", "qmcp-guarded"}, features={"qubes-firewall": "1"})
     app.vm("ai-gw-unbadged", provides_network=True, netvm=fw, tags={"ai-managed"})
     app.vm("ai-work", template=app.domains["ai-debian-13"], netvm=router,
-           tags={"ai-managed", "qmcp-owner_mcp-control", "operator-note"},
+           tags={"ai-managed", "operator-note"},
            default_dispvm=ddvm, power="Running")
     app.vm("ai-work2", template=app.domains["ai-debian-13"], netvm=None, tags={"ai-managed"})
     app.vm("ai-on-operator-tpl", template=app.domains["debian-13"], netvm=router,
@@ -943,5 +1000,4 @@ def standard_fleet() -> FakeApp:
     app.vm("ai-dvm-g", template=app.domains["ai-debian-13"], template_for_dispvms=True,
            netvm=None, tags={"ai-managed", "qmcp-guarded"})
     app.vm("ai-sink", tags={"ai-dump"})
-    app.vm("ai-operator-squat", netvm=fw)
     return app

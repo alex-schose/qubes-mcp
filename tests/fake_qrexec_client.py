@@ -7,7 +7,10 @@ Called the way qubes_mcp.qrexec calls the real client:
 
 It reads the request from stdin, appends {"argv": [target, service], "stdin":
 "<text>", ...} as one JSON line to the file named by QMCP_FAKE_LOG, and answers as
-the JSON file named by QMCP_FAKE_CONFIG says (that file is optional):
+the JSON file named by QMCP_FAKE_CONFIG says (that file is optional). A
+qubes.VMShell request is read as the hub's wrapper line (`parse_shell`): its
+"payload" is {"cmd": [...], "timeout": N, "stdin": "<the rest>"}, which a
+rule's "match" is checked against and the log records as its "stdin".
 
     {"<service>" or "<target> <service>": <rule> or [<rule>, ...]}
 
@@ -15,7 +18,10 @@ A rule is a response plus an optional "match": {...}, a subset the JSON request
 must contain; the first matching rule wins. A response may set:
 
     "json": <value>      printed as one JSON line; exit 0 if value["ok"] is true,
-                         else 1, the way the dom0 services exit
+                         else 1, the way qmcp-mgmt's services exit
+    "ran": {"stdout": "<text>", "stderr": "<text>", "rc": <int>, "killed": <bool>}
+                         what the wrapper line writes for a command it ran: its
+                         stdout, then the trailer; its stderr; exit rc
     "raw": "<text>"      written as is, UTF-8 ("\\u0000" gives a NUL byte)
     "raw_hex": "<hex>"   arbitrary bytes
     "big": {"head": "<text>", "fill": "<text>", "size": <bytes>, "tail": "<text>"}
@@ -31,7 +37,7 @@ must contain; the first matching rule wins. A response may set:
     "reply_first": true  answer before reading the request, as a service that
                          writes before it has read its stdin; a rule with this
                          set must have no "match" (the request is not read yet)
-    "unlocked": true     on a start: one dom0's qube lock does not cover (a
+    "unlocked": true     on a start: one that qmcp-mgmt's qube lock does not cover (a
                          qrexec auto-start), so a kill meanwhile is not refused
                          as busy
     "sequence": [<response>, ...]
@@ -40,15 +46,15 @@ must contain; the first matching rule wins. A response may set:
 
 With no matching rule the answer is a plausible success (see _default).
 
-Power states are modelled from the log the way dom0 and Qubes behave, so a
-test of a teardown cannot pass against a fake that halts whatever is killed:
+Power states are modelled from the log the way qmcp-mgmt and Qubes behave, so a
+test of a kill cannot pass against a fake that halts whatever is killed:
 
-- A start that dom0 accepts makes the qube Running once it is done, `sleep`
+- A start that qmcp-mgmt accepts makes the qube Running once it is done, `sleep`
   seconds after the call. Until then the qube is in Qubes' pre-start: it reads
   Halted, and a kill then returns success and changes nothing (measured on
-  hardware). dom0's qube lock covers its own start, so a lifecycle call on that
+  hardware). qmcp-mgmt's qube lock covers its own start, so a lifecycle call on that
   qube meanwhile is refused as busy, unless the start was "unlocked".
-- A kill dom0 accepts outside a pre-start halts the qube; a kill on a qube that
+- A kill qmcp-mgmt accepts outside a pre-start halts the qube; a kill on a qube that
   is already Halted fails "action failed", as qubesd's does.
 - A qube no start or kill was logged for reads Running.
 """
@@ -57,10 +63,54 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
+import shlex
 import sys
 import time
 
 LIFE = "qmcp.LifecycleAIManaged"
+SHELL = "qubes.VMShell"
+SHELL_MARK = "__qmcp_end"
+#: The start of the hub's wrapper line (qubes_mcp.qrexec.shell_line).
+SHELL_START = ["exec", "/bin/bash", "-c"]
+
+
+def _line_end(data: bytes) -> int:
+    """Where the wrapper line's unquoted newline is, or -1: a word may hold a
+    newline inside its quotes."""
+    quote = None
+    for i, byte in enumerate(data):
+        c = chr(byte)
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "\n":
+            return i
+    return -1
+
+
+def parse_shell(data: bytes):
+    """The hub's wrapper line and what follows it, as {"cmd": argv, "timeout":
+    N, "stdin": text}; None when the request is no such line."""
+    end = _line_end(data)
+    if end < 0:
+        return None
+    line = data[:end].decode("utf-8", errors="surrogateescape")
+    try:
+        tokens = shlex.split(line)
+    except ValueError:
+        return None
+    if tokens[:3] != SHELL_START or len(tokens) < 6 or tokens[4] != "qmcp":
+        return None
+    limit = re.search(r"--kill-after=\d+ (\d+) \"\$@\"", tokens[3])
+    if limit is None:
+        return None
+    return {"cmd": tokens[5:], "timeout": int(limit.group(1)),
+            "stdin": data[end + 1:].decode("utf-8", errors="replace")}
+
+
 BUSY = {"ok": False, "error": "busy: the qube is being changed; try again"}
 _CHUNK = 65536
 
@@ -109,8 +159,8 @@ def _default(service: str, payload, entries: list, now: float) -> dict:
         return {"json": {"ok": True}}
     if service == "qmcp.SpawnDisposableAIManaged":
         return {"json": {"ok": True, "name": "disp1234"}}
-    if service == "qmcp.RunInAIManaged":
-        return {"json": {"ok": True, "rc": 0, "stdout": "out\n", "stderr": ""}}
+    if service == SHELL:
+        return {"ran": {"stdout": "out\n"}}
     if service == "qmcp.ListAIManagedQubes":
         return {"json": {"ok": True, "qubes": []}}
     return {"json": {"ok": True}}
@@ -158,7 +208,15 @@ def _emit(response: dict) -> int:
     sys.stderr.buffer.flush()
     out = sys.stdout.buffer
     rc = 0
-    if "json" in response:
+    if "ran" in response:
+        ran = response["ran"]
+        rc = ran.get("rc", 0)
+        out.write(ran.get("stdout", "").encode("utf-8"))
+        out.write(f"\n{SHELL_MARK} {rc} {1 if ran.get('killed') else 0}\n".encode())
+        out.flush()
+        sys.stderr.write(ran.get("stderr", ""))
+        sys.stderr.flush()
+    elif "json" in response:
         value = response["json"]
         out.write(json.dumps(value).encode("utf-8") + b"\n")
         rc = 0 if isinstance(value, dict) and value.get("ok") else 1
@@ -197,6 +255,15 @@ def _log(entry: dict) -> None:
             fcntl.flock(log, fcntl.LOCK_UN)
 
 
+def _shown(service: str, data: bytes) -> str:
+    """A request as the log keeps it: a wrapper line as its payload, the
+    request it stands for; anything else as its text."""
+    payload = parse_shell(data) if service == SHELL else None
+    if payload is not None:
+        return json.dumps(payload)
+    return data.decode("utf-8", errors="replace")
+
+
 def main() -> int:
     target, service = (sys.argv[1:3] + ["", ""])[:2]
     rules = _load_rules(target, service)
@@ -204,16 +271,16 @@ def main() -> int:
     early = next((r for r in rules if r.get("reply_first") and not r.get("match")), None)
     if early is not None:
         rc = _emit(early)
-        text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
-        _log({"argv": sys.argv[1:], "stdin": text, "ok": None})
+        data = sys.stdin.buffer.read()
+        _log({"argv": sys.argv[1:], "stdin": _shown(service, data), "ok": None})
         return rc
 
     data = sys.stdin.buffer.read()
     text = data.decode("utf-8", errors="replace")
-    payload = _parse(text)
+    payload = parse_shell(data) if service == SHELL else _parse(text)
     rule = next((r for r in rules if _matches(r, payload)), None)
 
-    entry = {"argv": sys.argv[1:], "stdin": text}
+    entry = {"argv": sys.argv[1:], "stdin": _shown(service, data)}
     log_path = os.environ.get("QMCP_FAKE_LOG")
     if not log_path:
         response = _decide(target, service, payload, rule, [], time.time())
@@ -228,13 +295,13 @@ def main() -> int:
             if service == LIFE and isinstance(payload, dict):
                 _, starting = _power(entries, payload.get("name"), now)
                 if starting is not None and not starting.get("unlocked"):
-                    # dom0's qube lock: the start holds it until it is done, and
+                    # qmcp-mgmt's qube lock: the start holds it until it is done, and
                     # any other lifecycle call on the qube is refused as busy.
                     response = {"json": BUSY}
                 answer = response.get("json")
                 entry["ok"] = isinstance(answer, dict) and answer.get("ok") is True
-                # The state changes once dom0 has done the call, not when it was made:
-                # a client that gives up waiting does not stop dom0.
+                # The state changes once qmcp-mgmt has done the call, not when it was made:
+                # a client that gives up waiting does not stop qmcp-mgmt.
                 entry["done"] = now + response.get("sleep", 0)
                 entry["unlocked"] = bool(response.get("unlocked"))
                 # A kill during pre-start returns success and changes nothing.
